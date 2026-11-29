@@ -52,7 +52,7 @@ The program is built twice from the same source:
 | Executable | Subsystem | Used for |
 |---|---|---|
 | `Auto7z.exe` | console | the command line only — `cmd` waits for it, so `Y/N` answers and passwords typed at the prompt reach the program. With no arguments it prints the usage and exits with code 2; it never opens the main window |
-| `Auto7zGUI.exe` | GUI | double-click, Start-menu / desktop shortcut, Explorer context menu, dropping files on it — never creates a console window, not even for a frame. It ignores the console-only switches (`-h` / `-r` / `-ur`), which belong to `Auto7z.exe` |
+| `Auto7zGUI.exe` | GUI | double-click, Start-menu / desktop shortcut, Explorer context menu, dropping files on it — never creates a console window, not even for a frame. When started **with switches** it attaches to the parent console first and then follows exactly the same command-line pipeline as `Auto7z.exe` |
 
 A single executable cannot do both: the PE subsystem field decides whether
 `cmd` waits for the process *and* whether Windows allocates a console at
@@ -220,20 +220,14 @@ No NuGet packages. The only bundled dependency is the 7-Zip ZS build.
 - Source: 7-Zip ZS by mcmilk, a fork of 7-Zip with Zstandard support.
 - Version: **26.05 ZS v1.5.7 R1 (x64)** — read from the binaries' own version resource, not from prose.
 - License: 7-Zip itself is LGPL-2.1+, some files are BSD 2/3-clause or public domain, and the RAR decoder carries the unRAR restriction.
-
-There is no `THIRD-PARTY/` directory in this repository; the licensing position is
-summarised below. A distribution must ship:
-
-| File | Content |
-| --- | --- |
-| `LICENSE` | Auto7z's own GPL-3.0 text |
-| 7-Zip ZS license texts (`COPYING`, `DOC/lzma-sdk.txt`, `DOC/unRARLicense.txt`) | Per-file license breakdown of 7-Zip ZS |
-| LGPL-2.1 text | The full LGPL-2.1 text |
+- Auto7z's own licence is GPL-3.0; the full text is in `LICENSE`.
 
 7-Zip ZS is invoked as a child process using **unmodified upstream binaries** (it is
 not linked into this program), so LGPL-2.1 section 6 applies: corresponding source
-comes from <https://github.com/mcmilk/7-Zip-zstd> (tag `v26.05-v1.5.7-R1`). See
-section 4 of that README for how to verify the tag and what the obligations are.
+comes from <https://github.com/mcmilk/7-Zip-zstd> (tag `v26.05-v1.5.7-R1`).
+
+The version is verifiable without any document: it is read from the binaries' own
+version resource (`Resources/Modules/7z.exe` → `26.05 ZS v1.5.7 R1`).
 
 ### Design decisions (not outstanding defects)
 
@@ -241,7 +235,7 @@ These are deliberate. Do not re-list them as follow-up items during review:
 
 - **The password travels on the command line in plaintext.** `7z.exe` receives it as `-p"…"`, so a co-located process could read it from the process list. Moving it to stdin would mean the password can no longer carry characters the console cannot deliver — in particular **a Chinese password could not be entered at all**. Correctness for the user's own password beats hiding it from a process on the same machine, so plaintext-on-the-command-line *is* the design. The password still never reaches the log: only error text is logged.
 - **The password is stored in plaintext in `Auto7z.json` too, and that is the product decision.** Auto7z is a local archiving tool, not a credential manager and not a network service: it does not hold secrets, transmit them, or claim to protect them. The password here is a parameter handed to 7-Zip so the *archive* can be encrypted; guarding that parameter with DPAPI would bolt on a layer of complexity this tool's purpose does not call for. The confidentiality of the archive is 7-Zip's job, and the password is already visible in the on-screen `TextBox` (deliberately). **If this is ever distributed for shared or enterprise machines, that judgement changes** — DPAPI with a migration path would be the right call then, not a hand-rolled cipher.
-- **Directory-size estimation still skips subtrees it cannot read.** The value only decides whether to split; estimating low makes that decision conservative, and a read failure should not abort a compression that would otherwise succeed. This is deliberately *not* the same class as a short checksum manifest, where one missing entry is actively misleading. 2.5.0 only added the count of skipped subtrees to the log; the policy is unchanged.
+- **Directory-size estimation still skips subtrees it cannot read.** The value only decides whether to split; estimating low makes that decision conservative, and a read failure should not abort a compression that would otherwise succeed. This is deliberately *not* the same class as a short checksum manifest, where one missing entry is actively misleading. The count of skipped subtrees is logged; the policy itself is unchanged.
 - **A file that changes mid-hash still gets its digest written.** The response is a report (`Log_ChecksumChangedDuringRead`), not a failure and not a dropped line — a possibly-stale manifest can still verify everything else.
 - **The write-path boundary check fails closed.** `FileSystemHelper.IsUnderDirectory` returns `false` for any path it cannot normalise (wildcards, over-long paths, a missing drive). A boundary check that opens up when it is confused is not a boundary check.
 
@@ -443,18 +437,14 @@ Auto7z.exe -ur
 - 来源：mcmilk 的 7-Zip ZS，给 7-Zip 加了 Zstandard 支持的分支。
 - 版本：**26.05 ZS v1.5.7 R1 (x64)** —— 取自随包二进制自己的版本资源，不是文档转述。
 - 许可：7-Zip 主体为 LGPL-2.1+，部分文件为 BSD 2/3-clause 或 public domain，RAR 解码带 unRAR restriction。
-
-仓库里没有 `THIRD-PARTY/` 目录，许可与合规的完整说明见下面几行。发行包须随附：
-
-| 文件 | 内容 |
-| --- | --- |
-| `LICENSE` | Auto7z 自身的 GPL-3.0 全文 |
-| 7-Zip ZS 的许可原文（`COPYING`、`DOC/lzma-sdk.txt`、`DOC/unRARLicense.txt`） | 7-Zip ZS 各文件的许可分布原文 |
-| LGPL-2.1 全文 | LGPL-2.1 全文 |
+- Auto7z 自身为 GPL-3.0，全文见 `LICENSE`。
 
 7-Zip ZS 以**未修改的上游二进制**通过子进程调用（不是链接进本程序），因此按
 LGPL-2.1 第 6 条处理：对应源码取自 <https://github.com/mcmilk/7-Zip-zstd>
-（tag `v26.05-v1.5.7-R1`）。具体核对方式与合规义务见该 README 第 4 节。
+（tag `v26.05-v1.5.7-R1`）。
+
+版本不依赖任何文档即可核对：直接读随包二进制自己的版本资源
+（`Resources/Modules/7z.exe` → `26.05 ZS v1.5.7 R1`）。
 
 ### 设计取舍（不是待修缺陷）
 
@@ -473,7 +463,7 @@ LGPL-2.1 第 6 条处理：对应源码取自 <https://github.com/mcmilk/7-Zip-z
   并配套迁移路径，而不是自己造一个加密。
 - **体积统计读不到的子树照样跳过。** 这个值只用于判断要不要分卷，算少一点只让判断偏保守，
   而读失败不该让一次本来能成功的压缩中断。它**不是**校验清单那种「少一项就在误导」的性质。
-  2.5.0 的改动只是把「跳过了几棵子树」记进日志，策略本身不变。
+  跳过的子树数量会记进日志，策略本身不变。
 - **算到一半被改动的文件，摘要照样写出去。** 处理方式是上报（`Log_ChecksumChangedDuringRead`），
   不是失败或丢弃那一行 —— 一份可能过时的清单仍能用来校验其余部分。
 - **写盘边界校验失败即拒绝。** `FileSystemHelper.IsUnderDirectory` 对任何无法规范化的路径返回
