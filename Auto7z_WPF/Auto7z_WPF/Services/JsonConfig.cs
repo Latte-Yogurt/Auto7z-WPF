@@ -283,7 +283,7 @@ namespace Auto7z_WPF.Services
                     // 直接写出去就是非法 JSON，Python 的 json / JS 的 JSON.parse 都会报错。
                     builder.Append(bool.TryParse(value, out bool flag) && flag ? "true" : "false");
                 }
-                else if (IsInteger(value))
+                else if (IsJsonNumber(value))
                 {
                     builder.Append(value);
                 }
@@ -302,20 +302,33 @@ namespace Auto7z_WPF.Services
             return builder.ToString();
         }
 
-        // 只认纯整数（可带负号）；其余（含空串、"2000 " 这类带空白的）一律按字符串写出。
-        private static bool IsInteger(string value)
+        // 只认**合法 JSON 数字**（RFC 8259 的 int 文法）；其余一律按字符串写出。
+        //
+        // 早先这里叫 IsInteger，只判断「全是数字」，于是 "007"、"0123" 被裸写成 007 ——
+        // 那不是合法 JSON：RFC 8259 的 `int = zero / (digit1-9 *DIGIT)` **不允许前导零**。
+        // 写出的文件因此 jq / Python json / JS JSON.parse 都读不了（本程序自己的
+        // TryParseNumber 宽容，问题被掩盖到「换个工具才炸」）。
+        //
+        // 前导零的值只可能来自字符串键（密码、分卷大小、压缩等级被手改），
+        // 对这些键加引号才是正确行为。
+        private static bool IsJsonNumber(string value)
         {
             if (string.IsNullOrEmpty(value)) return false;
 
-            int start = value[0] == '-' ? 1 : 0;
-            if (value.Length <= start) return false;
+            int i = 0;
+            if (value[0] == '-') i = 1;
+            if (i >= value.Length) return false;
 
-            for (int i = start; i < value.Length; i++)
+            // 前导零：`0` 本身合法，`0` 后面再跟数字就不合法。
+            if (value[i] == '0')
             {
-                if (value[i] < '0' || value[i] > '9') return false;
+                return i + 1 == value.Length;
             }
 
-            return true;
+            if (value[i] < '1' || value[i] > '9') return false;
+
+            while (i < value.Length && value[i] >= '0' && value[i] <= '9') i++;
+            return i == value.Length;
         }
 
         // 只转义 JSON 规定必须转义的字符；中文按 UTF-8 原样写出，保持文件可读。

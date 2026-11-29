@@ -158,23 +158,36 @@ namespace Auto7z_WPF.Services
                 if (!CreateDefaultConfig(ConfigPath)) return null;
             }
 
+            string text;
             try
             {
-                string text = File.ReadAllText(ConfigPath, new System.Text.UTF8Encoding(false));
-
-                var parsed = JsonConfig.Parse(text);
-                if (parsed != null) return parsed;
+                text = File.ReadAllText(ConfigPath, new System.Text.UTF8Encoding(false));
             }
             catch (IOException)
             {
-                // 读不出来就重建，与解析失败同路处理。
+                // **读不出来 ≠ 文件损坏。**
+                //
+                // IOException 覆盖的是「文件被独占 / 共享冲突 / 网络盘瞬时不可用」，
+                // 与「内容解析不了」是两回事。早先这一支与解析失败同路处理，
+                // 会走到下面的 forceOverwrite: true —— 于是用户全部设置
+                // （语言、输出目录、密码、格式）被**静默**重置为默认值并落盘。
+                //
+                // 现在：保留磁盘文件、本次用内存默认值（调用方拿到 null 就返回默认配置），
+                // 下次启动再读一次即可恢复。绝不覆盖用户数据。
+                return null;
             }
             catch (UnauthorizedAccessException)
             {
                 return null;
             }
 
-            // 解析失败：文件损坏，重建一份默认配置。
+            var parsed = JsonConfig.Parse(text);
+            if (parsed != null) return parsed;
+
+            // 解析失败：内容确实损坏，此时重建才是正确动作。
+            // 重建之前先把原文件留个证据（否则「设置全没了」这件事事后无从追查）。
+            PreserveBrokenConfig();
+
             if (!CreateDefaultConfig(ConfigPath, forceOverwrite: true)) return null;
 
             try
@@ -184,6 +197,30 @@ namespace Auto7z_WPF.Services
             catch (Exception)
             {
                 return null;
+            }
+        }
+
+        /// <summary>
+        /// 把解析失败的原配置改名留证（`Auto7z.json.broken-{时间戳}`）。
+        ///
+        /// 不静默覆盖：用户下次看到「设置全没了」时，至少还有一份原始文件可查。
+        /// 改名失败不影响主流程 —— 重建配置比留下证据更重要。
+        /// </summary>
+        private void PreserveBrokenConfig()
+        {
+            try
+            {
+                if (!File.Exists(ConfigPath)) return;
+
+                string backup = ConfigPath + ".broken-"
+                    + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
+                if (File.Exists(backup)) return;
+
+                File.Move(ConfigPath, backup);
+            }
+            catch
+            {
+                // 留证失败不阻断重建：主流程是「程序必须能启动」。
             }
         }
 
@@ -262,7 +299,16 @@ namespace Auto7z_WPF.Services
 
                     if (File.Exists(configPath))
                     {
-                        File.Replace(tempPath, configPath, null, true);
+                        // **必须留 .bak。**
+                        //
+                        // 第三个参数是「备份文件路径」，早先传的是 null —— 于是
+                        // File.Replace 直接把旧配置丢掉：一份被写坏/被外力改坏的配置
+                        // 没有任何回退点。配置里有语言、输出目录、密码、压缩格式，
+                        // 覆盖即永久。
+                        //
+                        // 传 .bak 之后，Windows 会把旧文件原子改名成 .bak；
+                        // 这样即使新内容有问题，用户与支持人员手上还有上一份。
+                        File.Replace(tempPath, configPath, configPath + ".bak", true);
                     }
                     else
                     {

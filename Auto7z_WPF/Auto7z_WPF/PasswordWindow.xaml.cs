@@ -12,14 +12,25 @@ namespace Auto7z_WPF
         // 空密码也是合法输入（等于不加密），因此默认值用空串而不是 null。
         private string _password = string.Empty;
 
-        private readonly Auto7zViewModel _vm;
+        private readonly WindowChromeViewModel _vm;
 
         public PasswordWindow()
         {
             InitializeComponent();
 
-            // 标题栏按钮走 {Binding}，与主窗口/关于窗口一致：用 Auto7zViewModel 当 DataContext。
-            _vm = new Auto7zViewModel();
+            // 标题栏按钮走 {Binding}，与主窗口/关于窗口一致。
+            //
+            // **这里只构造 WindowChromeViewModel，不是 Auto7zViewModel。**
+            //
+            // 早先写的是 `new Auto7zViewModel()` —— 一个密码输入框，
+            // 却要连带构造 2800 行、22 个依赖的完整视图模型（加载配置、
+            // 初始化语言、构造各服务）。更糟的是形成循环依赖：
+            // PasswordWindow 需要 Auto7zViewModel 的命令，
+            // 而 Auto7zViewModel 又要 new PasswordWindow 弹密码。
+            //
+            // 标题栏只需要「关闭 / 最小化」两个命令，那正是一个
+            // 几十行的 WindowChromeViewModel 提供的。XAML 绑定不用改。
+            _vm = new WindowChromeViewModel();
             DataContext = _vm;
             _vm.RequestClose += (s, e) => Close();
             _vm.RequestMinimize += (s, e) => WindowState = WindowState.Minimized;

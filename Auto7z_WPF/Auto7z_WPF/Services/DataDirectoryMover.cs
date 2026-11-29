@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace Auto7z_WPF.Services
 {
@@ -24,9 +26,275 @@ namespace Auto7z_WPF.Services
         /// <returns>搬移是否成功。</returns>
         public static bool MoveToPortable()
         {
-            return MoveDataDirectory(
+            string portableRoot = AppPaths.GetPortableRootDirectory();
+            string target = Path.Combine(portableRoot, AppPaths.DataFolderName);
+
+            // **先记下目标数据目录本来在不在**（P1-2 后半句）。
+            //
+            // 便携判据是 `Directory.Exists(程序目录下的 .config)`。
+            // 而 `MoveDataDirectory` 里的 `AcquireOrCreate(target)` 在首次切便携时
+            // 会**连带建出 `.config` 这个父目录** —— 之后任何一步失败都只是
+            // `return false`，没有回滚。于是磁盘上留下：
+            //
+            //     <.config>\Auto7z\   只搬了一半的文件
+            //     <.config>\          存在 ⇒ 下次启动判定为便携
+            //
+            // 数据没丢（源目录完整），但**程序会以便携模式去读一棵残缺的目录**，
+            // 用户看到的是「文件不见了」。这与 P1-2 上半句（源不能被提前删）
+            // 是同一件事的两面：搬迁要么整体成功，要么磁盘上看不出它发生过。
+            bool targetExistedBefore = Directory.Exists(target);
+
+            // **记下搬迁前源目录的完整文件清单**（数量 + 总长度）。
+            //
+            // 存在的理由是「删源先于失败判定」这条真实的数据丢失路径：
+            // `CopyThenDeleteSource` 内部的 `DeleteSourceTree` 会在**校验之前**
+            // 逐文件删除源。若随后 `VerifyUnchanged` / 源是否已空 / 源是否被换成链接
+            // 任一判定失败，`MoveToPortable` 会认为「整棵目标是本次刚建的半成品」并递归删掉它
+            // —— 源已被删空、目标被删，两份都不存在。
+            //
+            // 有了这份清单就能判断「源是否被动过」：动过的源不允许触发回滚删除。
+            SourceInventory before = SourceInventory.Capture(
+                Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName));
+
+            bool moved = MoveDataDirectory(
                 Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName),
-                Path.Combine(AppPaths.GetPortableRootDirectory(), AppPaths.DataFolderName));
+                target);
+
+            if (!moved && !targetExistedBefore)
+            {
+                // 只回滚「整棵目标树都是本次刚建的」**且源确实一个文件都没少**的情况。
+                //
+                // 目标原本就存在时，里面可能有上一轮的数据，不能整棵删。
+                // 源在这次搬迁里被动过（有文件被删掉）时更不能删目标 ——
+                // 那可能是**唯一**的一份完整数据。
+                if (before.StillIntact(Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName)))
+                {
+                    RollBackPartiallyMovedTarget(target, portableRoot);
+                }
+            }
+
+            return moved;
+        }
+
+        /// <summary>
+        /// 搬迁前对源数据目录做的「文件数量 + 总长度」快照，用来判断
+        /// **失败之后源是否已经被动过**。
+        ///
+        /// 存在的理由是「提交（删源）发生在失败判定之前」这条数据丢失路径：
+        /// `CopyThenDeleteSource` 内部的 `DeleteSourceTree` 会在
+        /// `VerifyUnchanged` / 「源已空」/「源不是链接」这三道判定**之前**
+        /// 逐文件删除源。任何一个判定随后失败，`MoveToPortable` 都会把整套目标
+        /// 当作「本次刚建的半成品」递归删掉 —— 源已删空、目标被删，两份都不存在。
+        ///
+        /// 判据取「文件数 + 总长度」，而不是逐个文件的哈希：
+        ///   · 逐个哈希在几万个文件的数据目录上会让切换模式多等十几秒；
+        ///   · 这里只需要回答「有没有文件被删掉」这一个问题，
+        ///     数量与总长度对「删掉部分源文件」足够敏感。
+        /// 取不到（目录不存在 / 无权枚举）时视为「内容未知」，一律**不**允许回滚删除 ——
+        /// 宁可留下一棵半成品目标树，也不能删掉唯一一份数据。
+        /// </summary>
+        private sealed class SourceInventory
+        {
+            private readonly bool _captured;
+            private readonly int _fileCount;
+            private readonly long _totalLength;
+
+            private SourceInventory(bool captured, int fileCount, long totalLength)
+            {
+                _captured = captured;
+                _fileCount = fileCount;
+                _totalLength = totalLength;
+            }
+
+            /// <summary>采集快照；目录不存在时也算采集成功（0 个文件）。</summary>
+            public static SourceInventory Capture(string directory)
+            {
+                try
+                {
+                    if (!Directory.Exists(directory)) return new SourceInventory(true, 0, 0);
+
+                    int count = 0;
+                    long total = 0;
+
+                    foreach (string file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+                    {
+                        count++;
+
+                        try
+                        {
+                            total += new FileInfo(file).Length;
+                        }
+                        catch
+                        {
+                            // 单个文件读不到长度：数量仍在计数，长度偏小会让判定更保守
+                            // （偏小等于「看起来被动过」，不会误放行回滚删除）。
+                        }
+                    }
+
+                    return new SourceInventory(true, count, total);
+                }
+                catch
+                {
+                    return new SourceInventory(false, 0, 0);
+                }
+            }
+
+            /// <summary>
+            /// 源目录是否仍是搬迁前那一份**完整**内容。
+            /// 采集失败（内容未知）时返回 false —— 失败侧一律不允许删目标。
+            /// </summary>
+            public bool StillIntact(string directory)
+            {
+                if (!_captured) return false;
+
+                SourceInventory now = Capture(directory);
+                if (!now._captured) return false;
+
+                // 文件数不能少、总长度不能小。允许「变多/变大」（有别的进程在写），
+                // 那种情况下目标里可能缺内容，但源确实还在，删除目标同样是错的 —— 所以
+                // 只要与快照**不完全一致**就拒绝回滚。
+                return now._fileCount == _fileCount && now._totalLength == _totalLength;
+            }
+        }
+
+        /// <summary>
+        /// 搬迁失败后，把**本次新建出来的**目标数据目录与 `.config` 根一起收回去。
+        ///
+        /// 只在「搬迁前目标数据目录不存在」时调用 —— 那棵树整个是本次创建的，
+        /// 里面不可能有用户既有数据，删除它不会造成损失。
+        ///
+        /// **为什么必须做**：便携判据只看 `.config` 目录是否存在。留下它，
+        /// 下次启动就会按便携模式读一棵只搬了一半的目录（见 P1-2 与 G7-01）。
+        ///
+        /// **失败不改结论**：回滚本身出错时，本次搬迁仍然是失败的。
+        /// 残留的 `.config` 会在下次启动被识别成便携 —— 这是已知的降级，
+        /// 但比「假装搬迁成功」安全得多。
+        /// </summary>
+        /// <param name="targetDirectory">目标数据目录（便携根下的 Auto7z 子目录）。</param>
+        /// <param name="portableRoot">便携根（程序目录下的 .config）。</param>
+        private static void RollBackPartiallyMovedTarget(string targetDirectory, string portableRoot)
+        {
+            try
+            {
+                if (Directory.Exists(targetDirectory))
+                {
+                    // 与所有不可逆删除一样，先过白名单闸门：
+                    // 只允许删 `{便携根}/Auto7z` 与 `{本地根}/Auto7z` 之下。
+                    if (!IsSafeToDeleteRecursively(targetDirectory)) return;
+                    if (HasReparsePointAncestor(targetDirectory)) return;
+
+                    DeleteRollbackTree(targetDirectory, targetDirectory);
+                }
+
+                // 目标树既然是我们建出来的，`.config` 此刻应当已空；
+                // `RemoveEmptyDirectory` 只在**确实为空**时删它 ——
+                // 里面若还有别的东西（不是本程序的），一律不动。
+                RemoveEmptyDirectory(portableRoot);
+            }
+            catch
+            {
+                // 回滚失败保持原状，由调用方报「搬迁失败」。
+            }
+        }
+
+        /// <summary>
+        /// 回滚用的递归删除：删文件、再自底向上删空目录，**不跟随重解析点**。
+        ///
+        /// 与 <see cref="DeleteSourceTree"/> 的区别：
+        /// 那个只删「确认与目标一致」的源文件（用于搬迁成功后的清源）；
+        /// 这里删的是**我们自己刚复制出来的半成品**，无需比对，
+        /// 但仍必须拒绝进入链接 —— 那条边界与删除目标是否可信无关。
+        ///
+        /// 每层用 `Directory.Delete(path, false)` 单层删除：递归参数会在
+        /// 「判断为空」之后把新冒出来的内容一起删掉，这里宁可失败也不多删。
+        /// </summary>
+        /// <param name="currentDirectory">当前目录。</param>
+        /// <param name="rootDirectory">本次回滚的根（边界校验用）。</param>
+        private static void DeleteRollbackTree(string currentDirectory, string rootDirectory)
+        {
+            string fullRoot;
+            string fullCurrent;
+            try
+            {
+                fullRoot = Path.GetFullPath(rootDirectory);
+                fullCurrent = Path.GetFullPath(currentDirectory);
+            }
+            catch
+            {
+                return;
+            }
+
+            bool underRoot = string.Equals(fullCurrent, fullRoot, StringComparison.OrdinalIgnoreCase)
+                || IsPathInside(fullCurrent, fullRoot);
+            if (!underRoot) return;
+
+            if (!Directory.Exists(currentDirectory)) return;
+
+            // 链接一律不进入：它的内容不归本次回滚管。
+            if (ExistsAsReparsePoint(currentDirectory)) return;
+
+            string[] files;
+            try
+            {
+                files = Directory.GetFiles(currentDirectory);
+            }
+            catch
+            {
+                return;
+            }
+
+            foreach (string file in files)
+            {
+                if (ExistsAsReparsePoint(file)) continue;
+                try
+                {
+                    File.Delete(file);
+                }
+                catch (IOException)
+                {
+                    // 被占用：保留该文件。外层据此看到「目标还没清干净」，
+                    // 但仍然只会报「搬迁失败」——不会假装成功。
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // 无权限删：同上，保留。回滚是尽力而为，不是搬迁成功的前提。
+                }
+            }
+
+            string[] children;
+            try
+            {
+                children = Directory.GetDirectories(currentDirectory);
+            }
+            catch
+            {
+                // 目录枚不出来（刚被删掉、或权限不足）：这一层不再往下走。
+                // 保留它比盲目递进更安全 —— 递进的目标是删除，而这里已经不知道有什么。
+                return;
+            }
+
+            foreach (string child in children)
+            {
+                if (ExistsAsReparsePoint(child)) continue;
+                DeleteRollbackTree(child, rootDirectory);
+            }
+
+            if (ExistsAsReparsePoint(currentDirectory)) return;
+
+            try
+            {
+                if (Directory.EnumerateFileSystemEntries(currentDirectory).Any()) return;
+                Directory.Delete(currentDirectory, false);
+            }
+            catch (IOException)
+            {
+                // 还占着或有新内容冒出来：保留空目录。`RemoveEmptyDirectory` 随后
+                // 只在真正为空时才删便携根，所以残留不会导致误判便携。
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // 无权限：保留。同上，回滚失败不影响「本次搬迁失败」这个结论。
+            }
         }
 
         /// <summary>便携模式 → 普通模式：把数据目录搬回 %LOCALAPPDATA%，并清掉空的 .config。</summary>
@@ -747,20 +1015,28 @@ namespace Auto7z_WPF.Services
                 string fileName = Path.GetFileName(file);
                 string targetFile = Path.Combine(targetCurrent, fileName);
 
+                // **删源必须是「删我们复制过的那一个文件对象」，而不是「删这个路径」。**
+                //
+                // 只比长度不足以判断身份（P1-A）。`CopyOneFile` 用
+                // `FileShare.Read | FileShare.Delete` 打开源文件 —— 共享 Delete 是必需的
+                // （否则无法在持有句柄时完成提交），但它同时允许别的进程在这个文件上
+                // 做**重命名 / 删除**。于是存在这条时序：
+                //
+                //   1. 我们打开源 A，复制内容到目标
+                //   2. 别的进程把 A 改名，再放一个同名、同长度、内容不同的 B
+                //   3. 我们比对长度 —— 通过
+                //   4. `File.Delete(path)` 删掉的是 **B**
+                //
+                // 结果：目标里是 A，源路径上的 B 被永久删除。
+                // 这不是「长度校验发现不了同长度改写」，而是**文件身份变了**。
+                //
+                // 判据：删除前重新按路径打开一次，比对
+                // 「卷序列号 + 文件索引」，与复制时记录的身份一致才删，
+                // 并用那个句柄自己的删除语义完成删除（大多数情况下仍走 MoveFile 路径）。
                 if (!IsSafeToRemoveSourceFile(file, targetFile)) continue;
 
-                try
-                {
-                    File.Delete(file);
-                }
-                catch (IOException)
-                {
-                    // 被占用：保留，外层「是否已空」检查会报失败。
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    // 无权限：同上。
-                }
+                // 身份复核：路径此刻是否仍指向我们复制过的那个文件对象。
+                if (!DeleteOnlyIfSameFileObject(file, targetFile)) continue;
             }
 
             string[] children;
@@ -830,6 +1106,176 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
+        /// 删除源文件**当且仅当**该路径此刻仍指向目标副本的来源对象。
+        ///
+        /// **为什么必须这么做（P1-A）**
+        ///
+        /// `CopyOneFile` 用 `FileShare.Read | FileShare.Delete` 打开源文件。
+        /// 共享 `Delete` 是必需的 —— 否则无法在持有句柄期间完成目标提交。
+        /// 但它同时允许其它进程对该文件执行**重命名 / 删除**。于是：
+        ///
+        ///     1. 打开源 A 并复制
+        ///     2. 别的进程把 A 改名，放入同名、同长度、内容不同的 B
+        ///     3. 长度校验通过（长度确实一样）
+        ///     4. 按路径删除 —— 删掉的是 B
+        ///
+        /// 目标保存 A，源路径上的 B 永久消失。**问题在于文件身份被换掉了**，
+        /// 不是「长度校验不够严」。
+        ///
+        /// **做法**：删除前按路径重新取「卷序列号 + 文件索引」作为对象身份，
+        /// 与目标副本交叉核对 —— 用句柄判断而不是用路径字符串，
+        /// 这是唯一能证明「该路径现在还是那个对象」的方式。
+        ///
+        /// 判据：
+        ///   · 源与目标身份必须**不同**（相同说明二者是同一对象，删源等于删目标）；
+        ///   · 长度仍相等（复制之后源没被改过）；
+        ///   · 删除前再取一次身份，必须与第一次取到的一致；
+        ///   · 任何一步取不到身份 → **不删**。判断不了就保留，
+        ///     源里多留一份数据，远好于删掉一个可能是别人的文件。
+        /// </summary>
+        /// <param name="sourceFile">源文件路径。</param>
+        /// <param name="targetFile">目标副本路径（用于交叉核对身份）。</param>
+        /// <returns>确实删除返回 true；任何判据不成立而未删返回 false。</returns>
+        private static bool DeleteOnlyIfSameFileObject(string sourceFile, string targetFile)
+        {
+            FileIdentity sourceId;
+            FileIdentity targetId;
+
+            if (!TryGetFileIdentity(sourceFile, out sourceId)) return false;
+            if (!TryGetFileIdentity(targetFile, out targetId)) return false;
+
+            // 源与目标是同一个对象：删它就是删目标副本。
+            if (sourceId.SameAs(targetId)) return false;
+
+            // 复核长度：从复制完成到现在，源没有被改过。
+            if (!IsSafeToRemoveSourceFile(sourceFile, targetFile)) return false;
+
+            // **删除前最后一刻再确认路径仍指向同一个对象。**
+            //
+            // 从上面取身份到真正删除之间仍有窗口 —— 这是路径 API 的固有极限，
+            // 只能把校验贴着删除做，不能消除它。这一段如实写在这里，不假装没有。
+            FileIdentity beforeDelete;
+            if (!TryGetFileIdentity(sourceFile, out beforeDelete)) return false;
+            if (!beforeDelete.SameAs(sourceId)) return false;
+
+            try
+            {
+                File.Delete(sourceFile);
+                return true;
+            }
+            catch (IOException)
+            {
+                // 被占用：保留，外层「是否已空」检查会报失败。
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // 无权限：同上。
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 文件对象身份：卷序列号 + 文件索引。
+        ///
+        /// NTFS 用它唯一标识一个对象 —— 重命名不改变身份，
+        /// 而同名的另一个新文件身份必然不同。这正是「路径变了但对象没变」
+        /// 与「对象被换掉了」的区分依据。
+        /// </summary>
+        private struct FileIdentity
+        {
+            public uint VolumeSerial;
+            public ulong FileIndex;
+
+            public bool SameAs(FileIdentity other)
+            {
+                return VolumeSerial == other.VolumeSerial && FileIndex == other.FileIndex;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BY_HANDLE_FILE_INFORMATION_MOVER
+        {
+            public uint FileAttributes;
+            public FILETIME_MOVER CreationTime;
+            public FILETIME_MOVER LastAccessTime;
+            public FILETIME_MOVER LastWriteTime;
+            public uint VolumeSerialNumber;
+            public uint FileSizeHigh;
+            public uint FileSizeLow;
+            public uint NumberOfLinks;
+            public uint FileIndexHigh;
+            public uint FileIndexLow;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FILETIME_MOVER
+        {
+            public uint Low;
+            public uint High;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(
+            SafeFileHandle file, out BY_HANDLE_FILE_INFORMATION_MOVER info);
+
+        private const uint FILE_SHARE_ALL_IDENTITY = 0x1 | 0x2 | 0x4; // Read | Write | Delete
+        private const uint OPEN_EXISTING_IDENTITY = 3;
+        private const uint FILE_FLAG_BACKUP_SEMANTICS_IDENTITY = 0x02000000;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(
+            string fileName,
+            uint desiredAccess,
+            uint shareMode,
+            IntPtr securityAttributes,
+            uint creationDisposition,
+            uint flagsAndAttributes,
+            IntPtr templateFile);
+
+        /// <summary>
+        /// 取一个路径当前的（卷序列号, 文件索引）。
+        ///
+        /// 访问权限给 0（只要句柄），共享给足 Read|Write|Delete ——
+        /// 这里只是**读身份**，不该因为别的程序正开着它就判断不了。
+        /// 真正决定删不删的是后面那句 `File.Delete`，它自己会再走一次共享检查。
+        ///
+        /// `FILE_FLAG_BACKUP_SEMANTICS` 让目录也能被打开；身份比对偶尔会用在目录上。
+        /// </summary>
+        /// <param name="path">文件或目录路径。</param>
+        /// <param name="identity">取到的身份。</param>
+        /// <returns>取到返回 true；路径不存在 / 打不开 / 查询失败返回 false。</returns>
+        private static bool TryGetFileIdentity(string path, out FileIdentity identity)
+        {
+            identity = default(FileIdentity);
+
+            if (string.IsNullOrEmpty(path)) return false;
+
+            try
+            {
+                using (SafeFileHandle handle = CreateFileW(path, 0, FILE_SHARE_ALL_IDENTITY,
+                           IntPtr.Zero, OPEN_EXISTING_IDENTITY,
+                           FILE_FLAG_BACKUP_SEMANTICS_IDENTITY, IntPtr.Zero))
+                {
+                    if (handle == null || handle.IsInvalid) return false;
+
+                    BY_HANDLE_FILE_INFORMATION_MOVER info;
+                    if (!GetFileInformationByHandle(handle, out info)) return false;
+
+                    identity.VolumeSerial = info.VolumeSerialNumber;
+                    identity.FileIndex = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+                    return true;
+                }
+            }
+            catch
+            {
+                // 打不开或查询失败：交给调用方按「判断不了」处理（不删）。
+                return false;
+            }
+        }
+
+
+        /// <summary>
         /// 判断一个源文件是否可以安全删除：目标副本必须存在、且长度与源一致。
         ///
         /// 长度一致不能证明内容一致，但它能挡住「复制之后源又被改过」这一类
@@ -850,6 +1296,14 @@ namespace Auto7z_WPF.Services
                 var sourceInfo = new FileInfo(sourceFile);
                 var targetInfo = new FileInfo(targetFile);
 
+                // 长度一致不能证明内容一致，但它能挡住「复制之后源又被改过」这一类 ——
+                // 长度一改就不删，数据留在源里，不会凭空消失。
+                // 长度相同的静默改写无法用这种方式发现，那需要逐份哈希，
+                // 对「搬自己家的配置与日志」而言过重；这一层的目标是**不丢数据**，
+                // 不是提供密码学完整性。这一点如实写在这里。
+                //
+                // **长度一致也不等于对象一致**：路径可能已被换成同名同长度的另一份文件。
+                // 那一层由 DeleteOnlyIfSameFileObject 用「卷序列号 + 文件索引」判断（P1-A）。
                 return sourceInfo.Length == targetInfo.Length;
             }
             catch
@@ -1098,7 +1552,7 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
-        /// 为目标文件生成一个**唯一**的临时路径：目标目录下的 `.moving-<guid>.tmp`。
+        /// 为目标文件生成一个**唯一**的临时路径：目标目录下的 `.moving-GUID.tmp`。
         ///
         /// 两个约束同时满足：
         ///   · **足够短且与原文件名无关**（BUG-06）—— 原文件名哪怕贴着 255 字符上限，

@@ -37,6 +37,7 @@ namespace Auto7z_WPF
                 }
 
                 StartNormalMode();
+
                 (Current.MainWindow as MainWindow)?.EnqueueFiles(feedPaths);
                 return;
             }
@@ -140,7 +141,8 @@ namespace Auto7z_WPF
             LogService.CleanupOldLogs();
 
             _singleInstance = new SingleInstanceService();
-            if (!_singleInstance.TryAcquire())
+            bool acqMain = _singleInstance.TryAcquire();
+            if (!acqMain)
             {
                 if (paths.Count > 0)
                 {
@@ -244,17 +246,27 @@ namespace Auto7z_WPF
 
             if (register)
             {
-                ShellRegistrationService.WriteRegistrationResult(
-                    ShellRegistrationService.RegisterWithElevation(), registering: true);
-                Shutdown();
+                // **退出码必须反映注册结果**（README 退出码契约：1 = 跑了但失败）。
+                //
+                // 早先把 RegisterWithElevation() 的返回值直接当参数传进只负责打印的
+                // WriteRegistrationResult，随后无条件 Shutdown()（= 退出码 0）。
+                // 于是下面这些**真实失败**全都被报成成功：
+                //   · 便携模式下拒绝注册（WritePortableBlocked）
+                //   · 找不到 Auto7zShell.dll（WriteShellDllMissing）
+                //   · 用户拒绝 UAC / RunElevated 失败
+                // 脚本与安装器据此判断「右键菜单已装好」，实际什么都没写。
+                bool registered = ShellRegistrationService.RegisterWithElevation();
+                ShellRegistrationService.WriteRegistrationResult(registered, registering: true);
+                Shutdown(registered ? 0 : 1);
                 return;
             }
 
             if (unregister)
             {
-                ShellRegistrationService.WriteRegistrationResult(
-                    ShellRegistrationService.UnregisterWithElevation(), registering: false);
-                Shutdown();
+                // 同上：注销失败（dll 缺失且注册表仍有残留、UAC 被拒）必须返回 1。
+                bool unregistered = ShellRegistrationService.UnregisterWithElevation();
+                ShellRegistrationService.WriteRegistrationResult(unregistered, registering: false);
+                Shutdown(unregistered ? 0 : 1);
                 return;
             }
 
@@ -272,7 +284,8 @@ namespace Auto7z_WPF
             LogService.CleanupOldLogs();
 
             _singleInstance = new SingleInstanceService();
-            if (!_singleInstance.TryAcquire())
+            bool acqMain = _singleInstance.TryAcquire();
+            if (!acqMain)
             {
                 // 交接必须带上模式开关：否则已在运行的实例会按自己的模式处理这批路径，
                 // 「右键解压」就会变成压缩。

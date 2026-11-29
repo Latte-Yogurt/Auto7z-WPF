@@ -111,6 +111,22 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
+        /// **当前线程**是否正持有写入闸（即本线程正在执行搬迁）。
+        ///
+        /// 给 <see cref="IsClosed"/> 补上「是谁持有」这一维：
+        /// `IsClosed == true` 只说明「有搬迁在进行」，可能是别的线程；
+        /// 而本线程自己持闸时再去等闸就是**自己等自己**，永远不会返回。
+        ///
+        /// 收尾逻辑（<c>TaskStateService.MarkTaskFinished</c>）必须区分这两种情况：
+        ///   · 别人在搬迁 → 值得重试，等到就是赚到；
+        ///   · 自己在搬迁 → 立刻放弃，等下去是死等。
+        /// </summary>
+        public static bool IsWritingByCurrentThread
+        {
+            get { return _suspendDepth > 0; }
+        }
+
+        /// <summary>
         /// 写入方进入隔离区。**必须与 <see cref="ExitWrite"/> 成对调用。**
         ///
         /// 返回 false 表示「本次写入应当放弃」：搬迁正在持有独占，或本线程正在执行搬迁

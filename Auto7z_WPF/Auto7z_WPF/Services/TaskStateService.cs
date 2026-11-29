@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading;
@@ -49,10 +50,60 @@ namespace Auto7z_WPF.Services
         private const string StateCleaning = "cleaning";
         private const string StateDone = "done";
 
+        /// <summary>
+        /// 任务收尾等待写入闸的总预算（毫秒），见 <see cref="MarkTaskFinished"/>。
+        ///
+        /// 取值要同时满足两边：
+        ///   · **足够长**：跨过常见的日志 I/O 抖动（磁盘忙、杀软扫描、网络盘瞬时阻塞）
+        ///     以及搬迁复制阶段的正常耗时。低于这个量级，「收尾被丢弃」仍会发生。
+        ///   · **足够短**：任务结束不该让用户明显等待。3 秒在任务结束这个时点上
+        ///     用户基本察觉不到，而又远大于 100ms 这样的抖动。
+        ///
+        /// 超预算不是失败 —— 那说明搬迁确实在进行中，此时跳过收尾、
+        /// 由下次启动的 RecoverUnderLock 收敛是安全的（理由见 MarkTaskFinished）。
+        /// </summary>
+        private const int FinishGateBudgetMs = 3000;
+
+        /// <summary>等待写入闸时每次重试之间的退让时间（毫秒）。</summary>
+        private const int FinishGateRetrySleepMs = 5;
+
+        /// <summary>
+        /// 收尾路径抢状态互斥体的重试次数（配合 1000ms 的 WaitOne，总预算 5 秒）。
+        ///
+        /// **为什么收尾不能被一次竞争挡住**：收尾失败时磁盘上留下的是
+        /// 「state=active + job.lock + 产物目录里的 .auto7z-owner」——
+        /// 正是下次启动眼里的「标准崩溃现场」，一份**已经成功交付**的产物
+        /// 会在下次启动被判为崩溃残片精确删除。这是纯数据丢失，且不留日志。
+        ///
+        /// 竞争来源是真实存在的：另一个实例的 CleanupStaleTask 在持锁期间
+        /// 会逐个杀孤儿 7z 进程（每进程 WaitForExit(2000) + 5×200ms 重试），
+        /// 持锁时间远超一次 WaitOne。
+        /// </summary>
+        private const int FinishMutexRetryCount = 5;
+
+        /// <summary>收尾重试互斥体时每次之间的退让时间（毫秒）。</summary>
+        private const int FinishMutexRetrySleepMs = 50;
+
         // 跨进程命名互斥体：串行化「开始/结束/恢复」三段，防止两个进程同时读写状态文件。
         private const string MutexName = @"Local\Auto7z_TaskState";
 
         private static readonly UTF8Encoding _utf8NoBom = new UTF8Encoding(false);
+
+        /// <summary>
+        /// **本进程当前正在记录的那个任务**的 jobId；没有任务时为 null。
+        ///
+        /// 存在的理由是一条真实的数据丢失路径：`MarkTaskFinished` 没有参数，
+        /// 只能从状态文件里读出「产物目录」再清状态、删标记、删锁。
+        /// 而程序允许两个实例并存（`App.xaml.cs` 里交接失败时第二实例会自己接着跑），
+        /// 第二实例的 `MarkTaskStarted` 在 `job.lock` 的 CREATE_NEW 处失败 → 它全程没有自己的状态，
+        /// 但它收尾时读到的却是**第一个实例**的 active 状态：
+        /// 于是它删掉第一个（仍在跑的）任务的 `.auto7z-owner`、把状态改写成 done、删掉对方的锁。
+        /// 之后第一个实例若崩溃，其残留目录既无锁也无标记 —— 恢复侧只能保守清理，
+        /// 那份残片永远清不掉；反过来，标记被外人删掉也可能让恢复误删别人的目录。
+        ///
+        /// 现在收尾必须持有「本进程建过的 jobId」并与状态文件里的 JobId 一致才动盘。
+        /// </summary>
+        private static string _currentJobId;
 
         private static string StateFilePath => Path.Combine(AppPaths.DataDirectory, StateFileName);
         private static string BackupFilePath => Path.Combine(AppPaths.DataDirectory, StateBackupFileName);
@@ -91,6 +142,10 @@ namespace Auto7z_WPF.Services
 
                     if (!TryCreateLock(out string jobId, out string startedAt)) return;
 
+                    // 记下「本进程当前任务」的 jobId：收尾要靠它确认状态文件里的
+                    // active 记录确实是自己的，再去改（见 _currentJobId 的说明）。
+                    _currentJobId = jobId;
+
                     // **在产物目录里写下所有权标记**（BUG-04）。
                     //
                     // 必须与锁同时建好：没有标记的目录，将来崩溃恢复时不允许删除。
@@ -115,60 +170,130 @@ namespace Auto7z_WPF.Services
         /// <summary>任务结束（成功/失败/取消）后调用：原子写 state=done，再删锁。</summary>
         public static void MarkTaskFinished()
         {
-            // **拿不到写入闸就整体放弃，包括删锁。**（P1-1，RC 阻断项）
+            // **收尾必须收敛，不能因为一次 100ms 的锁竞争就永久放弃。**（P1-B）
             //
-            // 上一版在这里刻意「不对称」：拿不到闸也照删锁，理由是
-            // 「收尾让磁盘状态更简洁」。那个推理漏掉了外部程序——**搬迁**。
+            // 这里有两个互相拉扯的要求，两个都不能丢：
             //
-            // 真实交错（GPT6 报的就是这条，已复核成立）：
+            //   ① 拿不到闸时**不能**去改状态与锁（P1-1，RC 阻断项）
+            //      搬迁持闸时，TaskState.json 与 job.lock 都属于「正在被搬走的那棵树」。
+            //      此时删锁会留下「active + 无锁」或「锁已被复制走」的假现场，
+            //      下次启动会按崩溃删除用户已生成的产物。
             //
-            //   1. 任务 active，产物目录有 `.auto7z-owner`，job.lock 存在
-            //   2. 用户勾选便携模式 → 搬迁持闸 → 正在复制数据目录
-            //   3. 任务恰好结束 → MarkTaskFinished 取闸失败
-            //   4. 旧行为：仍执行 TryDeleteLock() → **锁被删了**
-            //   5. 搬迁把「已删锁」之后的时间点复制过去，或者反过来：
-            //      锁已被复制走、随后才被删 → 新目录里留下 active + 有效锁
-            //   6. 下次启动：active + 锁 + 旧 PID 已退出 ⇒ 按「上次崩溃」递归删除产物目录
+            //   ② 也不能「试一次就拿不到、直接 return」（P1-B）
+            //      LogService.WriteLog 在持读锁期间做目录创建 / 打开 / 写入 / 关闭。
+            //      磁盘或网络路径短暂卡顿超过 100ms，收尾就会被**静默丢弃**：
+            //      状态停在 active、锁还在、而 PID 随后退出 —— 下次启动
+            //      正是一个标准的「崩溃残留」现场，产物会被 DeleteOutputDirectory 清掉。
+            //      一次普通的日志 I/O 抖动，就足以让**已经成功完成**的任务产物消失。
             //
-            // 第 6 步删的是**用户已经成功生成的压缩包**。这是条件性数据丢失，
-            // 而它恰恰是为「状态更简洁」这个次要目标付出的代价 —— 不划算。
+            // 解法：**有界重试**。不是无限等（那会拖住 UI 线程、也可能永远等不到），
+            // 而是在一个明确的时间预算内反复尝试，任何一次成功就完整做完收尾。
             //
-            // 现在的规则很简单：**要么整段收尾完成，要么什么都不动。**
-            // 拿不到闸说明搬迁正在进行，此时状态与锁都属于「正在被搬走的那棵树」，
-            // 本进程不该再去改它。搬迁结束后由下一次启动的 RecoverUnderLock
-            // 按锁 + active 收敛（它会看到 PID 已退出，走精确清理），
-            // 那条路径有所有权标记校验，不会误删用户产物。
-            if (!MigrationGate.TryEnterWrite())
+            // 预算取 <see cref="FinishGateBudgetMs"/>：足够跨过常见的日志 I/O 抖动
+            // 与搬迁的复制阶段，又不至于让任务结束明显卡顿。
+            // 超预算仍未取到闸 —— 说明搬迁正在进行中，此时返回是安全的：
+            // 搬迁结束后下一次启动的 RecoverUnderLock 会按「锁 + active」收敛，
+            // 那条路径有所有权标记校验，不会误删产物。
+            bool entered = false;
+
+            // 用 Stopwatch 而不是 Environment.TickCount64：
+            // .NET Framework 4.7.2 的 Environment 没有 TickCount64（那是 .NET Core 2.0+ 才有）。
+            // Stopwatch 单调递增、不受系统时间调整影响，正是这里需要的。
+            var budget = System.Diagnostics.Stopwatch.StartNew();
+
+            while (true)
             {
-                // 不写日志：日志写入同样要取闸，这里取不到，写出去也是丢弃。
+                if (MigrationGate.TryEnterWrite())
+                {
+                    entered = true;
+                    break;
+                }
+
+                // 本线程正在搬迁（_suspendDepth > 0）：等下去只会自己等自己，
+                // 立即放弃。这是 TryEnterWrite 返回 false 的另一种原因，
+                // 与「别人持闸」必须区别对待。
+                if (MigrationGate.IsWritingByCurrentThread)
+                {
+                    return;
+                }
+
+                if (budget.ElapsedMilliseconds >= FinishGateBudgetMs) break;
+
+                // 短暂退让后重试。5ms 足以让出 CPU，又不会让重试次数膨胀。
+                Thread.Sleep(FinishGateRetrySleepMs);
+            }
+
+            if (!entered)
+            {
+                // 预算耗尽：搬迁仍在进行。这时**什么都不动**是安全的，
+                // 理由见上面 ①。不写日志 —— 日志写入同样要取闸，此刻写出去也是丢弃。
                 return;
             }
 
             try
             {
-                using (var mutex = AcquireMutex())
+                bool finished = false;
+
+                using (var mutex = AcquireMutex(immediate: false, retries: FinishMutexRetryCount))
                 {
-                    if (mutex == null) return;
+                    if (mutex != null)
+                    {
+                        // 先读出本次任务的产物目录，再写 done 把它清掉。
+                        // 本方法没有目录参数（调用点分散在压缩/解压/取消/失败各处），
+                        // 目录事实只存在于状态文件里 —— 读完就没得再问了。
+                        string currentJobId = _currentJobId;
 
-                    // 先读出本次任务的产物目录，再写 done 把它清掉。
-                    // 本方法没有目录参数（调用点分散在压缩/解压/取消/失败各处），
-                    // 目录事实只存在于状态文件里 —— 读完就没得再问了。
-                    string outputDir = GetValue(LoadState(), JobOutputDirKey);
+                        // **只收自己那个任务**（见 _currentJobId 的说明）。
+                        //
+                        // 状态文件是全局单槽，但程序允许两个实例并存：
+                        // 第二个实例的 MarkTaskStarted 在建锁处失败，它没有自己的状态，
+                        // 收尾时读到的却是第一个实例的 active 记录。
+                        // 若不加这道比对，它会把对方（仍在跑）的标记与锁一起清掉。
+                        if (!string.IsNullOrEmpty(currentJobId))
+                        {
+                            Dictionary<string, string> state = LoadState();
+                            string stateJobId = GetValue(state, JobIdKey);
 
-                    WriteState(StateDone, jobId: string.Empty, outputDirectory: string.Empty, startedAt: string.Empty);
+                            if (string.Equals(stateJobId, currentJobId, StringComparison.Ordinal))
+                            {
+                                string outputDir = GetValue(state, JobOutputDirKey);
 
-                    // **正常结束时删掉所有权标记，让产物目录保持干净。**
+                                WriteState(StateDone, jobId: string.Empty, outputDirectory: string.Empty, startedAt: string.Empty);
+
+                                // **正常结束时删掉所有权标记，让产物目录保持干净。**
+                                //
+                                // 标记只在「任务进行中」有意义：它的用途是让崩溃恢复能确认
+                                // 「这个目录确实是我的」。任务正常收尾后目录归用户所有，
+                                // 里面不该多出一个隐藏文件。
+                                //
+                                // 顺序是有意的：先写 done、再删标记。反过来（先删标记后写 done）
+                                // 若中间崩溃，留下的是「active + 无标记」的目录 ——
+                                // 恢复会因缺少归属证据而不敢删，凭空多出一份残片。
+                                RemoveOwnerMarker(outputDir);
+
+                                TryDeleteLock();
+                            }
+
+                            _currentJobId = null;
+                        }
+
+                        finished = true;
+                    }
+                }
+
+                if (!finished)
+                {
+                    // **拿不到互斥体时不能什么都不做。**
                     //
-                    // 标记只在「任务进行中」有意义：它的用途是让崩溃恢复能确认
-                    // 「这个目录确实是我的」。任务正常收尾后目录归用户所有，
-                    // 里面不该多出一个隐藏文件。
+                    // 早先这里直接 return，磁盘上留下的是
+                    //   TaskState.json = active、job.lock 在、产物目录里 .auto7z-owner 在
+                    // —— 正是下次启动眼里的「标准崩溃现场」，
+                    // 于是一份**已经成功交付**的产物会被 DeleteOutputDirectory 精确删掉。
                     //
-                    // 顺序是有意的：先写 done、再删标记。反过来（先删标记后写 done）
-                    // 若中间崩溃，留下的是「active + 无标记」的目录 ——
-                    // 恢复会因缺少归属证据而不敢删，凭空多出一份残片。
-                    RemoveOwnerMarker(outputDir);
-
-                    TryDeleteLock();
+                    // 退而求其次：只摘掉本次任务的所有权标记。标记消失后恢复侧
+                    // 走 ConservativeCleanup（清状态、删锁、**绝不删文件**），
+                    // 产物目录保住，代价只是残留状态需要下一次启动收敛。
+                    DetachOwnershipMarkerForCurrentJob();
                 }
             }
             catch
@@ -178,6 +303,39 @@ namespace Auto7z_WPF.Services
             finally
             {
                 MigrationGate.ExitWrite();
+            }
+        }
+
+        /// <summary>
+        /// 收尾未能拿到互斥体时的降级处理：**只**摘掉本进程那个任务的所有权标记。
+        ///
+        /// 为什么不退一步去写状态：状态文件的写入同样要互斥体保护，
+        /// 拿不到就写会把这个文件写成两半。而标记只是一个「归属证据」文件，
+        /// 删它是幂等的、也不改变任务本身的状态。
+        ///
+        /// 这一步必须做：没有它，一份已成功的产物会因为一次互斥体竞争
+        /// 而在下次启动时被当成崩溃残片删掉（纯数据丢失，且不留日志）。
+        /// </summary>
+        private static void DetachOwnershipMarkerForCurrentJob()
+        {
+            try
+            {
+                string currentJobId = _currentJobId;
+                if (string.IsNullOrEmpty(currentJobId)) return;
+
+                Dictionary<string, string> state = LoadState();
+                if (!string.Equals(GetValue(state, JobIdKey), currentJobId, StringComparison.Ordinal)) return;
+
+                RemoveOwnerMarker(GetValue(state, JobOutputDirKey));
+
+                _currentJobId = null;
+
+                LogService_Write("任务收尾未能取得状态互斥体：已摘除所有权标记，产物目录将在下次启动被保守保留",
+                    LogService.ErrorLevel.Warning);
+            }
+            catch
+            {
+                // 降级路径本身失败也只能放过：真正的主流程是任务已经交付。
             }
         }
 
@@ -236,11 +394,55 @@ namespace Auto7z_WPF.Services
             // —— 锁存在 ——
             string lockJobId = ReadLockJobId();
             int lockPid = ReadLockPid();
+            string lockStartTime = ReadLockStartTime();
 
-            // 关键安全检查：锁里的 PID 还活着 = 任务正在进行，跳过清理。
+            // 关键安全检查：锁里的进程还活着 = 任务正在进行，跳过清理。
             // 没有这一步，第二个实例启动时会误删第一个实例正在写的任务目录。
-            if (IsProcessAlive(lockPid))
+            //
+            // **必须连进程启动时间一起比，不能只看 PID（P2-02）。**
+            //
+            // Windows 会重用 PID。程序崩溃后重启，若旧 PID 恰好被分配给了
+            // 另一个无关进程：
+            //
+            //     Process.GetProcessById(旧PID) 成功
+            //     ⇒ 误判「原任务还在跑」⇒ 跳过清理
+            //     ⇒ 旧 job.lock 一直留着 ⇒ active 状态永远收敛不了
+            //     ⇒ 新任务 MarkTaskStarted 的 CREATE_NEW 也会失败
+            //
+            // 结果是任务状态恢复长期卡住、新一轮的崩溃保护建立不起来。
+            // 同一 PID + 同一启动时间才可能是同一个进程。
+            //
+            // **三态而不是布尔**：`Unknown`（锁文件读不到 PID、跨会话/高完整性级别
+            // 进程拒绝查询、StartTime 读不到）必须走保守清理 —— 只清锁与状态、
+            // 绝不删文件。早先这种情况被判成「已死」，于是另一份以管理员身份运行的
+            // 实例正在写的产物目录会被直接删掉（还会杀掉它的 7z 子进程）。
+            //
+            // 顺序是刻意的：先问「能不能查」（LockOwnerInspectionBlocked），
+            // 查不了就直接归入 Unknown，不再让 IsSameProcessAlive 的布尔结果
+            // 替它答「已死」这个题。
+            ProcessLiveness liveness;
+
+            if (lockPid <= 0 || LockOwnerInspectionBlocked(lockPid))
             {
+                liveness = ProcessLiveness.Unknown;
+            }
+            else
+            {
+                // 同一 PID + 同一启动时间才可能是同一个进程（P2-02 的身份判据）。
+                liveness = IsSameProcessAlive(lockPid, lockStartTime)
+                    ? ProcessLiveness.Alive
+                    : ProcessLiveness.Dead;
+            }
+
+            if (liveness == ProcessLiveness.Alive)
+            {
+                // 任务正在进行，任何文件都不能动。
+                return;
+            }
+
+            if (liveness == ProcessLiveness.Unknown)
+            {
+                ConservativeCleanup("无法确认锁文件里记录的进程是否仍在运行");
                 return;
             }
 
@@ -401,9 +603,17 @@ namespace Auto7z_WPF.Services
                 JsonConfig.WriteFile(tmp, JsonConfig.Build(entries, isBoolean), AppPaths.DataDirectory);
 
                 // fsync：确保数据真正落盘，再原子替换，避免替换后只剩半截文件。
+                //
+                // **必须以可写句柄打开**。.NET 的 `FileStream.Flush(true)` 只有在
+                // `CanWrite == true` 时才会真正调用 FlushFileBuffers；早先这里用的是
+                // `FileMode.Open, FileAccess.Read` —— 那不是「同步落盘」，而是一个空操作：
+                // 注释声称的 fsync 从未发生，`File.Replace` 只保证名字切换原子，
+                // 不保证内容已经持久化。断电后状态文件可能是 0 字节/半截，
+                // 与 .bak 双双不可用时恢复侧只能保守清理，本次崩溃的残留目录
+                // 从此永远清不掉。
                 try
                 {
-                    using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    using (var fs = new FileStream(tmp, FileMode.Open, FileAccess.Write, FileShare.None))
                     {
                         fs.Flush(true);
                     }
@@ -463,11 +673,23 @@ namespace Auto7z_WPF.Services
 
         #region 锁文件
 
-        // 独占创建锁文件；返回 true 表示本进程成为唯一任务持有者。
+        // 锁文件格式（逐行）：
+        //   1. jobId
+        //   2. PID
+        //   3. 任务开始时间（UTC ISO-8601）
+        //   4. **进程启动时间**（UTC ISO-8601）—— P2-02 新增
+        //
+        // 第 4 行与第 3 行是两件事，不能混用：
+        //   · 第 3 行是「这个任务什么时候开始」，用于业务展示与清理判定；
+        //   · 第 4 行是「这个进程什么时候起来的」，用于**证明 PID 指向的还是同一个进程**。
+        //
+        // Windows 会重用 PID。崩溃重启后若旧 PID 被别的进程占用，
+        // 只凭第 2 行会让恢复逻辑误判「原任务还在跑」，从而永久卡住 active 状态。
+        // 恢复侧用 IsSameProcessAlive 同时比对 PID 与第 4 行。
         private static bool TryCreateLock(out string jobId, out string startedAt)
         {
             jobId = Guid.NewGuid().ToString("N");
-            startedAt = DateTime.UtcNow.ToString("o", System.Globalization.CultureInfo.InvariantCulture);
+            startedAt = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
 
             try
             {
@@ -477,6 +699,7 @@ namespace Auto7z_WPF.Services
                     writer.WriteLine(jobId);
                     writer.WriteLine(Process.GetCurrentProcess().Id);
                     writer.WriteLine(startedAt);
+                    writer.WriteLine(GetCurrentProcessStartTimeUtc());
                     writer.Flush();
                     fs.Flush(true);
                 }
@@ -522,6 +745,28 @@ namespace Auto7z_WPF.Services
             return 0;
         }
 
+        /// <summary>
+        /// 当前进程的启动时间（UTC ISO-8601），写进锁文件第 4 行。
+        ///
+        /// 取不到时返回空串 —— 写入方不应该因为读不到一个诊断值就让整个锁建不起来。
+        /// 恢复侧见到空串会退回「只比 PID」（兼容分支），不会因此卡死。
+        /// </summary>
+        private static string GetCurrentProcessStartTimeUtc()
+        {
+            try
+            {
+                return Process.GetCurrentProcess().StartTime
+                    .ToUniversalTime()
+                    .ToString("o", CultureInfo.InvariantCulture);
+            }
+            catch
+            {
+                // 极少数情况下读不到 StartTime（受保护进程、权限受限）。
+                // 这不是致命信息：留空比让建锁失败更安全。
+                return string.Empty;
+            }
+        }
+
         private static bool IsProcessAlive(int pid)
         {
             if (pid <= 0) return false;
@@ -536,6 +781,190 @@ namespace Auto7z_WPF.Services
             {
                 // 进程不存在或已退出：都视为「已死」，可以清理。
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// 读锁文件第 3 行的进程启动时间（UTC ISO-8601，见 <see cref="TryCreateLock"/>）。
+        ///
+        /// 老版本锁文件只有两行，这里返回空串；调用方据此退回到
+        /// 「只比 PID」的旧判据 —— 兼容升级前留下的锁，不至于让它们卡住恢复。
+        /// </summary>
+        private static string ReadLockStartTime()
+        {
+            try
+            {
+                var lines = File.ReadAllLines(LockFilePath, _utf8NoBom);
+                // **索引是 3，不是 2。**
+                //
+                // 锁文件四行：0=jobId、1=PID、2=任务开始时间、3=**进程启动时间**。
+                // 第 2 行与第 3 行是两件不同的事：
+                //   · 第 2 行「这个任务什么时候开始」—— 业务时间，不是身份证据；
+                //   · 第 3 行「这个进程什么时候起来的」—— 用于证明 PID 指向的还是同一个进程。
+                //
+                // 第一版这里写成 `Length > 2` + `lines[2]`：读到的其实是**任务开始时间**。
+                // 拿它去和 `process.StartTime` 比，两者必然相差很大（任务可能在进程
+                // 启动几分钟后才开始），于是**所有活着的任务都会被判成「进程已退出」**，
+                // 恢复逻辑会去删一个正在跑的任务的产物目录。
+                //
+                // 这是本轮唯一一处被自己的检查器当场抓住的实现错误 ——
+                // 靠的正是「PID 与启动时间都匹配 → 应判为同一进程」那条正向断言。
+                var lines2 = File.ReadAllLines(LockFilePath, _utf8NoBom);
+                if (lines2 != null && lines2.Length > 3) return (lines2[3] ?? string.Empty).Trim();
+            }
+            catch
+            {
+                // 读不到就当「没有启动时间」，由调用方走兼容分支。
+            }
+            return string.Empty;
+        }
+
+        /// <summary>锁文件记录的那个进程的三态存活判定结果。</summary>
+        private enum ProcessLiveness
+        {
+            /// <summary>同一个进程还活着：任务正在进行，**任何文件都不能动**。</summary>
+            Alive,
+
+            /// <summary>确认已退出（进程不存在，或 PID 已被别的进程占用）：可以清理。</summary>
+            Dead,
+
+            /// <summary>
+            /// **无法判定** —— 锁文件读不到 PID、进程是别的高完整性级别/别的会话里的对象、
+            /// 查询被拒绝。这种情形既不能当成「还活着」（会让残留永远收敛不了），
+            /// 更不能当成「已死」（会去删一个正在跑的任务的产物目录）。
+            /// 一律走 ConservativeCleanup：只清锁与状态、绝不删文件。
+            /// </summary>
+            Unknown
+        }
+
+        /// <summary>
+        /// 锁文件里记录的那个进程**是否仍是同一个进程**还活着（P2-02）。
+        ///
+        /// 只比 PID 不够：Windows 会重用 PID。程序崩溃重启后，旧 PID 若被分配给
+        /// 另一个无关进程，`IsProcessAlive` 会返回 true，于是：
+        ///
+        ///   · 启动恢复以为原任务还在跑，跳过清理；
+        ///   · 旧 job.lock 一直留着，active 状态永远收敛不了；
+        ///   · 新任务 `TryCreateLock` 的 CREATE_NEW 持续失败，崩溃保护建立不起来。
+        ///
+        /// 判据：PID 相同 **且** 启动时间相同，才算同一个进程。
+        /// 锁里没有启动时间（升级前留下的旧锁）时退回只比 PID，
+        /// 这样既有锁不会把恢复永久卡死。
+        ///
+        /// **注意：「无法判定」不在本方法的返回值里表达**（布尔装不下三态）。
+        /// 恢复流程必须先用 <see cref="ProbeLockOwnerLiveness"/> 排除「无法判定」，
+        /// 再落到这里 —— 早先的 `catch { return false; }` 把
+        /// 「进程不存在」与「有权限制读不到 StartTime」合并成「已死」，
+        /// 于是另一份**以管理员身份运行**的实例正在写的产物目录会被直接删掉。
+        /// </summary>
+        /// <param name="pid">锁文件记录的 PID。</param>
+        /// <param name="recordedStartTime">锁文件第 4 行（进程启动时间，UTC ISO-8601），可能为空。</param>
+        private static bool IsSameProcessAlive(int pid, string recordedStartTime)
+        {
+            if (pid <= 0) return false;
+
+            try
+            {
+                using (var process = Process.GetProcessById(pid))
+                {
+                    if (process.HasExited) return false;
+
+                    // 没有记录启动时间：升级前留下的旧格式锁（只有 3 行）。
+                    // 退回「只比 PID」，这样既有锁不会把恢复永久卡死。
+                    if (string.IsNullOrEmpty(recordedStartTime)) return true;
+
+                    // **样式标志不能乱组合。**
+                    //
+                    // 第一版写的是 `RoundtripKind | AdjustToUniversal` ——
+                    // 这两个是**互斥**的，`DateTime.TryParse` 会直接抛 ArgumentException。
+                    // 异常被下面的 catch 吞掉，于是整个方法**永远返回 false**：
+                    // 所有活着的任务都被判成「进程已退出」，恢复逻辑会去删
+                    // 一个正在跑的任务的产物目录 —— 比原来的 PID 重用问题更严重。
+                    //
+                    // 现在只用 RoundtripKind：锁里写的就是 "o" 格式带 Z 的 UTC，
+                    // 解析出来 Kind 即 Utc。
+                    DateTime recorded;
+                    if (!DateTime.TryParse(recordedStartTime,
+                            CultureInfo.InvariantCulture,
+                            DateTimeStyles.RoundtripKind,
+                            out recorded))
+                    {
+                        // 记录值无法解析：当作「不是同一个进程」会误删正在跑的任务，
+                        // 当作「是」又可能永久卡住。选择保守的一侧 ——
+                        // 宁可多留一次锁（下次启动仍能再判），也不能误删产物。
+                        return true;
+                    }
+
+                    DateTime recordedUtc = recorded.Kind == DateTimeKind.Utc
+                        ? recorded
+                        : recorded.ToUniversalTime();
+
+                    DateTime actual = process.StartTime.ToUniversalTime();
+
+                    // 允许 2 秒误差：StartTime 与写锁时的取值来源不同
+                    // （一个来自内核、一个是写入方自己算的），不是逐位相等。
+                    double deltaSeconds = Math.Abs((actual - recordedUtc).TotalSeconds);
+                    return deltaSeconds <= 2.0;
+                }
+            }
+            catch
+            {
+                // 进程不存在 / 已退出：视为「已死」。
+                //
+                // **无权读 StartTime 也会落到这里** —— 所以调用前必须先过
+                // ProbeLockOwnerLiveness 的「能否查询」判定，别让这里替它答三态的题。
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 锁文件里那个 PID 的进程信息**是否因权限/会话隔离而无法查询**。
+        ///
+        /// 返回 false 只表示「查询这条路是通的」：进程不存在（ArgumentException）也算通 ——
+        /// 那正是「确认已退出」的可靠来源。
+        /// </summary>
+        private static bool LockOwnerInspectionBlocked(int pid)
+        {
+            Process process;
+            try
+            {
+                process = Process.GetProcessById(pid);
+            }
+            catch (ArgumentException)
+            {
+                // 该 PID 上没有进程在跑：不是「问不到」，是「确认没有」。
+                return false;
+            }
+            catch
+            {
+                // 访问被拒 / 会话隔离：问不到。
+                return true;
+            }
+
+            using (process)
+            {
+                try
+                {
+                    if (process.HasExited) return false;
+                }
+                catch
+                {
+                    return true;
+                }
+
+                try
+                {
+                    // StartTime 是真正需要「更高权限」的那一项：跨会话或受保护进程
+                    // 常常是 HasExited 能读、StartTime 读不到。这里只探测可读性，
+                    // 真正的比较仍在 IsSameProcessAlive 里。
+                    DateTime ignored = process.StartTime;
+                    GC.KeepAlive(ignored);
+                    return false;
+                }
+                catch
+                {
+                    return true;
+                }
             }
         }
 
@@ -789,26 +1218,89 @@ namespace Auto7z_WPF.Services
 
         #region 互斥体
 
-        private static Mutex AcquireMutex(bool immediate = false)
+        /// <summary>
+        /// 互斥体的作用域包装：**Dispose 时先 ReleaseMutex、再关句柄**。
+        ///
+        /// 早先三个调用点都是 `using (var mutex = AcquireMutex())`，
+        /// 退出作用域只关句柄、**从不 ReleaseMutex**。Windows 的语义是：
+        /// 关闭句柄**不释放所有权**，所有权一直属于那条线程，直到线程退出或对象被销毁。
+        /// 只要此刻还有另一个句柄（另一个实例正在 WaitOne），对象就不会销毁 ——
+        /// 于是所有者线程已经没有句柄却仍「持有」互斥量，竞争者 `WaitOne(1000)`
+        /// 必然超时（不是 AbandonedMutexException，因为所有者线程还活着），
+        /// 下面那段「上个主人横死」的恢复分支在这种最常见的争用形态下根本不会触发。
+        ///
+        /// 后果是竞争失败方在 MarkTaskStarted / MarkTaskFinished / CleanupStaleTask
+        /// 里全部**静默放弃**：收尾丢失、崩溃保护建不起来、启动恢复被跳过。
+        /// </summary>
+        private sealed class MutexScope : IDisposable
+        {
+            private readonly Mutex _mutex;
+            private bool _owned;
+
+            public MutexScope(Mutex mutex)
+            {
+                _mutex = mutex;
+                _owned = true;
+            }
+
+            public void Dispose()
+            {
+                if (_mutex == null) return;
+
+                if (_owned)
+                {
+                    _owned = false;
+                    try
+                    {
+                        // 必须在关句柄之前显式交还所有权。
+                        _mutex.ReleaseMutex();
+                    }
+                    catch
+                    {
+                        // 非持有线程调用会抛 ApplicationException；
+                        // 那种情况下所有权随线程/对象销毁收敛，关句柄仍然是对的。
+                    }
+                }
+
+                try { _mutex.Dispose(); } catch { /* 释放失败无碍 */ }
+            }
+        }
+
+        private static MutexScope AcquireMutex(bool immediate = false, int retries = 1)
         {
             Mutex mutex = null;
             try
             {
                 mutex = new Mutex(false, MutexName);
 
-                bool acquired;
-                try
+                bool acquired = false;
+
+                // retries > 1：有界重试（收尾路径用）。
+                // 单次 WaitOne 失败不代表「别人正在用」，也可能只是刚好撞上一个
+                // 毫秒级的写入方；而收尾被丢弃的代价是产物目录被当成崩溃残片删掉，
+                // 值得在这条路径上多试几次。等待预算由调用方按次数换算，不会无限等。
+                int attempts = retries < 1 ? 1 : retries;
+
+                for (int attempt = 0; attempt < attempts && !acquired; attempt++)
                 {
-                    acquired = mutex.WaitOne(immediate ? 0 : 1000);
-                }
-                catch (AbandonedMutexException)
-                {
-                    // 上一个持有者没 ReleaseMutex 就退出了（进程被杀、线程异常终止）。
-                    // 关键：这种情况下本线程**已经拿到**互斥体，异常只是通知「上一个主人是横死的」。
-                    // 早先这里被外层 catch 一并吞掉、返回 null，于是「清理残留」这条路径
-                    // 恰好在上一次崩溃之后最需要它的时候静默失效 —— 锁和 active 状态会一直留在盘上，
-                    // 下次启动仍能清（PID 已死），但当次调用完全没做事，且不留任何痕迹。
-                    acquired = true;
+                    try
+                    {
+                        acquired = mutex.WaitOne(immediate ? 0 : 1000);
+                    }
+                    catch (AbandonedMutexException)
+                    {
+                        // 上一个持有者没 ReleaseMutex 就退出了（进程被杀、线程异常终止）。
+                        // 关键：这种情况下本线程**已经拿到**互斥体，异常只是通知「上一个主人是横死的」。
+                        // 早先这里被外层 catch 一并吞掉、返回 null，于是「清理残留」这条路径
+                        // 恰好在上一次崩溃之后最需要它的时候静默失效 —— 锁和 active 状态会一直留在盘上，
+                        // 下次启动仍能清（PID 已死），但当次调用完全没做事，且不留任何痕迹。
+                        acquired = true;
+                    }
+
+                    if (!acquired && attempt + 1 < attempts)
+                    {
+                        Thread.Sleep(FinishMutexRetrySleepMs);
+                    }
                 }
 
                 if (!acquired)
@@ -816,7 +1308,8 @@ namespace Auto7z_WPF.Services
                     mutex.Dispose();
                     return null;
                 }
-                return mutex;
+
+                return new MutexScope(mutex);
             }
             catch
             {

@@ -13,7 +13,7 @@ using Auto7z_WPF.Services;
 
 namespace Auto7z_WPF
 {
-    public class Auto7zViewModel : ObservableObject
+    public class Auto7zViewModel : WindowChromeViewModel
     {
         #region 状态字段与构造
         private readonly ConfigService _configService;
@@ -110,9 +110,8 @@ namespace Auto7z_WPF
             _languageService = new LanguageService();
             _languageService.LanguageChanged += (s, e) => OnLanguageChanged();
 
-            CloseCommand = new RelayCommand<object>(_ => RequestClose?.Invoke(this, EventArgs.Empty));
-            MinimizeCommand = new RelayCommand<object>(_ => RequestMinimize?.Invoke(this, EventArgs.Empty));
-            AboutCommand = new RelayCommand<object>(_ => RequestShowAbout?.Invoke(this, EventArgs.Empty));
+            // 标题栏三个命令（关闭 / 最小化 / 关于）由基类 WindowChromeViewModel
+            // 在自己的构造函数里建好 —— 这里不需要再做任何事。
             // 手工保存：只有主窗口绑了 Ctrl+S，其余窗口拿到同一个 ViewModel 也能执行，
             // 但它们不会显示这个快捷键 —— 命令本身不做「当前窗口」判断，判断留给 XAML。
             SaveConfigCommand = new RelayCommand<object>(_ => SaveConfigWithFeedback());
@@ -153,13 +152,9 @@ namespace Auto7z_WPF
 
         #region 配置装载与便携模式
 
-        public event EventHandler RequestClose;
 
         public event EventHandler OutputPathInvalidated;
 
-        public event EventHandler RequestMinimize;
-
-        public event EventHandler RequestShowAbout;
 
         public event EventHandler TaskCompleted;
 
@@ -337,12 +332,18 @@ namespace Auto7z_WPF
 #endif
 
         #endregion
-        #region 便携数据目录搬迁
-        // 搬迁的六步实现已提取到 Services.DataDirectoryMover：
+
+        // 便携数据目录的搬迁实现已提取到 Services.DataDirectoryMover。
+        //
         // 那块逻辑全是 static、不碰实例状态，只依赖 AppPaths 与文件系统，
-        // 属于「文件系统搬迁」这个独立职责（核心风险是删到哪里，而不是界面怎么显示）。
-        // 本类只负责「该不该搬」的判定与副作用（日志、外壳注册）。
-        #endregion
+        // 属于「文件系统搬迁」这个独立职责（核心风险是删到哪里，
+        // 而不是界面怎么显示）。本类只负责「该不该搬」的判定与副作用
+        // （写日志、重新注册外壳）。
+        //
+        // 这里保留这段说明而不是留一个空的 #region：
+        // 空的 region 会让读者以为代码丢了，而这段交代能直接回答
+        // 「搬迁逻辑去哪了」。
+
         #region 配置保存与关闭收尾
         /// <summary>
         /// 把当前设置写进配置文件。返回是否真的写成功 ——
@@ -840,9 +841,6 @@ namespace Auto7z_WPF
             => _toggleModePanelCommand ?? (_toggleModePanelCommand = new RelayCommand<object>(_ => IsModePanelVisible = !IsModePanelVisible));
 
         public ICommand SelectOperationModeCommand { get; }
-        public ICommand CloseCommand { get; }
-        public ICommand MinimizeCommand { get; }
-        public ICommand AboutCommand { get; }
         public ICommand EggClickCommand { get; }
         public ICommand SaveConfigCommand { get; }
 
@@ -1999,15 +1997,28 @@ namespace Auto7z_WPF
         private void StartExtract(Action<ProgressInfo> report, string archiveOverride)
         {
             var batch = _pendingBatch;
-            if (batch.IsEmpty && string.IsNullOrWhiteSpace(archiveOverride))
-            {
-                CompleteWithoutWork(report);
-                return;
-            }
 
-            string archive = !string.IsNullOrWhiteSpace(archiveOverride)
-                ? archiveOverride
-                : batch.Files[0].Path;
+            // **先把「要解压哪个归档」定下来，再判有没有活干。**
+            //
+            // 早先是 `if (batch.IsEmpty && archiveOverride 为空) 直接返回`，
+            // 然后 `archiveOverride 非空 ? 用它 : batch.Files[0].Path`。
+            // 逻辑是对的 —— 走到 `Files[0]` 时 batch 一定非空 —— 但那需要
+            // 读者自己把两个相反的否定条件在脑子里对一遍。
+            // 静态检查器也读不出来，每次扫描都要人工复核这一处。
+            //
+            // 改成「先取值、取不到才算没活干」：`Files[0]` 只出现在
+            // 明确的 `!batch.IsEmpty` 分支里，安全性与意图都直接可读。
+            string archive = archiveOverride;
+            if (string.IsNullOrWhiteSpace(archive))
+            {
+                if (batch.IsEmpty)
+                {
+                    CompleteWithoutWork(report);
+                    return;
+                }
+
+                archive = batch.Files[0].Path;
+            }
 
             ExtractOne(report, archive);
         }

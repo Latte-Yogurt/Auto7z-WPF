@@ -21,6 +21,21 @@ namespace Auto7z_WPF.Services
 
         private const char PathSeparator = '\n';
 
+        // 接收确认协议（P2-03）。两段固定短串：接收方按字节回写，发送方只认 AckOk。
+        private const string AckOk = "AUTO7Z_ACK_OK";
+        private const string AckFail = "AUTO7Z_ACK_FAIL";
+
+        /// <summary>等 ACK 的上限（毫秒）。接收方要解析共享内存并排队，正常是毫秒级。</summary>
+        private const int AckTimeoutMs = 5000;
+
+        /// <summary>
+        /// 请求载荷的字节上限。
+        ///
+        /// 外壳扩展传的是路径串：200 条长路径约 40KB，取 8MB 有极大余量。
+        /// 上限存在是为了挡住「长度字段被读成天文数字 → 申请巨量内存」。
+        /// </summary>
+        private const int MaxPayloadBytes = 8 * 1024 * 1024;
+
         private Mutex _mutex;
         private volatile Thread _listener;
         private volatile bool _running;
@@ -92,7 +107,7 @@ namespace Auto7z_WPF.Services
             return sb.ToString();
         }
 
-        /// <summary>把路径发给已在运行的实例，对方接收成功返回 true。</summary>
+        /// <summary>把路径发给已在运行的实例，**对方确认已接收**才返回 true。</summary>
         /// <param name="paths">要处理的路径。</param>
         /// <param name="mode">模式开关（-a / -z / -uz），null 表示沿用对方当前模式。</param>
         public static bool SendToRunningInstance(string[] paths, string mode = null)
@@ -101,24 +116,149 @@ namespace Auto7z_WPF.Services
 
             try
             {
-                using (var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.Out))
+                using (var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
                 {
                     // 对方可能刚抢到互斥量、还没把监听建好，所以留 5 秒而不是立刻放弃。
                     pipe.Connect(5000);
 
-                    // 路径里可能带空格、引号与中文，用换行分隔整体写出，既不拼命令行也不受参数个数限制。
+                    // 路径里可能带空格、引号与中文，用换行分隔整体写出，
+                    // 既不拼命令行也不受参数个数限制。
                     byte[] data = Encoding.UTF8.GetBytes(BuildPayload(paths, mode));
+
+                    // **写「4 字节长度 + 载荷」，不靠关写端来定界。**
+                    //
+                    // 服务端不再用 StreamReader.ReadToEnd()：那要等写端关闭才返回，
+                    // 而与「等 ACK」叠加就会互等（服务端等 EOF、客户端等 ACK）。
+                    // 长度前缀让服务端不必等 EOF 就能读满整条请求。
+                    byte[] header = BitConverter.GetBytes(data.Length);
+                    pipe.Write(header, 0, header.Length);
                     pipe.Write(data, 0, data.Length);
                     pipe.Flush();
+
+                    return WaitForAck(pipe);
                 }
-                return true;
             }
             catch (Exception)
             {
+                // 连不上对方（它可能刚退出）：返回 false，让调用方自己处理。
                 return false;
             }
         }
+
+        /// <summary>
+        /// 等接收方回写接收确认（P2-03）。
+        ///
+        /// **判据是「对方是否明确接收」，不是「能不能读到字节」。**
+        ///   · 读到 ACK_OK   → 对方已把路径排进队列，返回 true；
+        ///   · 读到 ACK_FAIL → 对方解析出 0 条路径，返回 false，让调用方自己处理；
+        ///   · 超时 / 断连    → 返回 false。
+        ///
+        /// 超时这里**不能**当成成功：那正是 P2-03 要修的问题 ——
+        /// 「写进管道」不等于「对方收下了」。若接收方在读到数据后、执行回调前崩溃，
+        /// 发送方却当成功并退出，用户拖进来的文件就凭空消失了。
+        /// 超时取 5 秒：接收方要解析共享内存并排队，正常是毫秒级；
+        /// 5 秒足够覆盖它正忙的情形，又不会让用户明显等待。
+        /// </summary>
+        /// <param name="pipe">已写入请求、等待应答的客户端管道。</param>
+        /// <returns>对方明确接收返回 true。</returns>
+        private static bool WaitForAck(NamedPipeClientStream pipe)
+        {
+            // **同步客户端管道不支持 ReadTimeout。**
+            //
+            // 直接写 `pipe.ReadTimeout = ...` 会抛 InvalidOperationException
+            // （"此流上不支持超时"）—— NamedPipeClientStream 在非异步模式下
+            // 根本没有超时机制。异常被 catch 吞掉后返回 false，
+            // 表现为「交接一律失败、且只用几毫秒」，是最难查的一种。
+            //
+            // 正确做法：在**独立线程**上做阻塞读，主线程限时等结果。
+            // 既有超时语义，又不必把管道改成异步模式。
+            bool? result = null;
+            var reader = new Thread(() =>
+            {
+                try
+                {
+                    byte[] buffer = new byte[32];
+                    int read = pipe.Read(buffer, 0, buffer.Length);
+                    if (read <= 0) { result = false; return; }
+
+                    string reply = Encoding.UTF8.GetString(buffer, 0, read).Trim();
+                    result = string.Equals(reply, AckOk, StringComparison.Ordinal);
+                }
+                catch
+                {
+                    // 管道断开 / 对方崩溃：按「未确认」处理。
+                    result = false;
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "Auto7z 等接收确认"
+            };
+            reader.Start();
+
+            // 预算内等到结论就用结论；超时仍没回来按「未确认」处理 ——
+            // 那意味着接收方没能在预算内确认收下，发送方应当自己接住这批文件。
+            if (!reader.Join(AckTimeoutMs)) return false;
+
+            return result == true;
+        }
+
         #endregion
+
+        /// <summary>
+        /// 从管道读一个 4 字节小端整数（请求载荷的长度前缀）。
+        ///
+        /// 读不满返回 -1：调用方据此判为坏请求并回 ACK_FAIL，
+        /// 而不是当成 0 长度继续往下走。
+        /// </summary>
+        /// <param name="pipe">服务端管道。</param>
+        /// <returns>载荷长度；读不全返回 -1。</returns>
+        private static int ReadInt32(NamedPipeServerStream pipe)
+        {
+            byte[] buf = new byte[4];
+            int offset = 0;
+            while (offset < 4)
+            {
+                int n = pipe.Read(buf, offset, 4 - offset);
+                if (n <= 0) return -1;
+                offset += n;
+            }
+            return BitConverter.ToInt32(buf, 0);
+        }
+
+        /// <summary>
+        /// 回写接收确认（P2-03）。
+        ///
+        /// 写失败不影响接收方继续处理任务 —— 那只是让发送方按「未确认」回退，
+        /// 最坏情况是多处理一次；反过来因为 ACK 写失败就丢掉已接受的任务，才是真的丢文件。
+        /// 所以这里吞掉异常。
+        /// </summary>
+        /// <param name="pipe">服务端管道。</param>
+        /// <param name="reply">要回写的应答串。</param>
+        private static void WriteAck(NamedPipeServerStream pipe, string reply)
+        {
+            try
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(reply);
+                pipe.Write(bytes, 0, bytes.Length);
+                pipe.Flush();
+
+                // **必须等应答真正离开本进程再返回。**
+                //
+                // 写完 ACK 后，ListenLoop 紧接着就会 continue → finally 里 Dispose 管道。
+                // 若此时数据还躺在管道缓冲区里，连接一断客户端就只读到 0 字节，
+                // 于是把一次成功的交接误判成「未接收」并回退自己又处理一遍
+                // —— 正是 P2-03 要消除的重复处理。
+                //
+                // WaitForPipeDrain 阻塞到客户端把数据读走为止。
+                pipe.WaitForPipeDrain();
+            }
+            catch
+            {
+                // 发送方可能已超时放弃：写不出去就算了，任务已经在接收方排好了。
+            }
+        }
+
 
         #region 互斥量与监听
         /// <summary>尝试成为唯一实例，抢到互斥量返回 true。</summary>
@@ -172,8 +312,10 @@ namespace Auto7z_WPF.Services
 #endif
                     // 每轮都新建一个服务端管道：一个实例只服务一次连接，
                     // 复用同一个会让第二个客户端永远等不到接应。
+                    //
+                    // **InOut 而不是 In**：要给发送方回 ACK（P2-03）。
                     pipe = new NamedPipeServerStream(
-                        PipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                        PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
 
                     bool stopRequested;
                     lock (_lifecycleLock)
@@ -218,30 +360,68 @@ namespace Auto7z_WPF.Services
                     // 唤醒后立刻复查：可能是 Dispose 关掉管道才让我们出来的。
                     if (!_running) return;
 
-                    using (var reader = new StreamReader(pipe, Encoding.UTF8))
+                    // **按「长度前缀」读，而不是 ReadToEnd。**
+                    //
+                    // ReadToEnd 要等写端关闭才返回，而发送方写完还要等 ACK ——
+                    // 两边互等。长度前缀让这里不必等 EOF 就能读满整条请求。
+                    pipe.ReadMode = PipeTransmissionMode.Byte;
+
+                    int length = ReadInt32(pipe);
+                    if (length <= 0 || length > MaxPayloadBytes)
                     {
-                        string text = reader.ReadToEnd();
-                        if (string.IsNullOrWhiteSpace(text)) continue;
+                        // 长度非法：明确告诉发送方「没有接收」，让它回退自己处理。
+                        WriteAck(pipe, AckFail);
+                        continue;
+                    }
 
-                        var paths = new List<string>();
-                        string mode = null;
+                    byte[] buffer = new byte[length];
+                    int offset = 0;
+                    while (offset < length)
+                    {
+                        int n = pipe.Read(buffer, offset, length - offset);
+                        if (n <= 0) break;
+                        offset += n;
+                    }
 
-                        foreach (string line in text.Split(PathSeparator))
+                    string text = offset == length ? Encoding.UTF8.GetString(buffer) : null;
+                    if (string.IsNullOrWhiteSpace(text))
+                    {
+                        WriteAck(pipe, AckFail);
+                        continue;
+                    }
+
+                    var paths = new List<string>();
+                    string mode = null;
+
+                    foreach (string line2 in text.Split(PathSeparator))
+                    {
+                        string trimmed = line2.Trim();
+
+                        // 头部可能带模式标记：认出来就取走，不当路径。
+                        if (trimmed.StartsWith(ModeMarker, StringComparison.OrdinalIgnoreCase))
                         {
-                            string trimmed = line.Trim();
-
-                            // 头部可能带模式标记：认出来就取走，不当路径。
-                            if (trimmed.StartsWith(ModeMarker, StringComparison.OrdinalIgnoreCase))
-                            {
-                                string value = trimmed.Substring(ModeMarker.Length).Trim();
-                                if (value.Length > 0) mode = value;
-                                continue;
-                            }
-
-                            if (trimmed.Length > 0) paths.Add(trimmed);
+                            string value = trimmed.Substring(ModeMarker.Length).Trim();
+                            if (value.Length > 0) mode = value;
+                            continue;
                         }
 
-                        if (paths.Count > 0) onFiles(paths.ToArray(), mode);
+                        if (trimmed.Length > 0) paths.Add(trimmed);
+                    }
+
+                    if (paths.Count > 0)
+                    {
+                        // **先执行回调，再回 ACK。**
+                        //
+                        // ACK 的语义是「这批路径我已经排进队列了」。
+                        // 顺序反过来的话，一旦回调抛异常，发送方已经收到成功并退出，
+                        // 这批文件就没人处理 —— 那正是 P2-03 要消除的失败模式。
+                        onFiles(paths.ToArray(), mode);
+                        WriteAck(pipe, AckOk);
+                    }
+                    else
+                    {
+                        // 解析出 0 个路径：不能报成功，否则这批文件没人处理。
+                        WriteAck(pipe, AckFail);
                     }
                 }
                 catch (Exception)

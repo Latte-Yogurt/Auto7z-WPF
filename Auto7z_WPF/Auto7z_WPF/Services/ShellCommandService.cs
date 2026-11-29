@@ -173,15 +173,43 @@ namespace Auto7z_WPF.Services
             {
                 if (string.IsNullOrWhiteSpace(arg)) continue;
 
+                // **区分「格式像协议」与「确实是协议」，两者处理不同。**
+                //
+                // `#` 是合法 Windows 文件名字符，所以 `#backup.txt` 是一个**真实文件**；
+                // 而 `#name:bytes:event` 是外壳扩展写的共享内存协议参数。
+                //
+                // 早先这里无条件 `continue`：
+                //
+                //     Auto7z.exe "#backup.txt"
+                //
+                // `ReadPathMap` 解析失败返回 null，但 `continue` 照旧执行 ——
+                // 真实存在的文件既不进 paths、也不报错，用户看到「什么都没发生」。
+                //
+                // 但反过来「解析失败就一律当路径」也不对：格式完全符合协议、
+                // 只是映射打不开（外壳刚退出、共享内存已释放）时，
+                // `#NoSuchMap:123:NoSuchEvent` 会变成一个**不存在的文件路径**，
+                // 排在任务列表里等着报「找不到文件」。
+                //
+                // 所以按**格式**分流，而不是按解析是否成功分流：
+                //   · 格式符合协议（三段、第二段是数字）→ 这是协议参数，
+                //     无论映射能不能打开都**不**当路径；解析成功就取路径。
+                //   · 格式不符合 → 普通文件名，继续往下走路径处理。
+                //
+                // 判断函数用 LooksLikePathMap，只做**格式**校验，不碰共享内存。
                 if (arg.Length > 1 && arg[0] == MapPrefix)
                 {
-                    List<string> mapped = ReadPathMap(arg);
-                    if (mapped != null)
+                    if (LooksLikePathMap(arg))
                     {
-                        paths.AddRange(mapped);
-                        fromShell = true;
+                        List<string> mapped = ReadPathMap(arg);
+                        if (mapped != null)
+                        {
+                            paths.AddRange(mapped);
+                            fromShell = true;
+                        }
+                        continue;
                     }
-                    continue;
+
+                    // 格式不符合协议：当作普通文件名，继续往下走（不 continue）。
                 }
 
                 // 白名单命中才生效。这里逐一比对，未命中的一律不进 paths ——
@@ -276,6 +304,46 @@ namespace Auto7z_WPF.Services
         /// 解析共享内存参数（冒号是协议分隔符，不是中文标点），读出以 \0 分隔的 UTF-16 路径列表。
         /// 三段缺一不可，格式或长度不对就返回 null，调用方据此当成普通参数丢弃。
         /// </summary>
+        /// <summary>
+        /// 判断一个 `#` 开头的参数**格式上**是不是共享内存协议参数。
+        ///
+        /// 只做格式校验（`#name:bytes:event` 三段、第二段是合法数字、长度在上界内），
+        /// **不接触共享内存** —— 所以它和「映射此刻能不能打开」是两件事。
+        ///
+        /// 为什么要分开：`#` 是合法文件名字符。用「解析是否成功」来分流，
+        /// 会把「格式对但映射已释放」的协议参数当成一个不存在的文件路径；
+        /// 用「格式是否符合」来分流，才能同时满足：
+        ///
+        ///   · `#backup.txt`              → 格式不符 → 普通文件（真实存在就能用）
+        ///   · `#NoSuchMap:123:NoSuchEv` → 格式相符 → 协议参数（不当作文件）
+        /// </summary>
+        /// <param name="argument">以 `#` 开头的参数。</param>
+        /// <returns>格式符合协议返回 true。</returns>
+        private static bool LooksLikePathMap(string argument)
+        {
+            if (string.IsNullOrEmpty(argument) || argument[0] != MapPrefix) return false;
+
+            // 与 ReadPathMap 保持同一套格式判据。改一处必须改另一处，
+            // 否则会出现「格式判为协议、解析却按另一套规则拒绝」的错位。
+            string body = argument.Substring(1);
+            string[] parts = body.Split(':');
+            if (parts.Length != 3) return false;
+
+            if (parts[0].Length == 0) return false;
+
+            long totalBytes;
+            if (!long.TryParse(parts[1], NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out totalBytes))
+            {
+                return false;
+            }
+
+            const long MaxMapBytes = 64L * 1024 * 1024;
+            if (totalBytes <= 0 || totalBytes > MaxMapBytes) return false;
+
+            return true;
+        }
+
         private static List<string> ReadPathMap(string argument)
         {
             string body = argument.Substring(1);

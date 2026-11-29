@@ -1170,7 +1170,18 @@ namespace Auto7z_WPF.Services
                 // 立刻关闭 stdin：7z 只在需要输入时才读它，保持打开会让进程停在等待输入而不退出。
                 try { process.StandardInput.Close(); } catch { /* 有意忽略：进程可能已自行退出，关不上不影响读取输出 */ }
 
-                process.OutputDataReceived += (sender, e) =>
+                // 两个输出回调抽成**局部函数**而不是内联 lambda。
+                //
+                // 逻辑一字未改：捕获同一批闭包变量（stdout/stderr/锁/
+                // lastPercent/progress/markStreamEnd/callbackExited），
+                // Interlocked 与 try/finally 的位置也完全一致。
+                //
+                // 抽出来的理由只有一个：它们内联在 ExecuteCommand 里，
+                // 让这个方法涨到 224 行，读的人要跨过近百行回调才能
+                // 看到「启动进程 → 等它结束」的主线。命名之后主线一目了然，
+                // 而并发语义没有任何变化 —— 这类代码最怕的就是
+                // 为了「好看」而动了同步细节。
+                void OnStdout(object sender, DataReceivedEventArgs e)
                 {
                     // 无论走哪条 return，回调退出时都要记账（见 callbackExited 的说明）。
                     try
@@ -1206,9 +1217,9 @@ namespace Auto7z_WPF.Services
                     {
                         Interlocked.Decrement(ref callbackExited);
                     }
-                };
+                }
 
-                process.ErrorDataReceived += (sender, e) =>
+                void OnStderr(object sender, DataReceivedEventArgs e)
                 {
                     // 同上：回调退出时记账。
                     try
@@ -1228,7 +1239,10 @@ namespace Auto7z_WPF.Services
                     {
                         Interlocked.Decrement(ref callbackExited);
                     }
-                };
+                }
+
+                process.OutputDataReceived += OnStdout;
+                process.ErrorDataReceived += OnStderr;
 
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();

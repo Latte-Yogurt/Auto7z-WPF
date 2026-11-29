@@ -138,6 +138,7 @@
     <Compile Include="Services\TestHooks.cs" />
     <Compile Include="ViewModel\Auto7zViewModel.cs" />
     <Compile Include="ViewModel\ObservableObject.cs" />
+    <Compile Include="ViewModel\WindowChromeViewModel.cs" />
     <Page Include="AboutWindow.xaml">
       <SubType>Designer</SubType>
       <Generator>MSBuild:Compile</Generator>
