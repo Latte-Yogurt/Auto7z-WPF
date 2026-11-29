@@ -21,14 +21,13 @@ Auto7zShell/
 │   ├── ShellExtension.cpp 组件实现
 │   ├── ShellExtension.def 导出表
 │   ├── ShellProtocol.h    与主程序之间的传参约定
-│   ├── ShellResource.rc   菜单文字，三种语言各一套
-│   └── ShellExtension.obj 编译中间产物（由 cl 生成）
+│   └── ShellResource.rc   菜单文字，三种语言各一套
 └── build/                 构建产物
     ├── Auto7zShell.dll
     └── ShellResource.res
 ```
 
-`build\` 目录由构建工具创建，不在版本库里。`src\ShellExtension.obj` 是 `cl` 生成的中间文件，下次构建会被覆盖。
+`build\` 目录由构建工具创建，不在版本库里。`cl` 生成的对象文件与中间产物也落在 `build\`，不会污染 `src\`。
 
 ## 构建
 
