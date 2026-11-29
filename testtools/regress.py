@@ -110,21 +110,84 @@ LOCAL = DATA_ROOT / "Auto7z"
 CFG = LOCAL / "Auto7z.json"
 LOGS = LOCAL / "Logs"
 SZ = LOCAL / "7-Zip" / "7z.exe"
-ROOT = WORKSPACE / "regress"
+
+# **报告目录放在 %TEMP% 下，不再写进工程根。**
+#
+# 早先是 `WORKSPACE / "regress"` —— 每跑一次回归就在源码树里留下一个
+# `regress\report.txt`。这有两个坏处：
+#   1. 源码树被测试产物污染，`git status` 一直挂着未跟踪文件；
+#   2. 报告的写入时机是测试**结束时**，中途崩溃就留下一个半截文件，
+#      而它看起来像是「本来就该在那儿」的工程内容。
+#
+# 现在放进与其他套件同一个受控临时根（%TEMP%\Auto7zTest_data\regress_report），
+# 与 `test_env.MARKER` 保持一致 —— 这样 safe_rmtree 的白名单能管到它，
+# 跑完的清理逻辑不会漏掉。
+ROOT = Path(os.environ.get("TEMP", r"C:\Windows\Temp")) / "Auto7zTest_data" / "regress_report"
 
 ISSUES = []
 OUT = []
+
+# ---------------------------------------------------------------------------
+# 结构化记录（JSON 报告用）
+#
+# 只做「旁路采集」，不改变任何测试判定逻辑：say/bad 照旧往 OUT 里追加行，
+# 同时把「当前小节」与「失败项」记进下面两个容器。这样控制台与 txt 报告的
+# 行为一个字节都不变，JSON 只是多了一份可解析的并集。
+#
+# 为什么不改成「只有 JSON」：`run_regress.py` 靠正则匹配 stdout 里的
+# `TOTAL ISSUES: N` 判主回归是否通过（见 run_regress.py 里那处 re.search），
+# 把文本输出删掉会直接打断上层套件。
+# ---------------------------------------------------------------------------
+CURRENT_SECTION = {"id": None, "title": None}
+SECTIONS = []          # [{id, title, lines:[...], failures:[...]}]
+_STARTED_AT = None
+
+
+def _touch_section(section_id, title):
+    """切换当前小节；同一 id 再次出现时复用（有的小节会分多处打印）。"""
+    for sec in SECTIONS:
+        if sec["id"] == section_id:
+            CURRENT_SECTION["id"] = section_id
+            CURRENT_SECTION["title"] = title
+            return sec
+    sec = {"id": section_id, "title": title, "lines": [], "failures": []}
+    SECTIONS.append(sec)
+    CURRENT_SECTION["id"] = section_id
+    CURRENT_SECTION["title"] = title
+    return sec
+
+
+def _current():
+    for sec in SECTIONS:
+        if sec["id"] == CURRENT_SECTION["id"]:
+            return sec
+    return None
 
 
 def say(s):
     OUT.append(s)
     print(s)
 
+    # 小节标题：`##### T01: 压缩格式 #####` → id=T01, title=压缩格式
+    stripped = s.strip()
+    if stripped.startswith("#####") and stripped.endswith("#####"):
+        inner = stripped.strip("#").strip()
+        sid, _, title = inner.partition(":")
+        _touch_section(sid.strip() or inner, title.strip() or inner)
+        return
+
+    sec = _current()
+    if sec is not None:
+        sec["lines"].append(s.rstrip())
+
 
 def bad(s):
     ISSUES.append(s)
     OUT.append("  !! " + s)
     print("  !! " + s)
+    sec = _current()
+    if sec is not None:
+        sec["failures"].append(s)
 
 
 def find_lang_dir():
@@ -399,16 +462,18 @@ def shell_menu_registered():
 
 
 def main():
-    # 报告写到工程根的 regress\ 目录（给人看，跑完还留在这儿方便查）。
-    # 测试产物写到受控临时目录（给测试用，跑完统一清）。
-    # 这样工程里只多一个 report.txt，不会攒下一堆压缩包、临时文件。
-    # 注意：ROOT 是**工程根下的报告目录**（<workspace>\regress），不是受控临时目录，
-    # 所以不能用 safe_rmtree —— 它的白名单只放行 %TEMP% 之下。
-    # 这里用窄校验代替：必须是那个算出来的路径，且目录名必须正好是 "regress"。
+    global _STARTED_AT
+    import datetime
+    _STARTED_AT = datetime.datetime.now()
+
+    # 报告与测试产物**都**写在受控临时目录下（%TEMP%\Auto7zTest_data\...），
+    # 工程根里一个文件都不留。
+    #
+    # ROOT 现在也在 %TEMP% 之下，所以可以直接走 safe_rmtree 的白名单校验 ——
+    # 比早先那种「手写窄校验（目录名必须叫 regress、父目录必须是工程根）」更可靠：
+    # 白名单是路径级的（必须在 %TEMP% 之下且带标记串），不依赖目录叫什么名字。
     if ROOT.exists():
-        if ROOT.name != "regress" or ROOT.parent != WORKSPACE:
-            raise RuntimeError("拒绝删除非预期的报告目录: %s" % ROOT)
-        shutil.rmtree(str(ROOT), ignore_errors=True)
+        safe_rmtree(str(ROOT))
     ROOT.mkdir(parents=True, exist_ok=True)
     TEMP.ensure()
 
@@ -974,12 +1039,80 @@ def main():
     for i in ISSUES:
         say("  - " + i)
 
-    (ROOT / "report.txt").write_text("\n".join(OUT), encoding="utf-8")
+    write_report()
+
+
+def build_report():
+    """把本次回归的结构化结果组装成一个 JSON 对象。
+
+    设计原则（同时照顾机器与人的可读性）：
+      · **机器**：顶层字段稳定、类型明确（bool/int/str/list），
+        `summary.passed` 之类的派生值直接给出，不必让调用方再算一遍；
+      · **人**：每个小节都带 `title` 与 `details`（逐条人话），
+        打开 JSON 也能当报告看，不用先去读源码猜字段含义；
+      · **可诊断**：`failures` 里是完整失败文案，`console` 保留原始输出，
+        两者都在，出问题时不至于只剩一句「4 项失败」。
+    """
+    import datetime
+
+    finished = datetime.datetime.now()
+    started = _STARTED_AT or finished
+
+    total_checks = len(SECTIONS)
+    failed_sections = [s for s in SECTIONS if s["failures"]]
+
+    return {
+        "schema": "auto7z.regress.report/1",
+        "generated_at": finished.isoformat(timespec="seconds"),
+        "duration_seconds": round((finished - started).total_seconds(), 1),
+        "app": str(APP),
+        "data_root": str(DATA_ROOT),
+        "temp_dir": str(TEMP.path),
+        "summary": {
+            "sections": total_checks,
+            "failed_sections": len(failed_sections),
+            "failures": len(ISSUES),
+            "passed": len(ISSUES) == 0,
+        },
+        "failures": list(ISSUES),
+        "sections": [
+            {
+                "id": s["id"],
+                "title": s["title"],
+                "passed": not s["failures"],
+                "failure_count": len(s["failures"]),
+                "failures": s["failures"],
+                # 去掉空行与纯分隔行，保留可读的逐条结果
+                "details": [l.strip() for l in s["lines"] if l.strip()],
+            }
+            for s in SECTIONS
+        ],
+        "console": list(OUT),
+    }
+
+
+def write_report():
+    """写两份报告到同一个受控目录：report.json（主）与 report.txt（原始控制台）。
+
+    txt 仍然保留：排查问题时最怕「只剩一份被加工过的结果」，
+    原始输出与结构化结果对照着看才快。
+    """
+    report = build_report()
+
+    json_path = ROOT / "report.json"
+    json_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8")
+
+    txt_path = ROOT / "report.txt"
+    txt_path.write_text("\n".join(OUT), encoding="utf-8")
+
+    # 控制台末行是契约：`run_regress.py` 用正则从这里取失败数。
     print("")
+    print("报告: " + str(json_path))
+    print("      " + str(txt_path))
     print("TOTAL ISSUES: %d" % len(ISSUES))
-
-
-def cleanup():
+    return report
     """所有测试跑完之后统一清理临时产物。
 
     放在最后统一清，而不是边测边清：

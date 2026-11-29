@@ -41,6 +41,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -74,12 +75,38 @@ def build_shell():
     return True, "外壳构建成功"
 
 
+def kill_stale_processes():
+    r"""构建前清掉可能锁住 bin\Debug\Auto7z.exe 的产品进程。
+
+    **这不是可有可无的卫生措施，它直接决定变异测试的可信度。**
+
+    实测：43 个补丁连跑，失败项在两次全量运行之间是**随机漂移**的
+    （一次是 b3-bug02a + b4-bug01a，另一次是 b3-bug01b + b4-bug03b），
+    而每一个单独重跑都 PASS。
+
+    根因是 `warning MSB3026: 无法将 obj\\Debug\\Auto7z.exe 复制到
+    bin\\Debug\\Auto7z.exe，文件正由另一进程使用` —— 构建压根没完成，
+    检查器跑的是上一次的二进制，于是变异「没被抓住」。
+
+    那种失败最危险的地方在于它**看起来像检查器缺陷**，
+    会诱导人去改本来正确的检查器。
+    """
+    for name in ("Auto7zGUI.exe", "Auto7z.exe", "7z.exe"):
+        try:
+            subprocess.run(["taskkill", "/F", "/IM", name],
+                           capture_output=True, timeout=15)
+        except Exception:
+            pass
+    time.sleep(2)
+
+
 def build(config):
     """构建并**严格判定成功**。返回 (ok, 摘要)。
 
     只信返回码是不够的：MSBuild 在部分错误下仍可能返回 0，
     而 /v:minimal 里的 "error CS" 才是真信号。两个都看。
     """
+    kill_stale_processes()
     procs = [CSPROJ]
     if config == "Debug":
         procs.append(GUIPROJ)
@@ -116,9 +143,34 @@ def main():
         print("  !! 目标文件不存在: %s" % target)
         return 1
 
-    original = target.read_text(encoding="utf-8")
-    find = spec["find"]
-    replace = spec["replace"]
+    # **按字节读，但匹配与写回要各按各的规则。**
+    #
+    # 这里有两个互相拉扯的要求，第一版只满足了其中一个：
+    #
+    #   ① 匹配：补丁里的 find 子串是用 `\n` 写的（JSON 里的换行），
+    #      而源文件是 CRLF。文本模式读时 Python 会自动归一化，所以能匹配；
+    #      改成字节读之后就不再归一化，10 个补丁当场全部「变异点未命中」。
+    #
+    #   ② 写回：必须保持文件原有字节，不能把 CRLF 改成 LF ——
+    #      数据文件（许可原文）的哈希一旦变了，「原文一字不动」就不成立。
+    #
+    # 解决办法：解码后按 **\n 归一化再匹配**（满足 ①），
+    # 写回前按**原文件的换行风格还原**（满足 ②）。
+    original_bytes = target.read_bytes()
+    raw_text = original_bytes.decode("utf-8-sig")
+
+    had_bom = original_bytes.startswith(b"\xef\xbb\xbf")
+    encoding = "utf-8-sig" if had_bom else "utf-8"
+
+    # 以 CRLF 为主的文件（本项目全部 C# 源）在写回时还原成 CRLF。
+    crlf_count = raw_text.count("\r\n")
+    lf_only_count = raw_text.count("\n") - crlf_count
+    uses_crlf = crlf_count > 0 and crlf_count >= lf_only_count
+
+    # 归一化后的文本用于匹配与替换。
+    original = raw_text.replace("\r\n", "\n")
+    find = spec["find"].replace("\r\n", "\n")
+    replace = spec["replace"].replace("\r\n", "\n")
 
     if find not in original:
         print("  !! 变异点未命中：find 子串在源文件里找不到。")
@@ -130,10 +182,13 @@ def main():
         print("  !! 替换后内容没有变化，变异无效。")
         return 1
 
+    # 还原换行风格：这一步是「字节保真」的落点。
+    mutated_out = mutated.replace("\n", "\r\n") if uses_crlf else mutated
+
     problems = []
     is_shell = target.suffix.lower() in (".cpp", ".h", ".rc", ".def")
     try:
-        target.write_text(mutated, encoding="utf-8")
+        target.write_bytes(mutated_out.encode(encoding))
         print("  .. 已应用变异")
 
         # C++ 目标要额外构建外壳扩展；C# 目标走 MSBuild。
@@ -153,6 +208,18 @@ def main():
             print(build_detail)
         else:
             for cmd in spec["checkers"]:
+                # **每个检查器跑之前也清一次。**
+                #
+                # 只在构建前清是不够的：某些检查器（funcmatrix / ui_cancel /
+                # portable / stress）会真的启动产品进程。它们跑完留下的实例
+                # 不影响本次判定，但会污染**下一个补丁**的检查器 ——
+                # 让它在「文件被占用」的状态下工作，结论不可信。
+                #
+                # 实测症状：43 个补丁全量连跑时，失败项每次都不一样
+                # （b3-bug02a+b4-bug01a / b3-bug01b+b4-bug03b / b4-bug01a），
+                # 而任何一项单独重跑都 PASS。
+                kill_stale_processes()
+
                 r = subprocess.run([sys.executable] + cmd, cwd=str(HERE),
                                    capture_output=True, text=True,
                                    encoding="utf-8", errors="replace")
@@ -167,13 +234,32 @@ def main():
                     problems.append("%s 在变异后报 FAIL，但预期应为 PASS" % " ".join(cmd))
                     print("     末尾输出: " + out.strip()[-600:])
     finally:
-        target.write_text(original, encoding="utf-8")
+        # 还原也走字节：写回**原始字节**而不是重新编码文本，
+        # 这是保证「文件一字不动」的唯一可靠方式。
+        target.write_bytes(original_bytes)
         print("  .. 已还原源码")
 
-        ok_restore = target.read_text(encoding="utf-8") == original
+        # **用字节比对，不是文本比对。**
+        #
+        # 第一版这里比的是 `read_text(...) == original` —— 文本相等不等于字节相等，
+        # 换行被改写时它照样报「还原成功」。数据文件（许可原文）一旦被这样改写，
+        # 文件仍然"正确"但哈希已变，而许可核对恰恰依赖哈希。
+        ok_restore = target.read_bytes() == original_bytes
         if not ok_restore:
-            problems.append("源码还原失败！")
+            problems.append("源码还原失败（字节级不一致）！")
         else:
+            # **还原后重建前必须再清一次进程。**
+            #
+            # 这是全量连跑时随机失败的**真正根因**：
+            # 检查器（funcmatrix / ui_cancel / portable / stress）刚跑完，
+            # 它们启动的产品进程可能还活着并锁着 bin\Debug\Auto7z.exe。
+            # 此时还原源码会成功，但紧接着的 Rebuild 拿不到文件锁 →
+            # 「还原后重建失败」→ 整条变异被判为「无效 / 未按预期表现」。
+            #
+            # 症状极具误导性：看起来像检查器没抓住缺陷，
+            # 而实际上检查器已经 FAIL（抓到了），只是收尾步骤失败。
+            kill_stale_processes()
+
             if is_shell:
                 ok_build, build_detail = build_shell()
             else:

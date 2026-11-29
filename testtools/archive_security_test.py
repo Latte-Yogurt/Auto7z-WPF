@@ -233,6 +233,13 @@ def main():
         assert_untouched("zip 内含绝对路径条目", forbidden,
                          lambda: run_extract(z, data, work))
 
+        # 注意：这里**故意**用 `C:/Windows/Temp` 这个盘符绝对路径当靶子，
+        # **不要**改到 test_temp 的受控根里去。
+        # 本项测的是"产品会不会把归档里声明的盘符路径原样写到系统位置"——
+        # 靶子必须在受控根之外才有判别力；换成受控根内的路径，
+        # 产品写进去也会被当成正常解压，"穿越"就测不出来了。
+        # 本项只**检查**该路径是否被创建、创建了就删掉自己造的那一个文件，
+        # 不写任何别的东西。
         z = make_zip_plain(work / "drive.zip", [
             ("C:/Windows/Temp/auto7z_never.txt", b"escaped"),
             ("normal3.txt", b"benign"),

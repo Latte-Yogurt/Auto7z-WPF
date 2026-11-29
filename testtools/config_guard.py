@@ -248,8 +248,18 @@ class ConfigGuard(object):
             guard.leave_chain(token)    # 只有最后一个离开时才真正还原
     """
 
-    # 链式会话的共享状态文件。放在 %TEMP% 下，带固定标记，
-    # 让"谁先来、谁最后走"这种跨进程协调有个落地的地方。
+    # 链式会话的共享状态文件。带固定标记，让"谁先来、谁最后走"
+    # 这种跨进程协调有个落地的地方。
+    #
+    # **位置必须跟着 TEMP 走**，不能钉死在 `%TEMP%` 根层：
+    # `test_temp.py` 把整个 TEMP 改道到 `Auto7z-WPF_Test_temp\` 之后，
+    # 本文件若仍写 `Path(os.environ["TEMP"]) / 名字`，它会落在受控根**里面**
+    # （那是期望行为）；但如果哪次运行没有走受控根，它就会散落在
+    # `C:\Users\<用户>\AppData\Local\Temp\` 根层，清理工具扫的就是那一层 ——
+    # 漏掉一个文件，整个「临时文件统一管理」就不成立了。
+    #
+    # 所以显式优先放受控根的 `_reports\` 下；拿不到受控根时才退回 TEMP 根层
+    # （此时至少仍在 Temp 里，`clean_test_artifacts.py` 的遗留扫描能捡到）。
     CHAIN_FILE_NAME = "Auto7zTest_config_chain.json"
 
     def __init__(self, exe_path, verbose=True):
@@ -263,7 +273,13 @@ class ConfigGuard(object):
     # ------------------------------------------------------------ 链式会话
     @staticmethod
     def _chain_path():
-        return Path(os.environ.get("TEMP", r"C:\Windows\Temp")) / ConfigGuard.CHAIN_FILE_NAME
+        """链文件位置：优先受控根下的 `_reports\\`，否则退回 TEMP 根层。"""
+        try:
+            import test_temp
+            return test_temp.report_path(ConfigGuard.CHAIN_FILE_NAME, sub="chain")
+        except Exception:
+            return (Path(os.environ.get("TEMP", r"C:\Windows\Temp"))
+                    / ConfigGuard.CHAIN_FILE_NAME)
 
     def join_chain(self):
         """加入配置链，返回本次的令牌（进程 pid）。

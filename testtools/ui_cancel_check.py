@@ -93,6 +93,22 @@ def windows_of(pid):
     return out
 
 
+def _kill_stale_instances():
+    """杀掉残留的 Auto7z / Auto7zGUI / 7z 进程。
+
+    与「产品内取消」要测的东西无关 —— 那测的是 CancelCurrentTask 分支，
+    这里清的是**上一次测试留下的尸体**。
+    """
+    import subprocess
+    for name in ("Auto7zGUI.exe", "Auto7z.exe", "7z.exe"):
+        try:
+            subprocess.run(["taskkill", "/F", "/IM", name],
+                           capture_output=True, timeout=15)
+        except Exception:
+            pass
+    time.sleep(2)
+
+
 def main():
     # 注意：不能用 safe_rmtree(SDK) —— 它会扫描目录内容，
     # 而 SOURCE_EXTS 里含 .json / .md，本脚本的 data\Auto7z\Auto7z.json
@@ -163,6 +179,15 @@ def main():
     env.pop("AUTO7Z_AUTOANSWER", None)
 
     before = count_7z()
+    # **启动前必须清掉残留实例。**
+    #
+    # 本脚本用 GUI 的主窗口路径（缺了单实例互斥体就是两个实例），
+    # 而单实例互斥体是「每个进程一个」的：上一次跑剩下的 Auto7zGUI
+    # 还握着它，本次启动的实例就会立刻交接给那个残废的旧实例然后自行退出 ——
+    # 表现为「进度窗口没出现」，看起来像产品缺陷，其实是测试环境的脏状态。
+    #
+    # 实测过一次：连续跑本脚本第二次时 100% 失败，杀掉残留进程后立刻恢复。
+    _kill_stale_instances()
     print("启动 GUI（外壳菜单路径）...")
     proc = subprocess.Popen([GUI, arg, "-z"], env=env, cwd=os.path.dirname(GUI),
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)

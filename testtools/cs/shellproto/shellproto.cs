@@ -454,7 +454,18 @@ class ShellProto
         bool debug = Environment.GetEnvironmentVariable("AUTO7Z_DEBUG") == "1";
         while (waited < timeoutMs && !p.HasExited)
         {
-            foreach (var proc in Process.GetProcessesByName("Auto7z"))
+            // **两个进程名都要扫。**
+            //
+            // Auto7z.exe 是命令行入口，Auto7zGUI.exe 是图形入口，两者编自同一份源码。
+            // 早先这里只扫 Auto7z，于是 T5（它启动的是 GUI 入口）弹出的
+            // 「是否合并为单个压缩包」对话框永远没人应答 ——
+            // 第二个实例卡在模态框上不退出，被判成「单实例没生效」。
+            //
+            // 那是**测试工具的漏洞**，不是产品缺陷：
+            // 同一个统计函数 AppProcesses() 早就同时认了两个名字，
+            // 只有自动应答漏掉了 GUI 那一半。
+            foreach (var proc in Process.GetProcessesByName("Auto7z")
+                .Concat(Process.GetProcessesByName("Auto7zGUI")))
             {
                 try
                 {

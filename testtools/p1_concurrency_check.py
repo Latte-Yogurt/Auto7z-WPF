@@ -199,9 +199,182 @@ class MoverProbe
 
         if (op == "partialfail") return PartialFail(args[2], args[3]);
         if (op == "deletewhileopen") return DeleteWhileOpen(args[2]);
+        if (op == "portablefail") return PortableFail(args[2], args[3]);
+        if (op == "portablepreexisting") return PortablePreExisting(args[2], args[3]);
 
         L("BAD_OP");
         return 2;
+    }
+
+    // P1-2 后半句：普通→便携搬迁**失败**后，`.config` 不能留在磁盘上。
+    //
+    // 便携判据是 Directory.Exists(<程序目录>\.config)。留下它，下次启动就会
+    // 按便携模式去读一棵只搬了一半的目录 —— 数据没丢，但用户看到「文件不见了」。
+    //
+    // **路径必须向产品要，不能自己拼。**
+    //
+    // 第一版这里用 `Path.Combine(progDir, ".config")` 自己算 —— 而产品用的是
+    // `AppPaths.GetProgramDirectory()`，取的是**入口程序集**位置（也就是本探针
+    // 所在的 SDK 根），不是调用方传进来的 progDir。两者不一致的直接后果：
+    //
+    //     产品在建 SDK\.config\Auto7z，断言却在看 runN\.config
+    //     ⇒ 断言恒为「不存在」⇒ **假通过**
+    //
+    // 这正是「探针复刻一份产品逻辑、于是验的是探针自己」的老毛病。
+    // 现在改成反射调用 AppPaths 自己的方法，两边必然同一个路径。
+    static int PortableFail(string dataRoot, string progDir)
+    {
+        Environment.SetEnvironmentVariable("AUTO7Z_DATA_ROOT", dataRoot);
+
+        Type appPaths = asm.GetType("Auto7z_WPF.Services.AppPaths");
+        if (appPaths == null) { L("NO_APPPATHS"); return 2; }
+
+        var moveTo = Get("MoveToPortable", BindingFlags.Public);
+        if (moveTo == null) { L("NO_MOVETOPORTABLE"); return 2; }
+
+        // 向产品要路径（不是自己拼）
+        string portableRoot = (string)InvokeStatic(appPaths, "GetPortableRootDirectory");
+        string localRoot = (string)InvokeStatic(appPaths, "GetLocalRootDirectory");
+        if (portableRoot == null || localRoot == null
+            || portableRoot.StartsWith("EX") || localRoot.StartsWith("EX"))
+        {
+            L("NO_PATH:" + portableRoot + "/" + localRoot);
+            return 2;
+        }
+
+        string portableData = Path.Combine(portableRoot, "Auto7z");
+        string localData = Path.Combine(localRoot, "Auto7z");
+
+        L("ACTUAL_PORTABLE_ROOT=" + portableRoot);
+        L("ACTUAL_LOCAL_ROOT=" + localRoot);
+
+        // 清场：确认起点的确是「普通模式、无 .config」
+        try { if (Directory.Exists(portableRoot)) Directory.Delete(portableRoot, true); }
+        catch { L("CLEAN_FAIL"); return 3; }
+        if (Directory.Exists(localData)) { try { Directory.Delete(localData, true); } catch { } }
+
+        Directory.CreateDirectory(localData);
+        File.WriteAllText(Path.Combine(localData, "a.txt"), "AAAA_CONTENT");
+        File.WriteAllText(Path.Combine(localData, "b.txt"), "BBBB_CONTENT");
+
+        L("BEFORE_ROOT_EXISTS=" + Directory.Exists(portableRoot));
+
+        // 占住 b.txt，让复制在第二个文件失败
+        FileStream holder = null;
+        try
+        {
+            holder = new FileStream(Path.Combine(localData, "b.txt"),
+                FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        }
+        catch (Exception e) { L("HOLDER_FAIL:" + e.GetType().Name); return 3; }
+
+        object moved;
+        try { moved = moveTo.Invoke(null, null); }
+        catch (Exception e)
+        {
+            holder.Dispose();
+            L("MOVE_EX:" + (e.InnerException ?? e).GetType().Name);
+            return 0;
+        }
+        finally { try { holder.Dispose(); } catch { } }
+
+        L("MOVE_RETURNED_FALSE=" + (moved is bool && !(bool)moved));
+
+        // **核心断言**
+        L("AFTER_ROOT_EXISTS=" + Directory.Exists(portableRoot));
+        L("AFTER_IS_PORTABLE=" + InvokeStatic(appPaths, "DetectPortableFromDisk"));
+
+        L("SRC_A_INTACT=" + File.Exists(Path.Combine(localData, "a.txt")));
+        L("SRC_B_INTACT=" + File.Exists(Path.Combine(localData, "b.txt")));
+
+        int partial = 0;
+        try
+        {
+            if (Directory.Exists(portableData))
+                partial = Directory.GetFiles(portableData, "*", SearchOption.AllDirectories).Length;
+        }
+        catch { }
+        L("PARTIAL_TARGET_FILES=" + partial);
+        return 0;
+    }
+
+    // 安全边界：搬迁失败时**不得**删除原本已存在的目标数据。
+    //
+    // 「失败就回滚」很容易写成「失败就整棵删」。若目标目录本来是上一次便携
+    // 会话留下的数据，整棵删就是直接毁掉用户的数据 —— 比残留 .config 严重得多。
+    static int PortablePreExisting(string dataRoot, string progDir)
+    {
+        Environment.SetEnvironmentVariable("AUTO7Z_DATA_ROOT", dataRoot);
+
+        Type appPaths = asm.GetType("Auto7z_WPF.Services.AppPaths");
+        if (appPaths == null) { L("NO_APPPATHS"); return 2; }
+
+        var moveTo = Get("MoveToPortable", BindingFlags.Public);
+        if (moveTo == null) { L("NO_MOVETOPORTABLE"); return 2; }
+
+        // 同样向产品要路径 —— 见 PortableFail 里的说明，自己拼会假通过。
+        string portableRoot = (string)InvokeStatic(appPaths, "GetPortableRootDirectory");
+        string localRoot = (string)InvokeStatic(appPaths, "GetLocalRootDirectory");
+        if (portableRoot == null || localRoot == null
+            || portableRoot.StartsWith("EX") || localRoot.StartsWith("EX"))
+        {
+            L("NO_PATH:" + portableRoot + "/" + localRoot);
+            return 2;
+        }
+
+        string portableData = Path.Combine(portableRoot, "Auto7z");
+        string localData = Path.Combine(localRoot, "Auto7z");
+
+        L("ACTUAL_PORTABLE_ROOT=" + portableRoot);
+
+        // 清场后重建「上一次便携会话留下的目标数据」
+        try { if (Directory.Exists(portableRoot)) Directory.Delete(portableRoot, true); }
+        catch { L("CLEAN_FAIL"); return 3; }
+        if (Directory.Exists(localData)) { try { Directory.Delete(localData, true); } catch { } }
+
+        // 目标侧预置「上一次便携会话的数据」——这棵树不是本次搬迁建的。
+        Directory.CreateDirectory(portableData);
+        File.WriteAllText(Path.Combine(portableData, "existing.txt"), "KEEP_ME");
+
+        Directory.CreateDirectory(localData);
+        File.WriteAllText(Path.Combine(localData, "a.txt"), "AAAA");
+        File.WriteAllText(Path.Combine(localData, "b.txt"), "BBBB");
+
+        L("BEFORE_EXISTING=" + File.Exists(Path.Combine(portableData, "existing.txt")));
+
+        FileStream holder = null;
+        try
+        {
+            holder = new FileStream(Path.Combine(localData, "b.txt"),
+                FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        }
+        catch (Exception e) { L("HOLDER_FAIL:" + e.GetType().Name); return 3; }
+
+        object moved;
+        try { moved = moveTo.Invoke(null, null); }
+        catch (Exception e)
+        {
+            holder.Dispose();
+            L("MOVE_EX:" + (e.InnerException ?? e).GetType().Name);
+            return 0;
+        }
+        finally { try { holder.Dispose(); } catch { } }
+
+        L("MOVE_RETURNED_FALSE=" + (moved is bool && !(bool)moved));
+
+        // **核心断言**：原有数据必须还在
+        L("EXISTING_PRESERVED=" + File.Exists(Path.Combine(portableData, "existing.txt")));
+        L("AFTER_ROOT_EXISTS=" + Directory.Exists(portableRoot));
+        return 0;
+    }
+
+    static object InvokeStatic(Type t, string name)
+    {
+        MethodInfo m = t.GetMethod(name, BindingFlags.Public | BindingFlags.NonPublic
+                                         | BindingFlags.Static);
+        if (m == null) return "NO_METHOD";
+        try { return m.Invoke(null, null); }
+        catch (Exception e) { return "EX:" + (e.InnerException ?? e).GetType().Name; }
     }
 
     // P1-2：让第二个文件复制失败，断言源目录**一个文件都不少**。
@@ -436,6 +609,98 @@ def main():
         check("P1-2d 源目录文件数仍为 2（直接枚举，不依赖探针）",
               len(src_files) == 2,
               "实际=%s" % src_files)
+
+    # ================= P1-2 后半句 =================
+    print("\n【P1-2 后半句】搬迁失败后不得留下会被识别为便携的 .config")
+    #
+    # 这一组是 RC 门禁里明确点名、而**上一轮没有修到**的那一半：
+    # 上半句是「源不能被提前删」（上面 P1-2a~d 已守），
+    # 下半句是「失败后磁盘上看不出搬迁发生过」。
+    #
+    # 便携判据只看 Directory.Exists(<程序目录>\.config)。
+    # MoveDataDirectory 里的 AcquireOrCreate(<.config>\Auto7z) 会连带建出 `.config`，
+    # 之后任一步失败都只是 return false —— 若不回滚，下次启动就会按便携模式
+    # 去读一棵只搬了一半的目录。
+
+    # --- 场景一：目标原本不存在 → 失败后必须完全回收 ---
+    run_dir = Path(SDK) / "p12e_run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    data_e = Path(SDK) / "p12e_data"
+    if data_e.exists():
+        safe_rmtree(data_e)
+    data_e.mkdir(parents=True, exist_ok=True)
+
+    p = subprocess.run([str(mover), EXE, "portablefail", str(data_e), str(run_dir)],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=300)
+    out = (p.stdout or "") + (p.stderr or "")
+    for line in out.strip().splitlines():
+        print("     " + line)
+
+    if "HOLDER_FAIL" in out or "CLEAN_FAIL" in out or "NO_PATH" in out:
+        skip("P1-2e/2f 组", "探针未能建立干净起点（占用构造或清场失败）")
+    else:
+        kv = parse_kv(out)
+
+        def g3(k, d=""):
+            return kv.get(k, d)
+
+        check("P1-2e 确实触发了搬迁失败（对照组有效）",
+              g3("MOVE_RETURNED_FALSE") == "True",
+              "返回 False=%s" % g3("MOVE_RETURNED_FALSE"))
+
+        # **核心**：失败后 .config 不能留
+        check("P1-2f 失败后 `.config` 未残留（下次启动不会误判便携）",
+              g3("AFTER_ROOT_EXISTS") == "False",
+              "残留=%s（True = 下次启动按便携模式读残缺目录）"
+              % g3("AFTER_ROOT_EXISTS"))
+        check("P1-2g 失败后 DetectPortableFromDisk 仍为 False",
+              g3("AFTER_IS_PORTABLE") == "False",
+              "判为便携=%s" % g3("AFTER_IS_PORTABLE"))
+        check("P1-2h 回滚没有动源数据",
+              g3("SRC_A_INTACT") == "True" and g3("SRC_B_INTACT") == "True",
+              "a=%s b=%s" % (g3("SRC_A_INTACT"), g3("SRC_B_INTACT")))
+        check("P1-2i 半成品目标文件已被回收",
+              g3("PARTIAL_TARGET_FILES") == "0",
+              "残留文件数=%s" % g3("PARTIAL_TARGET_FILES"))
+
+        # 直接看文件系统，不依赖探针自报。
+        # **路径用探针回报的产品真实路径**，不是我们自己拼的 run_dir/.config —— 见
+        # PortableFail 注释：自己拼会看错地方，得到一个恒真的假断言。
+        actual_root = g3("ACTUAL_PORTABLE_ROOT")
+        check("P1-2j 产品实际便携根下确实没有 .config（直接枚举）",
+              bool(actual_root) and not Path(actual_root).exists(),
+              "路径=%s 存在=%s" % (actual_root or "(未回报)",
+                                  Path(actual_root).exists() if actual_root else "?"))
+
+    # --- 场景二：目标原本存在 → 失败后绝不能删原有数据 ---
+    #
+    # 「失败就回滚」很容易写成「失败就整棵删」。若目标目录是上一次便携会话
+    # 留下的数据，整棵删就是直接毁掉用户数据 —— 比残留 .config 严重得多。
+    run2 = Path(SDK) / "p12f_run"
+    if run2.exists():
+        safe_rmtree(run2)
+    run2.mkdir(parents=True, exist_ok=True)
+    data_f = Path(SDK) / "p12f_data"
+    if data_f.exists():
+        safe_rmtree(data_f)
+    data_f.mkdir(parents=True, exist_ok=True)
+
+    p = subprocess.run([str(mover), EXE, "portablepreexisting", str(data_f), str(run2)],
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=300)
+    out = (p.stdout or "") + (p.stderr or "")
+    for line in out.strip().splitlines():
+        print("     " + line)
+
+    if "HOLDER_FAIL" in out:
+        skip("P1-2k 组", "无法构造失败点")
+    else:
+        kv = parse_kv(out)
+        check("P1-2k 搬迁失败时**不清除**原本已存在的目标数据",
+              kv.get("EXISTING_PRESERVED") == "True",
+              "保留=%s（False = 回滚把用户既有数据一起删了）"
+              % kv.get("EXISTING_PRESERVED"))
 
     # ================= P1-3 =================
     print("\n【P1-3】源文件「持有句柄时删除」可行（结构断言的前提）")

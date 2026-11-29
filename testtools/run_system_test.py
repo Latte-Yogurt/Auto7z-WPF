@@ -28,6 +28,11 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# 串行守卫：直接运行本脚本也算一次运行，必须与清理/其它套件互斥。
+from run_lock import guard_test_run  # noqa: E402
+guard_test_run(Path(__file__).name)
+
 from safe_ops import SafeTemp
 
 # 数据目录改道必须在导入 config_guard **之前**：配置路径是在那一刻按环境变量算出来的。
@@ -61,6 +66,11 @@ TEMP = SafeTemp("systemtest")
 # 每一处 Popen / run 都要传它，漏一处产品就会写进用户的真实数据目录。
 import test_env as _test_env
 PRODUCT_ENV = _test_env.child_env("systemtest")
+
+# 串行锁要传给被拉起的子脚本（cmdline_test / splitvol_test / funcmatrix_check …）：
+# 它们里面有一键入口，会 guard_test_run。不告诉它们"锁是父进程的"，
+# 它们就会看到父进程的锁还活着而 exit 2。
+PRODUCT_ENV.setdefault("AUTO7Z_RUN_LOCK_OWNER", str(os.getpid()))
 
 
 class Result:

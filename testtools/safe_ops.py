@@ -32,6 +32,27 @@ import sys
 import time
 from pathlib import Path
 
+# ---------------------------------------------------------------------------
+# 导入即改道：把 TEMP 指到受控根（test_temp 管理的那个目录）
+# ---------------------------------------------------------------------------
+# 为什么放在这里：本模块是 47 个检查脚本的**共同依赖**，而且它们的
+# `import safe_ops` 一律排在 `SDK = os.path.join(os.environ["TEMP"], ...)`
+# 这类模块级常量**之前**（已逐个核对过）。
+#
+# 于是"在 safe_ops 里改道"能一次性覆盖它们：
+#   python cmdcontract_check.py        # 直接调用，不经过任何入口
+# 也不会把 Auto7zTest_data 建到 ...\AppData\Local\Temp\ 根层。
+#
+# test_temp 不在时静默跳过 —— 那时仍按原行为用 %TEMP%，脚本不会跑不起来。
+try:
+    _here = os.path.dirname(os.path.abspath(__file__))
+    if _here not in sys.path:
+        sys.path.insert(0, _here)
+    import test_temp as _test_temp
+    _test_temp.activate_env()
+except Exception:
+    pass
+
 # 受控根目录：所有临时产物都必须在这些目录之下
 DEFAULT_ROOTS = [Path(os.environ.get("TEMP", r"C:\Windows\Temp"))]
 

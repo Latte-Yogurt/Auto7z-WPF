@@ -95,8 +95,25 @@ class ChromeCheck
             return;
         }
         L("  DataContext: " + dc.GetType().Name + " (非空)");
-        if (dc.GetType().Name != "Auto7zViewModel")
-            Bad("DataContext 类型是 " + dc.GetType().Name + "，应为 Auto7zViewModel");
+        L("  DataContext: " + dc.GetType().Name + " (非空)");
+
+        // **不要求具体类型名。**
+        //
+        // 早先这里断言 `dc.GetType().Name == "Auto7zViewModel"`。
+        // 那个断言是为旧设计写的：每个自绘窗口都构造整个 Auto7zViewModel，
+        // 只为了拿标题栏命令。后来抽出了 WindowChromeViewModel ——
+        // 一个只含这三个命令的轻量类 —— 于是这条断言把**正确的改动**判成失败。
+        //
+        // 真正的契约是「标题栏按钮点了有效果」，不是「必须用某个类型」。
+        // 判据改为：该 DataContext 必须提供两个非空命令属性。
+        // 具体类型是 Auto7zViewModel 还是 WindowChromeViewModel 都无所谓，
+        // 只要命令在、能执行、执行后窗口状态对（下面的断言会验）。
+        if (dc.GetType().GetProperty("CloseCommand") == null
+            || dc.GetType().GetProperty("MinimizeCommand") == null)
+        {
+            Bad("DataContext(" + dc.GetType().Name + ") 未提供 CloseCommand / MinimizeCommand");
+            return;
+        }
 
         // 2) DataContext 必须提供 CloseCommand / MinimizeCommand
         var closeProp = dc.GetType().GetProperty("CloseCommand");

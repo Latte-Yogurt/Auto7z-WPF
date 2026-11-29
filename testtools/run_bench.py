@@ -31,6 +31,11 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# 串行守卫：基准测试同样要写临时目录，必须与清理/其它套件互斥。
+from run_lock import guard_test_run  # noqa: E402
+guard_test_run(Path(__file__).name)
+
 from safe_ops import SafeTemp
 
 # 数据目录改道必须在导入 config_guard / 使用 PRODUCT_ENV **之前**：
@@ -44,6 +49,9 @@ from test_env import isolate_data_root
 DATA_ROOT = isolate_data_root("bench")
 import test_env as _test_env
 PRODUCT_ENV = _test_env.child_env("bench")
+
+# 串行锁继承：见 run_system_test.py 里同一段注释。
+PRODUCT_ENV.setdefault("AUTO7Z_RUN_LOCK_OWNER", str(os.getpid()))
 
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parent

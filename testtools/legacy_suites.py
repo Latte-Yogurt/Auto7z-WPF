@@ -40,6 +40,11 @@ HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parent
 PROJECT_APP = WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF" / "bin" / "Debug" / "Auto7z.exe"
 
+# 串行守卫：本脚本会串行拉起 9 个测试脚本，期间必须独占临时目录。
+sys.path.insert(0, str(HERE))
+from run_lock import guard_test_run  # noqa: E402
+guard_test_run(Path(__file__).name)
+
 # 逐个脚本的执行方式。有些需要额外参数，有些输出格式不同。
 CASES = [
     # (文件名, 支持哪个参数, 判定正则, 说明)
@@ -60,6 +65,21 @@ CASES = [
     ("cancel_residue_test.py", "config", r"全部通过", "取消/强杀后的残留检查"),
     ("heuristic_probe.py", "app", r"0 条", "启发式探测：找不符合预期设计的行为"),
 ]
+
+
+def legacy_data_root(name):
+    """本模块给某个历史脚本分配的数据根：%TEMP%\\Auto7zTest_data\\legacy\\<脚本名>。
+
+    为什么不再放工程根下的 `tmp\\legacy_data`：
+      1. 源码树被测试产物污染 —— 那棵树里有配置、TaskState.json、7-Zip 组件
+         和预热用的测试压缩包，跑一轮就多一份，`git status` 一直挂着；
+      2. 它不在 `safe_rmtree` 的白名单里（白名单只放行 %TEMP% 之下且带
+         `Auto7zTest_data` 标记），所以清理逻辑管不到它，只能靠下次覆盖。
+
+    路径算在 %TEMP% 下之后，`test_env.MARKER` 与 `safe_ops` 的白名单同时生效。
+    """
+    temp = os.environ.get("TEMP", r"C:\Windows\Temp")
+    return Path(temp) / "Auto7zTest_data" / "legacy" / Path(name).stem
 
 
 def ensure_components(data_root, app):
@@ -114,7 +134,19 @@ def run_one(name, extra, pattern, build="Debug", support="none"):
     env = dict(os.environ)
     env["AUTO7Z_TEST_CHECKOUT_INHERITED"] = "1"
     env["AUTO7Z_PROJECT_ROOT"] = str(WORKSPACE)
-    env["AUTO7Z_DATA_ROOT"] = str(HERE.parent / "tmp" / "legacy_data" / Path(name).stem)
+    # 串行锁同样要向下传：本模块已持 TEST 锁，被拉起的 9 个脚本里若有
+    # 一键入口（自己会 guard_test_run），不知道这一点就会 exit 2。
+    env["AUTO7Z_RUN_LOCK_OWNER"] = str(os.getpid())
+    # **数据根放在 %TEMP% 下，不再写进工程根。**
+    #
+    # 早先是 `HERE.parent / "tmp" / "legacy_data" / ...` —— 每跑一轮回归
+    # 就在源码树里留下一棵 `tmp\legacy_data\`，里面是各脚本的产品数据目录
+    # （配置、TaskState、7-Zip 组件、预热用的测试压缩包）。
+    # 那既不进版本控制也没有清理归属，只在下次跑时被覆盖。
+    #
+    # 现在与 `test_env.isolated_root` 同根：%TEMP%\Auto7zTest_data\legacy\<脚本名>，
+    # 受 `safe_rmtree` 的白名单（必须在 %TEMP% 之下且带 Auto7zTest_data 标记）管辖。
+    env["AUTO7Z_DATA_ROOT"] = str(legacy_data_root(name))
     Path(env["AUTO7Z_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
 
     # 预热：确保该数据根里已有 7z 组件，否则依赖它的脚本会误报失败
@@ -152,8 +184,16 @@ def run_one(name, extra, pattern, build="Debug", support="none"):
         return True, tail[:70]
 
     # 失败时把完整输出落盘：只看一行摘要无法定位是哪一环出问题
+    #
+    # **落盘位置从 testtools/ 改到受控临时目录下的 _reports/**。
+    # 早先写 `HERE / "legacy_fail_*.log"`，后果是每跑一次失败的回归就往
+    # 源码树里丢一个日志文件 —— 它们既不属于源码、也没人清理，
+    # 而且会让「本次运行改动了哪些文件」的核对失效（上一轮就因为
+    # 这个文件被重写，导致基线比对出现一个假差异）。
     try:
-        dump = HERE / ("legacy_fail_" + Path(name).stem + ".log")
+        import test_temp
+        dump = test_temp.reports_dir("legacy") / ("legacy_fail_"
+                                                  + Path(name).stem + ".log")
         dump.write_text(out, encoding="utf-8")
     except Exception:
         pass

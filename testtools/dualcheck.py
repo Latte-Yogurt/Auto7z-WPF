@@ -39,6 +39,14 @@ WORKSPACE = HERE.parent
 PROJECT = WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF"
 BUILDS = ("Debug", "Release")
 
+# 串行守卫：双构建验证会依次跑四个套件，整批独占临时目录。
+# 注意它拉起的子套件**也会**各自取锁 —— 同进程重入允许（续用），
+# 子进程则因为父进程持锁而被拒绝，所以这里改为把锁"传下去"：
+# 见下方 CHILD_ENV 与 _child_env()。
+sys.path.insert(0, str(HERE))
+from run_lock import guard_test_run  # noqa: E402
+guard_test_run(Path(__file__).name)
+
 
 def kill_strays():
     if os.name != "nt":
@@ -111,6 +119,9 @@ def run_suite(script, build, timeout):
     env = dict(os.environ)
     env["AUTO7Z_PROJECT_ROOT"] = str(WORKSPACE)
     env.pop("AUTO7Z_DATA_ROOT", None)
+    # 把锁"传下去"：本进程已持 TEST 锁，子套件据此知道锁是自家的，
+    # 否则它会看到锁被另一个活着（其实是父进程）的 PID 占着而 exit 2。
+    env["AUTO7Z_RUN_LOCK_OWNER"] = str(os.getpid())
     try:
         proc = subprocess.run(cmd, cwd=str(WORKSPACE), env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -188,6 +199,8 @@ def main():
     env = dict(os.environ)
     env["AUTO7Z_PROJECT_ROOT"] = str(WORKSPACE)
     env.pop("AUTO7Z_DATA_ROOT", None)
+    # 同上：把 TEST 锁继承给 legacy_suites，避免它被父进程的锁挡住。
+    env["AUTO7Z_RUN_LOCK_OWNER"] = str(os.getpid())
     try:
         proc = subprocess.run([sys.executable, str(HERE / "legacy_suites.py")],
                               cwd=str(WORKSPACE), env=env,

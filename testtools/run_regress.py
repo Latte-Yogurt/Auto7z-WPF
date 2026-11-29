@@ -24,12 +24,20 @@ r"""一键回归测试。
 退出码: 0 = 全部通过, 1 = 有失败项, 2 = 环境不满足
 """
 import argparse
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+# 串行守卫必须在**一切**之前：直接敲 `python run_regress.py` 也算一次运行，
+# 必须与清理、与别的套件互斥。否则"只把锁做在 test_temp.py 里"会被这条路径绕过。
+from run_lock import guard_test_run  # noqa: E402
+guard_test_run(Path(__file__).name)
+
 from safe_ops import SafeTemp
 
 # 数据目录改道必须在导入 config_guard **之前**：配置路径是在那一刻按环境变量算出来的。
@@ -49,6 +57,12 @@ TEMP = SafeTemp("regress")
 import test_env as _test_env
 PRODUCT_ENV = _test_env.child_env("regress")
 
+# 串行锁要传给子进程：本进程已持 TEST 锁，而 legacy_suites / cmdline_test 等
+# 子脚本里有一键入口，它们也会 guard_test_run。不知道"锁是父进程的"就会看到
+# 一个活着的 PID 占着锁，随即 exit 2 —— 表现是「单独跑 18/18 通过、在回归里
+# 报退出码=2」。这个变量就是官方提供的继承口。
+PRODUCT_ENV.setdefault("AUTO7Z_RUN_LOCK_OWNER", str(os.getpid()))
+
 
 class Result:
     # 预期的检查项数量。汇总时断言实际项数等于它 —— 这是防「假绿」的最后一层：
@@ -62,7 +76,7 @@ class Result:
     #
     # 注意 t_mover_safety 里的 22 个专项检查器**合并成 1 项**计入
     # （它按「整组是否全绿」给一个结论），所以不是 +22。
-    EXPECTED = 50
+    EXPECTED = 58
 
     def __init__(self):
         self.items = []
@@ -281,6 +295,50 @@ def t_legacy_suites(res, app):
                 else "退出码=%s" % r.returncode)
 
 
+def ensure_shell_dll(app):
+    """确保 Auto7zShell.dll 就位；没有就现构建并部署。
+
+    `longpath_check.py` 的 D/E 组要读组件 DLL 与导出符号，DLL 不在时两组整体
+    跳过、项数从 20 掉到 17，回归就报「项数变了」。
+
+    这不是产品的错，是**前置条件没准备好**。早先靠人工先手动构建，
+    一旦清理工具把 `Auto7zShell\\build` 删掉（它本来就是产物目录），
+    下一次回归必然失败。所以在这里自动补上，与 run_system_test 同一套做法。
+    """
+    dll = app.parent / "Auto7zShell.dll"
+    if dll.exists():
+        return dll, "已有"
+
+    workspace = HERE.parent
+    shell_dir = workspace / "Auto7zShell"
+    buildtool = shell_dir / "buildtool" / "buildtool.exe"
+    product = shell_dir / "build" / "Auto7zShell.dll"
+
+    if not buildtool.exists():
+        bat = shell_dir / "buildtool" / "buildtool.bat"
+        if not bat.exists():
+            return None, "缺少 buildtool.bat，无法构建"
+        print("  现编 buildtool.exe ...")
+        r = subprocess.run(["cmd", "/c", str(bat)], cwd=str(bat.parent),
+                           capture_output=True)
+        if not buildtool.exists():
+            return None, "buildtool.exe 编译失败（退出码 %d）" % r.returncode
+
+    if not product.exists():
+        print("  现编 Auto7zShell.dll ...")
+        vcvars = Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community"
+                      r"\VC\Auxiliary\Build\vcvars64.bat")
+        args = [str(buildtool), "--clean"]
+        if vcvars.exists():
+            args += ["--vcvars", str(vcvars)]
+        r = subprocess.run(args, cwd=str(shell_dir), capture_output=True)
+        if not product.exists():
+            return None, "组件构建失败（退出码 %d）" % r.returncode
+
+    shutil.copy2(str(product), str(dll))
+    return dll, "已现构建并部署"
+
+
 def t_mover_safety(res, app):
     """数据目录迁移的两项安全保证（GPT6 报告第 2、4 条）。
 
@@ -299,6 +357,16 @@ def t_mover_safety(res, app):
     """
     print("")
     print("=== 数据迁移安全（原子性 / 重解析点） ===")
+
+    # 前置：longpath_check 的 D/E 组需要 Auto7zShell.dll。
+    # 缺了它那两组会整体跳过、项数从 20 掉到 17，本函数末尾的项数守卫
+    # 就会报「项数变了」—— 那是环境问题，不是产品缺陷，但看起来一模一样。
+    dll, how = ensure_shell_dll(app)
+    if dll is None:
+        print("  !! Auto7zShell.dll 无法就位：%s" % how)
+        print("     外壳扩展长路径项会因此退化为 17 项，届时判失败")
+    elif how != "已有":
+        print("  Auto7zShell.dll: %s" % how)
 
     ok_all = True
     for script, label, want in (
@@ -325,7 +393,15 @@ def t_mover_safety(res, app):
         ("copyshare_check.py", "复制源独占与临时名长度", "共 28 项"),
         ("ownership_check.py", "残留目录归属校验", "共 17 项"),
         ("dirlock_check.py", "目标目录锁（含不存在时）", "共 22 项"),
-        ("p1_concurrency_check.py", "P1 并发与失败恢复（RC 门禁）", "共 15 项"),
+        ("p1_concurrency_check.py", "P1 并发与失败恢复（RC 门禁）", "共 22 项"),
+        ("g8_check.py", "G8：2 个 P1 + 3 个 P2", "共 42 项"),
+        ("orphan_check.py", "孤儿成员（只定义不引用）", "共 1 项"),
+        ("nullscan_check.py", "空引用高置信度扫描", "共 2 项"),
+        ("coupling_check.py", "耦合（循环/倒置/扇出）", "共 3 项"),
+        ("cleanliness2_check.py", "代码清洁（重复注释/空 region）", "共 4 项"),
+        ("uifreeze_check.py", "前端外观冻结（XAML 指纹）", "共 2 项"),
+        ("funcmatrix_check.py", "功能矩阵（三入口×核心能力）", "共 15 项"),
+        ("reparse_real_guard_check.py", "重解析点真实守卫分支", "共 2 项"),
         ("toctou_check.py", "TOCTOU 目录独占缓解", "共 16 项"),
         ("longpath_check.py", "外壳扩展长路径", "共 20 项"),
     ):

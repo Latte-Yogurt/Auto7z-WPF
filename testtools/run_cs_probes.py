@@ -27,11 +27,17 @@ import sys
 import tempfile
 from pathlib import Path
 
-from safe_ops import safe_rmtree
-
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parent
 CS_DIR = HERE / "cs"
+
+# 串行守卫：探针会拉起被测程序并写临时目录，必须与清理/其它套件互斥。
+# 放在 HERE 算好之后、任何产品交互之前。
+sys.path.insert(0, str(HERE))
+from run_lock import guard_test_run  # noqa: E402
+guard_test_run(Path(__file__).name)
+
+from safe_ops import safe_rmtree  # noqa: E402
 
 # 探针会在进程内驱动产品，产品的数据目录默认是 %LOCALAPPDATA%\Auto7z（用户真实那份）。
 # 带上改道变量，让它们统一写进 %TEMP% 下的受控目录。
@@ -40,6 +46,9 @@ DATA_ROOT = isolate_data_root("csprobes")
 
 import test_env as _test_env
 PRODUCT_ENV = _test_env.child_env("csprobes")
+
+# 串行锁继承：见 run_system_test.py 里同一段注释。
+PRODUCT_ENV.setdefault("AUTO7Z_RUN_LOCK_OWNER", str(os.getpid()))
 
 CLSID = "{6C3F8A21-4B7D-4E5A-9A2C-3D710E5B8841}"
 

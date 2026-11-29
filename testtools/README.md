@@ -56,17 +56,35 @@ python test_lifecycle.py                # 基础设施自检（10 项）
 | `run_cs_probes.py` | 清理阶段 `safe_rmtree` 未 import | 20 项全过，但退出码 1 |
 | 19 个测试工具 | 零引用，从未被任何套件调用 | 其中 4 个一调用就 `NameError` 崩溃 |
 
-发布前跑一次完整变异测试：
+仓库里**没有** `mutation_suite.py`（截至 2026-11-29 全仓检索 0 命中），
+也没有配套的 12 项注入定义。现存的是通用夹具 `mutation_runner.py`：
 
 ```powershell
-python "<run_id目录>\tools\mutation_suite.py"
+python mutation_runner.py --patch <patch.json>
 ```
 
-它会对清洁度 / 架构 / 生命周期 / hashcore / 配置键 / 命令行契约 / 资源键
-等 12 项逐个注入违规并核对报告，结束时校验源码哈希与备份一致（确保没留残留）。
+它只做「按 patch.json 描述的 find/replace 改一个文件 → 构建 → 跑指定检查器」，
+**本身不含任何预置变异**。仓库里同样没有 `*.json` 补丁定义（0 个），
+所以想用变异测试，得自己写 patch.json，格式见 `mutation_runner.py` 的 docstring：
 
-**注意**：这个脚本会**临时修改产品源码**，所以不进日常回归 ——
-它属于「发布前 / 大改后」的检查。跑之前先备份源码树。
+```json
+{
+  "name": "示例：去掉发布前复查",
+  "file": "Auto7z_WPF/Auto7z_WPF/Services/SingleInstanceService.cs",
+  "find": "精确子串",
+  "replace": "替换成",
+  "config": "Debug",
+  "checkers": [["lifecycle_race_check.py"]],
+  "expect": "fail"
+}
+```
+
+判据是三件事同时成立才算变异有效：变异确实改了文件、构建**成功**、
+各检查器结果与 `expect` 一致。构建失败一律判该次变异无效 ——
+这是夹具刻意设计的，防止拿上一轮的旧二进制跑出假绿灯。
+
+**注意**：`mutation_runner.py` 会**临时修改产品源码**（改完自动还原），
+所以不进日常回归，属于「发布前 / 大改后」的检查。跑之前先备份源码树。
 
 ### 做变异测试时的三个前提（都踩过）
 
@@ -104,15 +122,54 @@ python "<run_id目录>\tools\mutation_suite.py"
 
 > **「检查器报了通过」这件事，本身也需要被验证。**
 
-详细事故记录见 run_id 目录下的 `reports/fake-green-incident.md`。
+详细事故记录曾写在一次运行的 `reports/fake-green-incident.md` 里 —— 那是**运行期产物**，
+不在仓库内，随那次运行目录一起被清理了，现在已无处可查。上面三条断言（`EXPECTED` 项数、
+执行台账对账、变异总表）就是那次事故留下的**永久性防线**，它们本身足以说明踩过什么坑：
+某项没跑到 → 项数断言报「预期 N 项、实际 N-1 项」；某项拿了别人的结果 → 台账按名字对账抓出来；
+判据本身写错 → 只有变异测试能抓。**文档不再依赖那个文件也能读懂这三条为什么存在。**
 
 ---
 
 ## 一键跑测试
 
-```powershell
-cd "<Auto7z Project>\testtools"
+**最常用的一条**（构建 → 跑完全部套件 → 统一清理，一条命令收尾）：
 
+```powershell
+cd <项目根>\testtools      # 例如 C:\...\VSProject\Auto7z-WPF\testtools
+python run_all_tests.py
+```
+
+### `run_all_tests.py` —— 全量入口，也是唯一该用来"收尾"的地方
+
+```powershell
+python run_all_tests.py                 # 构建 + 全跑 + 清理
+python run_all_tests.py --no-build      # 跳过构建（已有产物时）
+python run_all_tests.py --no-clean      # 跑完不清理（留现场排查）
+python run_all_tests.py --keep-temp     # 清临时目录但保留编译产物
+python run_all_tests.py --only run_regress.py,run_system_test.py
+python run_all_tests.py --list          # 只列出会跑哪些套件
+```
+
+它做的事，顺序不能变：
+
+| 步 | 动作 | 为什么必须在这一步 |
+|---|---|---|
+| 1 | 取 `TEST` 锁 | 全程独占，清理插不进来 |
+| 2 | **前置构建** Debug / Release / `Auto7zShell.dll` | 这三样的产物目录恰好都是清理目标；不重建，这次测试就会因为"上一次清理"而失败 |
+| 3 | 依次跑全部套件 | 串行，互不抢单实例与配置 |
+| 4 | 汇总 | 逐项列出通过/失败/耗时 |
+| 5 | **放掉 `TEST` 锁** | 不放就永远清不了——清理要取 `CLEANUP` 锁，两把锁互斥 |
+| 6 | 取 `CLEANUP` 锁 → 清理 → 释放 | 此时保证没有任何测试在跑 |
+
+**为什么把清理收到这里，而不是让每个套件自己清**：清理是全局动作，删的是所有套件
+共用的东西。让"跑完自己那一份"的局部代码触发，必然误伤 —— 实测发生过两次：
+`uifreeze_check` 的 XAML 基线被上一轮清理删掉后，回归退化成"首次运行"只出 1 项、
+报「项数变了」；`Auto7zShell\build` 被删后 `longpath_check` 从 20 项掉到 17 项。
+所以**单项测试只管跑，不再自己删临时文件**。
+
+### 单项套件（调试时用）
+
+```powershell
 python run_cs_probes.py        # 一键跑完 cs\ 下全部 C# 探针（推荐先跑这个）
 python run_regress.py          # 一键回归测试
 python run_system_test.py      # 一键系统测试
@@ -124,9 +181,21 @@ python tipcheck.py             # 提示文案质量（过长 / 空 / 换行 / �
 python run_bench.py            # 一键性能基准（不判失败，只做前后对比）
 ```
 
+单项跑完**不会**清理 —— 临时文件留在受控根里，方便看出问题时保留现场。
+要清就单独调：
+
+```powershell
+python clean_test_artifacts.py        # 预演：只列出会删什么，不动手
+python clean_test_artifacts.py --yes  # 真删（必须在全部测试结束后）
+```
+
+> `test_temp.py --run-all` 是另一条批量路径（整批持锁），功能上是
+> `run_all_tests.py` 的子集：它**不做前置构建、也不做收尾清理**。
+> 日常用 `run_all_tests.py` 就够了。
+
 ### `run_cs_probes.py` —— C# 探针的统一入口
 
-`cs\` 下那 16 个 exe 各自要一串参数（dll 路径、CLSID、样本文件、输出目录……），
+`cs\` 下那 20 个 exe 各自要一串参数（dll 路径、CLSID、样本文件、输出目录……），
 逐个手敲既麻烦又容易传错。这个脚本自动定位被测程序、按各工具真正需要的参数调起来，
 最后打印一张表：
 
@@ -138,7 +207,7 @@ python run_bench.py            # 一键性能基准（不判失败，只做前�
  menuprobe     [通过]     点击槽位分派：压缩/解压 × 两种调用形态
  ...
 --------------------------------------------------------------------------
- 合计 16 项：通过/完成 16，失败 0，跳过 0
+ 合计 20 项：通过/完成 20，失败 0，跳过 0
 ```
 
 ```powershell
@@ -224,7 +293,7 @@ subprocess.run([sys.executable, "splitvol_test.py", "--app", app],
 
 
 - **回归**（`run_regress.py`）：主回归 T01–T22 + 静态检查 + 命名/region/行为/防护检查 + 词典一致性 + 注册契约 + 改名残留 + 删除守卫运行时验证 + 结果颜色契约运行时验证 + **本项目计算服务运行时验证** + 幽灵注册检查 + **死代码审查** + **崩溃残留清理**（共 16 项）
-- **系统**（`run_system_test.py`）：命令行模式、加密包密码交互、多文件 Y/N、分卷压缩/解压、外壳扩展、界面检查（共 18 项）
+- **系统**（`run_system_test.py`）：命令行模式、加密包密码交互、多文件 Y/N、分卷压缩/解压、外壳扩展、界面检查（共 20 项）
 
 跑完会自动清理临时目录，删除带白名单校验（见下面的「临时目录与删除边界」）。
 
@@ -233,10 +302,16 @@ subprocess.run([sys.executable, "splitvol_test.py", "--app", app],
 ```
 testtools/
 ├── README.md              本文件
-├── run_cs_probes.py       一键跑完 cs\ 下全部 C# 探针（16 项，带结果表）
-├── run_regress.py         一键回归测试（16 项）
-├── run_system_test.py     一键系统测试（18 项）
+├── run_all_tests.py       全量入口：构建 → 跑完全部套件 → 统一清理（推荐）
+├── run_cs_probes.py       一键跑完 cs\ 下全部 C# 探针（20 项，带结果表）
+├── run_regress.py         一键回归测试（58 项）
+├── run_system_test.py     一键系统测试（20 项）
 ├── run_bench.py           一键性能基准（不判失败）
+├── test_temp.py            测试临时文件位置管理：把 TEMP 统一指向
+│                          %LOCALAPPDATA%\Temp\Auto7z-WPF_Test_temp
+├── clean_test_artifacts.py 收尾清理：临时目录 + bin/obj/objgui/Auto7zShell\build
+│                          + __pycache__ / uifreeze 基线 / *_wpftmp.csproj
+├── run_lock.py             一键入口的串行锁（测试与清理互斥）
 ├── safe_ops.py            临时目录与安全删除（白名单校验）
 ├── test_env.py            数据目录隔离：把产品的 AUTO7Z_DATA_ROOT 指到 %TEMP%
 ├── config_guard.py        配置隔离：清空 / 还原真实配置、单实例闸门、便携配置检测
@@ -314,6 +389,116 @@ python namecheck.py "<源码目录>"              # 查任意一份（变异测�
 
 退出码 0 = 全部一致，1 = 有不一致（会逐条列出文件、成员、当前名、期望风格）。
 **注意**：`private static string X => ...` 是属性不是字段，按 PascalCase 算。
+
+## 临时文件位置管理（`test_temp.py`）
+
+把 **所有** 测试临时产物收进一个受控目录：
+
+```
+%LOCALAPPDATA%\Temp\Auto7z-WPF_Test_temp\
+├── Auto7zTest_data\...    产品运行期数据（各套件自己的根）
+├── _reports\...           人要看的东西：失败日志、*_check 的 json 结论
+└── .run.lock              串行锁（见下一节）
+```
+
+为什么是**重定向环境变量**而不是改三四十处源码：所有检查器都从
+`os.environ["TEMP"]` / `tempfile.gettempdir()` 取位置，把这两个变量指到受控根，
+既有脚本一行都不用改。于是 `safe_ops` 的白名单（"在受控根内 + 路径含标记串"）
+照旧成立，**不需要放宽任何安全检查**。
+
+```powershell
+python test_temp.py --root      # 受控根在哪
+python test_temp.py --prepare   # 建好（幂等）
+python test_temp.py --status    # 里面有什么、占多大、锁的状态
+python test_temp.py --env       # 打印要设的环境变量（供外部 shell 用）
+python test_temp.py --run run_regress.py          # 在受控目录下跑一个脚本
+python test_temp.py --run-all                     # 依次跑标准套件
+python test_temp.py --migrate --apply             # 把 Temp 根层的旧目录搬进来
+python test_temp.py --reset                       # 清空受控根（遵守锁）
+```
+
+**只有一个 `_` 目录名是有原因的**：目录名里若出现连在一起的两个下划线，
+Windows 的路径规范化会把它折叠掉，同一路径出现两种写法，白名单比对就会失败。
+
+## 收尾清理（`clean_test_artifacts.py`）
+
+```powershell
+python clean_test_artifacts.py         # 预演：只列会删什么，不动手
+python clean_test_artifacts.py --yes   # 真删
+python clean_test_artifacts.py --yes --only temp    # 只清测试临时目录
+python clean_test_artifacts.py --yes --only build   # 只清编译产物
+python clean_test_artifacts.py --yes --only cache   # 只清缓存与生成文件
+```
+
+删三类东西：
+
+| 类别 | 范围 |
+|---|---|
+| 测试临时目录 | 受控根整棵 + 散落在 `%TEMP%` 根层、本该归它管的旧目录（`Auto7zTest*`、`ackneg*`、`rawpipe*`）+ 散落的独立文件（`Auto7z-WPF_clean_report.json`） |
+| 编译产物 | `Auto7z_WPF\Auto7z_WPF\bin`、`obj`、`objgui`、`Auto7zShell\build` —— **只有这四个** |
+| 缓存与生成文件 | `testtools\__pycache__`、`testtools\uifreeze_baseline.json`、`Auto7z_WPF\Auto7z_WPF\*_wpftmp.csproj` |
+
+**不删**：任何源码、`Auto7zShell\src\`（那是 C++ 源码）、`testtools\` 下的**源码与脚本**、
+项目外路径。删产物目录前会扫一遍，发现**真源码**混在里面就整目录放弃并点名；
+MSBuild 生成的 `.g.cs`、`AssemblyAttributes.cs` 带 `auto-generated` 标记，按生成物放行
+—— 否则用户要求的 `obj`/`objgui` 永远删不掉。
+
+### 那三个「藏在源码树里」的生成物
+
+它们都不属于源码、也不是交付物，但都躺在项目目录里，所以单独列出来：
+
+| 文件 | 谁生成的 | 为什么能删 |
+|---|---|---|
+| `testtools\__pycache__\` | Python 解释器 | 任何 `.py` 被 import 就生成，删了下一次 import 自动重建 |
+| `testtools\uifreeze_baseline.json` | `uifreeze_check.py` 首次运行 | XAML 指纹基线。**已改为写进受控根 `_reports\uifreeze\`**，源码树里不该再有新的 |
+| `Auto7z_WPF\Auto7z_WPF\*_wpftmp.csproj` | **MSBuild 的 WPF 标记编译** | 见下 |
+
+`*_wpftmp.csproj` 值得单独说清楚，因为它最容易被误认成「项目里怎么多了个 csproj」：
+
+- 名字形如 `<项目名>_<8 位随机串>_wpftmp.csproj`，官方命名规则写在
+  `Microsoft.Managed.After.targets` 第 32 行：
+  `$(MSBuildProjectName)*_wpftmp$(MSBuildProjectExtension)`；
+  同文件第 26 行的注释也直说了 —— *“WPF projects generate a project with a
+  random name at build time”*。
+- 它是 XAML 编译的中间件：MSBuild 先把页面引用展开成一个临时项目再拿它去编，
+  **编完不保证删除**。
+- **主 `.csproj` 里没有对它任何引用**，删掉不影响构建（实测删后 Debug/Release 均 0 错误）。
+- 实测：删掉后 `Rebuild`、增量 `/t:Build`、甚至显式调
+  `/t:GenerateTemporaryTargetAssembly` **都不会重新生成它** —— 它更像是某条特定
+  构建路径的残留，不是每次必出现的产物。
+
+### Windows 上的三个坑（都踩过）
+
+- `os.chmod` 改的是 POSIX 权限位，对 `FILE_ATTRIBUTE_READONLY` **无效**；
+- 目录的只读位只能靠 `attrib -R /D`，`os.chmod` 对目录没用；
+- 只读测试用例会造出带 `(DENY)(W)` ACE 的目录，这时连 `Remove-Item -Force` 都
+  失败，必须 `icacls /reset` 才动得了。
+
+## 串行锁（`run_lock.py`）
+
+**测试与清理绝不允许同时跑** —— 清理会在测试跑到一半时删掉它需要的临时配置，
+测试随即报出一堆与产品无关的假失败。靠"记得先跑完再清"不可靠，所以做成了锁：
+
+| 入口 | 是否持锁 |
+|---|---|
+| `run_regress.py` / `run_system_test.py` / `run_cs_probes.py` / `run_bench.py` / `legacy_suites.py` / `dualcheck.py` | **持锁**（它们是一次真正的运行） |
+| `test_temp.py --run X` | 不持锁（纯启动器，X 会自己取） |
+| `test_temp.py --run-all` | 持锁（整批），并把继承变量传给子套件 |
+| `clean_test_artifacts.py --yes` | 持 `CLEANUP` 锁，与 `TEST` 互斥 |
+
+被占用时直接 `exit 2` 并打印是谁占着、占多久了。**判断陈旧用进程是否存活**，
+不用超时 —— 一个跑 40 分钟的 `splitvol_test` 会被超时规则误判成死锁，
+下一个进程接管后就变成两个同时写临时目录。
+
+父进程拉起子套件时通过 `AUTO7Z_RUN_LOCK_OWNER` 传递归属，否则子套件会看到
+父进程的锁还活着而 `exit 2`，表现是「单独跑 18/18 通过、在回归里报退出码 2」。
+
+**唯一正确的顺序**：
+
+```
+python test_temp.py --run-all            # 1) 跑测试
+python clean_test_artifacts.py --yes     # 2) 全部结束后清理
+```
 
 ## 临时目录与删除边界
 
