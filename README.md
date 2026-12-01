@@ -203,6 +203,8 @@ folder is deleted before the window disappears.
 
 The context menu extension is a small COM component (`Auto7zShell.dll`) that implements `IContextMenu` and `IShellExtInit`. It is registered under `*\shellex\ContextMenuHandlers`, `Directory\...` and `Folder\...`, which is what makes Explorer hand over the whole selection at once. A `shell\command` registration would start one process per file instead. `Directory\Background` is deliberately **not** registered: a folder's empty background area has no selection, so there is nothing to compress or extract.
 
+Each task creates its own output folder, named `<source>_<compressed|extracted>_<16-char hash>`. The middle word is **localised** — it lives in the language dictionaries as `FolderTag_Compress` / `FolderTag_Extract`, so a Chinese interface gives `我的文件_压缩文件_3aF7s8R_wBTivPxG` and `我的文件_解压文件_pDPVAjERmO1BH9HC`, English gives `myFile_compressed_…` and `myFile_extracted_…`, and Traditional Chinese gives `壓縮檔` / `解壓縮檔`. The source part is the first input item (compress) or the archive's logical name (extract, so `x.7z.001…` all read `x`); the middle word follows what *that task* is actually doing, which is why auto mode can produce both from one batch; the hash tail comes from timestamp + in-process counter, so repeating the same input never collides. **Recognition deliberately accepts every language's words, not just the current one**: crash recovery gates deletion on this name shape, so a folder created before a language switch must still be recognised afterwards — otherwise its leftovers could never be cleaned up. The name is only the first gate; actual ownership is proven by the marker file inside the folder.
+
 The selected paths are passed to the application through a named shared memory block, because the command line cannot hold hundreds of long paths (32767 character limit). The command line only carries a reference to it. That shared-memory form is also how the application recognises "this came from the context menu" and switches to the no-main-window mode.
 
 Only one instance of the application runs at a time. A second launch hands its file list to the running instance over a named pipe and exits; the running instance queues the batch and works through them one at a time.
@@ -416,6 +418,8 @@ Auto7z.exe -ur
 ### 大概原理
 
 右键菜单扩展是个小的 COM 组件（`Auto7zShell.dll`），实现 `IContextMenu` 与 `IShellExtInit`。它注册在 `*\shellex\ContextMenuHandlers`、`Directory\...` 与 `Folder\...` 下，资源管理器会把整个选区一次性交过来。换成 `shell\command` 那种注册方式，资源管理器会对每个文件各起一个进程。`Directory\Background` 是**有意不注册**的：文件夹空白处没有选中项，压缩/解压无从谈起。
+
+每个任务开一个自己的输出目录，名字是 `<源名>_<压缩文件|解压文件>_<16 位哈希>`，其中中段词**按界面语言本地化**，词存在语言词典的 `FolderTag_Compress` / `FolderTag_Extract` 两条键里：中文界面得到 `我的文件_压缩文件_3aF7s8R_wBTivPxG` 与 `我的文件_解压文件_pDPVAjERmO1BH9HC`，英文界面得到 `myFile_compressed_…` 与 `myFile_extracted_…`（繁体用 `壓縮檔` / `解壓縮檔`）。源名段压缩侧取本批第一个输入项，解压侧取归档的逻辑名（于是 `x.7z.001…` 统一是 `x`）；中段词跟着**这一条任务实际在做什么**走，所以自动模式能从同一批输入产生两种名字；哈希尾巴由时间戳 + 进程内序号生成，同一份输入重复执行不会相撞。**识别侧刻意接受所有语言的词，而不只是当前语言**：崩溃恢复靠这个命名结构决定能删什么，切换语言之前建出来的目录，之后必须仍然认得出来 —— 否则那批残留永远清不掉。名字只是第一道闸门，真正的归属由目录里的标记文件证明。
 
 选中的路径走命名共享内存传给程序，因为命令行装不下几百个长路径（32767 字符上限），命令行里只带一个引用。程序也靠这个共享内存形式认出「这是右键菜单来的」，从而切到无主窗口模式。
 
