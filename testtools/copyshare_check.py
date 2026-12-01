@@ -58,9 +58,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+
 from safe_ops import safe_rmtree
 
-P = sys.argv[1] if len(sys.argv) > 1 else r"C:\Users\Mocha\Desktop\VSProject\Auto7z-WPF"
+P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
 SDK = os.path.join(os.environ.get("TEMP", r"C:\Windows\Temp"), "Auto7zTest_data", "copyshare")
 

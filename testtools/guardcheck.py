@@ -26,10 +26,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+# 本文件就位于 testtools 目录内，直接按 __file__ 解析，不再写死绝对路径。
 if len(sys.argv) > 1:
     TT = Path(sys.argv[1])
 else:
-    TT = Path(r"C:\Users\Mocha\Desktop\VSProject\Auto7z Project\testtools")
+    TT = Path(__file__).resolve().parent
 
 # safe_ops 里必须存在的关键代码形态（缺了就说明规则被削弱）
 REQUIRED_LITERALS = [
@@ -93,7 +94,11 @@ def main():
     cases.append(("受控根本身", tmp, True))
 
     # (d) 工程目录 —— 必须拦住（不在受控根内）
-    project = Path(r"C:\Users\Mocha\Desktop\VSProject\Auto7z Project")
+    # 工程目录按 projectpaths 解析：写死旧路径会让这条用例被 exists() 静默丢弃，
+    # 等于「工程目录必须拦住」这条断言从未执行。
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from projectpaths import project_root  # noqa: E402
+    project = project_root()
     if project.exists():
         cases.append(("工程目录", project, True))
 

@@ -47,6 +47,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from product_naming import (  # noqa: E402  契约词真值来自产品源码
+    COMPRESS_TAG, EXTRACT_TAG, HASH_TOKEN_LENGTH,
+    folder_tags, is_product_dir_name, product_dir_name,
+)
 from safe_ops import SafeTemp, safe_rmtree
 
 # 数据目录改道必须在导入 config_guard **之前**：配置路径是在那一刻按环境变量算出来的。
@@ -69,8 +73,14 @@ SZ = LOCAL / "7-Zip" / "7z.exe"
 VOLUME_MB = 1
 VOLUME_BYTES = VOLUME_MB * 1024 * 1024
 
-# 产品每任务开一个随机命名的输出目录，名字是 SHA256 截出来的（长度 ≥40）
+# 产品每任务开一个独立命名的输出目录：
+#     <源名>_<压缩文件|解压文件>_<16 位 base64url>
+# 名字长度随源名变化，不能按长度认，必须按结构认。
 PROD_DIR_MINLEN = 40
+PROD_DIR_MAXLEN = 50
+PROD_DIR_TAGS = folder_tags()   # 契约词来自产品源码，不在测试里硬编码
+PROD_DIR_HASH_LEN = 16
+PROD_DIR_ALLOWED = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
 # 归档产物有两种形态：单卷包（.7z/.zip…）与分卷包（.001/.002…）。
 # 分卷后缀也要算：全选分卷时误压出来的产物是「x.7z 等 6 个.7z.001」这种。
@@ -238,10 +248,26 @@ def fresh(name):
     return p
 
 
+def is_product_dir_name(name):
+    """名字是否符合产品的产物目录格式（与 IsGeneratedFolderName 同一套规则）。"""
+    if not name or len(name) > PROD_DIR_MAXLEN:
+        return False
+    for tag in PROD_DIR_TAGS:
+        idx = name.rfind("_" + tag + "_")
+        if idx < 1:
+            continue
+        tail = name[idx + len(tag) + 2:]
+        if len(tail) != PROD_DIR_HASH_LEN:
+            continue
+        if all(c in PROD_DIR_ALLOWED for c in tail):
+            return True
+    return False
+
+
 def prod_dirs(d):
-    """产品每任务开一个随机命名的输出子目录。"""
+    """产品每任务开一个独立命名的输出子目录。"""
     d = Path(d)
-    return [p for p in d.iterdir() if p.is_dir() and len(p.name) >= PROD_DIR_MINLEN]
+    return [p for p in d.iterdir() if p.is_dir() and is_product_dir_name(p.name)]
 
 
 def prod_contents(d):

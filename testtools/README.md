@@ -313,6 +313,8 @@ testtools/
 │                          + __pycache__ / uifreeze 基线 / *_wpftmp.csproj
 ├── run_lock.py             一键入口的串行锁（测试与清理互斥）
 ├── safe_ops.py            临时目录与安全删除（白名单校验）
+├── projectpaths.py        项目根解析：任何工具都不该写死绝对路径
+├── product_naming.py      产物目录名契约的唯一真值来源（从产品源码解析，不在测试里抄字面量）
 ├── test_env.py            数据目录隔离：把产品的 AUTO7Z_DATA_ROOT 指到 %TEMP%
 ├── config_guard.py        配置隔离：清空 / 还原真实配置、单实例闸门、便携配置检测
 ├── splitvol_test.py       分卷压缩 / 分卷解压专项（三种模式对分卷的处理，48 项）
@@ -356,6 +358,43 @@ testtools/
 这 16 个 exe 都遵守同一条约定：**不带参数时打印用法并返回退出码 2**，不会抛
 `IndexOutOfRangeException`。想一次性跑完并看到汇总表，用 `python run_cs_probes.py`；
 想单独跑某一个，直接执行它的 exe 就会看到该填哪些参数。
+
+## 不要写死路径：用 `projectpaths.py`
+
+任何工具都不该把 `C:\Users\<某人>\Desktop\VSProject\Auto7z-WPF` 写进默认值。
+写死的后果不只是「换台机器跑不起来」，更糟的是**路径不存在 → 扫到 0 个文件 →
+什么都不报 → 退出码 0**，把「没检查到」伪装成「检查通过」。
+
+```python
+from projectpaths import project_root, source_dir
+
+P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
+SRC = source_dir()          # 等价于 project_root() / "Auto7z_WPF" / "Auto7z_WPF"
+```
+
+解析顺序：命令行参数 → 环境变量 `AUTO7Z_PROJECT_ROOT` → 从脚本位置向上找
+（判据是 `Auto7z_WPF` 与 `testtools` 并列）→ 从当前目录向上找。
+找不到会直接以退出码 2 结束，**绝不给一个不存在的路径让调用方继续扫出空结果**。
+
+## 产物目录名契约：用 `product_naming.py`
+
+产物目录名 `<源名>_<中段词>_<16 位 base64url>` 的中段词**按界面语言本地化**，
+词在语言词典的 `FolderTag_Compress` / `FolderTag_Extract` 里。测试侧**不要抄这些字面量**，
+统一从 `product_naming` 取：
+
+```python
+from product_naming import folder_tags, is_product_dir_name, product_dir_name
+
+for tag in folder_tags():        # 全部语言的两个词，共 6 个
+    ...
+```
+
+为什么必须走这一个模块：产品改词时，散落在各处的字面量不会跟着改，
+结果是**测试继续用旧词构造用例、继续通过，而产品已经换了词** —— 一种不报错的失配。
+`product_naming` 直接从产品源码与语言词典解析真值，读不到就**报错而不是退回硬编码**。
+
+**识别时必须遍历全部语言的词**，不能只认当前语言：崩溃恢复拿这个命名结构做删除白名单，
+只认一种语言的话，用户切过语言之前建出来的目录会认不出来，残留永远清不掉。
 
 ## 编译 C# 检查工具
 
@@ -790,7 +829,7 @@ Release 构建里这段被 `#if DEBUG` 编译掉，最终产品中不存在这�
 | B5 | `SevenZipService` 解压 | 吞吐 |
 | B6 | `ConfigService` 读 / 写 | per_op 毫秒 |
 | B7 | `FileSystemHelper.GetSizeInBytes` 5000 文件目录 | 元数据查询开销 |
-| B8 | `FileSystemHelper.GenerateSafeFolderName` | 20 万次/秒量级 |
+| B8 | `FileSystemHelper.GenerateTaskFolderName`（源名 + 任务类型 → 目录名） | 20 万次/秒量级 |
 | B9 | `Auto7zViewModel.SetPendingFiles`（拖入接收路径） | **界面线程上那一步**，越小越好 |
 
 **B9 是关键**：拖入一个 5000 文件的目录时，界面线程只做存在性检查，
@@ -1031,6 +1070,7 @@ python check_reg.py
 | 行为约束成立 | `behaviorcheck.py` | BC1–BC13，13 条关键行为断言 |
 | 破坏性操作防护完好 | `guardcheck.py` | `safe_ops.py` 的四条规则还在不在、拿真实危险输入实测拦不拦得住 |
 | 三语词典键集合一致 | `find_dead2.py` | 各语言键数相等且无「多出」的键 |
+| 残留目录归属校验 | `ownership_check.py` | 崩溃恢复的删除白名单：名字符合产物格式且带本次 `JobId` 标记的目录才允许清理；无标记、`JobId` 不匹配、标记是链接一律保留。夹具用的目录名必须符合 **`<源名>_<压缩文件\|解压文件>_<16 位 hash>`** —— 按「43 个字符」之类旧长度判据识别会在格式变更后静默匹配不到，从而报出一个并未赢得的通过 |
 | 提示文案质量 | `tipcheck.py` | `Tip_*` 文案的**内容**质量：显示宽度是否超阈值（默认 200，CJK 记 2）、有无空文案 / 真实换行符 / 连续空格手工折行 / 英文里的无空格长串、三语 `Tip_*` 键集合是否一致、中英标点风格是否各自统一。**为什么单列一项**：`langkeycheck` 只验键在不在、`uiwidth` 只验控件上的可见文案，两边都不管 tooltip —— 英文提示涨到 150+ 字符也没人发现，而 WPF 用纯字符串设 tooltip 时默认模板 `TextWrapping=NoWrap`，会拉成一条读不完的长条。产品侧已改成显式 `TextBlock + Wrap + MaxWidth=340`，这一项负责守住「别再把长文案塞回来」 |
 | 外壳扩展注册/注销契约 | `shellreg_check.py` | 注册写 Approved 的 hive 与注销删的必须是**同一个**（B02 的回归保护） |
 | 改名无残留且引用一致 | `renamecheck.py` | 旧名清零、新名在 XAML 有定义且被引用、控件名不带错的类型词（B04 的回归保护） |

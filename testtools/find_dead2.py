@@ -13,7 +13,12 @@ from pathlib import Path
 
 # 默认指向主工程目录；可以传一个路径参数来审查别的副本（变异测试要用）。
 # 写死绝对路径的问题是换个目录就失效，而失效时脚本会照常输出"看起来正常"的结果。
-_default = Path(r"C:\Users\Mocha\Desktop\VSProject\Auto7z Project\Auto7z_WPF\Auto7z_WPF")
+# 默认路径解析：改用项目自带的 projectpaths（见其模块文档字符串记录的同源问题），
+# 不再写死绝对路径 —— 写死会让脚本在目录改名后直接 SystemExit(2)，
+# 使本文件的检查项实际从未执行。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from projectpaths import source_dir, project_root  # noqa: E402
+_default = source_dir()
 PROJECT = Path(sys.argv[1]) if len(sys.argv) > 1 else _default
 LANG_DIR = PROJECT / "Resources" / "Languages"
 
@@ -127,7 +132,7 @@ dll = PROJECT / "bin" / "Debug" / "Auto7zShell.dll"
 if dll.exists():
     cs = PROJECT.parent.parent / "Auto7zShell" / "src" / "ShellExtension.cpp"
     if not cs.exists():
-        cs = Path(r"C:\Users\Mocha\Desktop\VSProject\Auto7z Project\Auto7zShell\src\ShellExtension.cpp")
+        cs = project_root() / "Auto7zShell" / "src" / "ShellExtension.cpp"
     cpp = io.open(cs, encoding="utf-8").read()
     for m in re.finditer(r'extern "C"[^;{]*?(\w+)\s*\(', cpp):
         fn = m.group(1)

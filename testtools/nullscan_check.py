@@ -38,7 +38,10 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-P = sys.argv[1] if len(sys.argv) > 1 else r"C:\Users\Mocha\Desktop\VSProject\Auto7z-WPF"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+
+P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 SRC = Path(P) / "Auto7z_WPF" / "Auto7z_WPF"
 # [test_temp] 导入即改道
 # 本脚本在模块级把 %TEMP% 拼进常量。若不先改道，直接运行

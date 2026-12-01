@@ -32,6 +32,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from product_naming import (  # noqa: E402  契约词真值来自产品源码
+    COMPRESS_TAG, EXTRACT_TAG, HASH_TOKEN_LENGTH,
+    folder_tags, is_product_dir_name, product_dir_name,
+)
 from safe_ops import SafeTemp, safe_rmtree
 
 # 数据目录改道必须在导入 config_guard **之前**：配置与状态文件路径都在那一刻算出来。
@@ -121,14 +125,23 @@ def run_app(app, args, timeout=20):
         return -1
 
 
+# product_dir_name / is_product_dir_name 由 product_naming 提供：
+# 契约词从产品源码解析，测试侧不再出现字面量，避免与产品悄悄失配。
+
+
 def find_generated_dirs(parent):
-    """找出 43 字符、只含 [A-Za-z0-9_-] 的产物目录。"""
+    """找出产品生成的产物目录。
+
+    目录名格式（产品 FileSystemHelper.GenerateTaskFolderName）：
+        <源名>_<压缩文件|解压文件>_<16 位 base64url>
+    不能再用「43 个字符」这类旧判据：名字现在带源名与任务类型，
+    长度随源名变化，但中段词与尾段哈希长度是固定的。
+    """
     out = []
     if not parent.exists():
         return out
-    allowed = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
     for d in parent.iterdir():
-        if d.is_dir() and len(d.name) == 43 and all(c in allowed for c in d.name):
+        if d.is_dir() and is_product_dir_name(d.name):
             out.append(d)
     return out
 
@@ -238,8 +251,8 @@ def scenario_c(res, app):
     work.mkdir(parents=True, exist_ok=True)
 
     cleanup_state_files()
-    # 造一个完整产物目录
-    prod = work / ("a" * 43)
+    # 造一个完整产物目录（名字符合产品格式）
+    prod = work / product_dir_name("complete")
     prod.mkdir(parents=True, exist_ok=True)
     (prod / "done.7z").write_bytes(b"complete archive bytes")
 
@@ -294,7 +307,7 @@ def scenario_f(res, app):
     work.mkdir(parents=True, exist_ok=True)
 
     cleanup_state_files()
-    live_dir = work / ("b" * 43)
+    live_dir = work / product_dir_name("running")
     live_dir.mkdir(parents=True, exist_ok=True)
     (live_dir / "partial.7z").write_text("partial", encoding="utf-8")
 

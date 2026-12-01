@@ -23,7 +23,12 @@ import re
 import sys
 from pathlib import Path
 
-DEFAULT_ROOT = Path(r"C:\Users\Mocha\Desktop\VSProject\Auto7z Project")
+# 默认路径解析：改用项目自带的 projectpaths（见其模块文档字符串记录的同源问题），
+# 不再写死绝对路径 —— 写死会让脚本在目录改名后直接 SystemExit(2)，
+# 使本文件的检查项实际从未执行。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from projectpaths import source_dir, project_root  # noqa: E402
+DEFAULT_ROOT = project_root()
 
 if len(sys.argv) > 1:
     ROOT = Path(sys.argv[1])

@@ -21,8 +21,13 @@ import subprocess
 import sys
 
 from safe_ops import safe_rmtree
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
-P = sys.argv[1] if len(sys.argv) > 1 else r"C:\Users\Mocha\Desktop\VSProject\Auto7z-WPF"
+
+P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 if os.path.isdir(os.path.join(P, "Auto7z_WPF", "Auto7z_WPF")):
     ROOT = P
 else:

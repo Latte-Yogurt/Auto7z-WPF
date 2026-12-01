@@ -37,6 +37,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from product_naming import (  # noqa: E402  契约词真值来自产品源码
+    COMPRESS_TAG, EXTRACT_TAG, HASH_TOKEN_LENGTH,
+    folder_tags, is_product_dir_name, product_dir_name,
+)
 from safe_ops import SafeTemp, safe_rmtree
 
 # 数据目录改道必须在导入 config_guard **之前**：配置路径是在那一刻按环境变量算出来的。
@@ -145,9 +149,29 @@ def fresh(name):
     return p
 
 
+def is_product_dir_name(name):
+    """按产品格式判断目录名是否为产物目录。
+
+    格式：<源名>_<压缩文件|解压文件>_<16 位 base64url>
+    早先按「长度 ≥ 40」猜，名字改成带源名之后长度不再固定，必须按结构认。
+    """
+    if not name or len(name) > 50:
+        return False
+    for tag in folder_tags():
+        idx = name.rfind("_" + tag + "_")
+        if idx < 1:
+            continue
+        tail = name[idx + len(tag) + 2:]
+        if len(tail) != 16:
+            continue
+        if all(c in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in tail):
+            return True
+    return False
+
+
 def prod_dirs(d):
     d = Path(d)
-    return [p for p in d.iterdir() if p.is_dir() and len(p.name) >= 40]
+    return [p for p in d.iterdir() if p.is_dir() and is_product_dir_name(p.name)]
 
 
 def prod_files(d):

@@ -13,7 +13,8 @@ param(
 $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 
-$repo = 'C:\Users\Mocha\Desktop\VSProject\Auto7z Project'
+# 项目根按脚本自身位置定位（本脚本位于 <root>\testtools），不写死绝对路径。
+$repo = Split-Path -Parent $PSScriptRoot
 if (-not $exe) { $exe = Join-Path $repo 'Auto7z_WPF\Auto7z_WPF\bin\Debug\Auto7zGUI.exe' }
 
 $work = Join-Path $env:TEMP 'Auto7zTest_feedrun'

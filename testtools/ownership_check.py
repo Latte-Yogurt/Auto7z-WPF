@@ -9,15 +9,18 @@ r"""任务残留清理的目录归属校验（BUG-04）。
     string name = Path.GetFileName(trimmed.TrimEnd(sep));
     if (!FileSystemHelper.IsGeneratedFolderName(name)) return false;
 
-而 `IsGeneratedFolderName` 只检查「43 个字符、只含 [A-Za-z0-9_-]」。
-这是**格式**，不是**归属**：任何人都能建一个合法名字的目录，
+而 `IsGeneratedFolderName` 只检查「名字符合产物目录格式」。
+
+目录名格式（`FileSystemHelper.GenerateTaskFolderName`）：
+    <源名>_<压缩文件|解压文件>_<16 位 base64url>
+它同样只是**格式**，不是**归属**：任何人都能建一个合法名字的目录，
 状态文件被改写成指向它时，仅凭名字就会被递归删除。
 
 最坏的情形：状态文件里写着
 
-    "JobOutputDir": "D:\\ImportantData\\xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    "JobOutputDir": "D:\\ImportantData\\我的资料_压缩文件_aB3dE6gH9jK2mN5p"
 
-（最后一段恰好 43 个合法字符）。程序不知道那是自己建的任务临时目录、
+（最后一段恰好符合产物目录格式）。程序不知道那是自己建的任务临时目录、
 用户的原有目录、还是被篡改过的状态指向的别处 —— 但它会递归删掉。
 
 ## 修复
@@ -51,10 +54,18 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from product_naming import (  # noqa: E402  契约词真值来自产品源码
+    COMPRESS_TAG, EXTRACT_TAG, HASH_TOKEN_LENGTH,
+    folder_tags, is_product_dir_name, product_dir_name,
+)
 
 from safe_ops import safe_rmtree
 
-P = sys.argv[1] if len(sys.argv) > 1 else r"C:\Users\Mocha\Desktop\VSProject\Auto7z-WPF"
+P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
 SDK = os.path.join(os.environ.get("TEMP", r"C:\Windows\Temp"), "Auto7zTest_data", "ownership")
 
@@ -171,8 +182,12 @@ MARKER = ".auto7z-owner"
 GOOD_JOB = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
 
 
+# product_dir_name / is_product_dir_name 由 product_naming 提供：
+# 契约词从产品源码解析，测试侧不再出现字面量，避免与产品悄悄失配。
+
+
 def mkdir_with_marker(parent, name, job_id, marker_name=MARKER):
-    """建一个 43 字符名目录，按需写入标记。"""
+    """建一个名字符合产品格式的目录，按需写入标记。"""
     d = Path(parent) / name
     d.mkdir(parents=True, exist_ok=True)
     (d / "archive.7z").write_text("PAYLOAD", encoding="utf-8")
@@ -230,7 +245,7 @@ def main():
     print("\n【B】带正确归属标记的残留目录会被清理（证明不是「永远不删」）")
     work = Path(SDK) / "b"
     work.mkdir(parents=True, exist_ok=True)
-    name = "A" * 43
+    name = product_dir_name("compressed")
     d = mkdir_with_marker(work, name, GOOD_JOB)
 
     val, out = run_probe(probe, d, GOOD_JOB)
@@ -243,7 +258,7 @@ def main():
     print("\n【C】名字合法但没有归属标记的目录必须保留（BUG-04 的核心）")
     work = Path(SDK) / "c"
     work.mkdir(parents=True, exist_ok=True)
-    name = "B" * 43
+    name = product_dir_name("nomarker")
     d = mkdir_with_marker(work, name, None)
 
     val, out = run_probe(probe, d, GOOD_JOB)
@@ -257,7 +272,7 @@ def main():
     print("\n【D】标记里的 JobId 与状态记录不一致时保留")
     work = Path(SDK) / "d"
     work.mkdir(parents=True, exist_ok=True)
-    name = "C" * 43
+    name = product_dir_name("wrongjob")
     d = mkdir_with_marker(work, name, "ffffffffffffffffffffffffffffffff")
 
     val, out = run_probe(probe, d, GOOD_JOB)
@@ -273,7 +288,7 @@ def main():
     outside.mkdir(parents=True, exist_ok=True)
     (outside / "fake_marker.txt").write_text(GOOD_JOB + "\n", encoding="utf-8")
 
-    name = "D" * 43
+    name = product_dir_name("linkmarker")
     d = Path(work) / name
     d.mkdir(parents=True, exist_ok=True)
     (d / "archive.7z").write_text("PAYLOAD", encoding="utf-8")
@@ -329,11 +344,11 @@ def main():
                        capture_output=True, text=True, encoding="gbk",
                        errors="replace", env=env, timeout=300)
 
-    # 找出产物目录（outdir 下的 43 字符目录）
-    produced = [x for x in outdir.iterdir() if x.is_dir() and len(x.name) == 43] \
-        if outdir.exists() else []
+    # 找出产物目录（outdir 下符合产品格式的目录）
+    produced = [x for x in outdir.iterdir()
+                if x.is_dir() and is_product_dir_name(x.name)] if outdir.exists() else []
     if not produced:
-        skip("F 组（无残留标记）", "本轮压缩未产出 43 字符目录，无法判断")
+        skip("F 组（无残留标记）", "本轮压缩未产出符合格式的产物目录，无法判断")
     else:
         leftovers = [x / MARKER for x in produced if (x / MARKER).exists()]
         check("F1 产物目录里没有 .auto7z-owner 残留", not leftovers,
@@ -347,7 +362,7 @@ def main():
     # ================= G 篡改场景：状态指向用户目录 =================
     print("\n【G】模拟状态文件被篡改、指向用户目录")
     work = Path(SDK) / "g"
-    user_dir = work / ("E" * 43)          # 名字合法，但不是程序建的
+    user_dir = work / "我的资料"          # 不是产品格式，也不是程序建的
     user_dir.mkdir(parents=True, exist_ok=True)
     (user_dir / "我的资料.txt").write_text("USER_PRECIOUS", encoding="utf-8")
 

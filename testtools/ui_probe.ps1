@@ -9,7 +9,8 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 
-$repo = 'C:\Users\Mocha\Desktop\VSProject\Auto7z Project'
+# 项目根按脚本自身位置定位（本脚本位于 <root>\testtools），不写死绝对路径。
+$repo = Split-Path -Parent $PSScriptRoot
 if (-not $App) { $App = Join-Path $repo 'Auto7z_WPF\Auto7z_WPF\bin\Debug\Auto7zGUI.exe' }
 $dll = Join-Path $repo 'Auto7z_WPF\Auto7z_WPF\bin\Debug\Auto7zShell.dll'
 $clsid = '{6C3F8A21-4B7D-4E5A-9A2C-3D710E5B8841}'

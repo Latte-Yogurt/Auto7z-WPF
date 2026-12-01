@@ -38,10 +38,15 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 # 源码目录：可由命令行第一个参数指定（变异测试要指向副本）
+# 默认路径解析：改用项目自带的 projectpaths（见其模块文档字符串记录的同源问题），
+# 不再写死绝对路径 —— 写死会让脚本在目录改名后直接 SystemExit(2)，
+# 使本文件的检查项实际从未执行。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from projectpaths import source_dir, project_root  # noqa: E402
 if len(sys.argv) > 1:
     SRC = Path(sys.argv[1])
 else:
-    SRC = Path(r"C:\Users\Mocha\Desktop\VSProject\Auto7z Project\Auto7z_WPF\Auto7z_WPF")
+    SRC = source_dir()
 
 # 每条：编号、维度、描述、文件名、判定
 # 判定用「字面子串包含」，不走正则 —— 源码里混着 C# 的转义（\s \+ \\），

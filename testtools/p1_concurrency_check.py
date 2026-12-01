@@ -37,9 +37,12 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+
 from safe_ops import safe_rmtree
 
-P = sys.argv[1] if len(sys.argv) > 1 else r"C:\Users\Mocha\Desktop\VSProject\Auto7z-WPF"
+P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
 SDK = os.path.join(os.environ.get("TEMP", r"C:\Windows\Temp"), "Auto7zTest_data", "p1checks")
 
@@ -114,7 +117,7 @@ class P11Probe
         string stateFile = Path.Combine(dataDir, "TaskState.json");
         string lockFile = Path.Combine(dataDir, "job.lock");
 
-        // 产物目录：43 字符随机名 + 所有权标记（模拟一个真正在跑的任务）
+        // 产物目录：产品格式名（<源名>_<压缩文件|解压文件>_<16 位哈希>）+ 所有权标记
         string outDir = Path.Combine(dataRoot, "out_" + Guid.NewGuid().ToString("N").Substring(0, 8));
         Directory.CreateDirectory(outDir);
         File.WriteAllText(Path.Combine(outDir, "product.7z"), "PRECIOUS_ARCHIVE");

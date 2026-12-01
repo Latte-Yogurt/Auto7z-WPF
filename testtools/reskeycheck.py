@@ -12,12 +12,17 @@ import os
 import re
 
 import sys
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+
 
 # 调用方可能传项目根（含 Auto7z_WPF/Auto7z_WPF 两级），
 # 也可能直接传产品源码目录（run_regress.py 的 PROJECT 就是后者）。
 # 两种都要能跑，否则接进回归时会因为路径重复而找不到 Resources 目录，
 # 表现为「检查未跑完」——本轮踩过一次。
-_arg = sys.argv[1] if len(sys.argv) > 1 else r"C:\Users\Mocha\Desktop\VSProject\Auto7z-WPF"
+_arg = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 if os.path.isdir(os.path.join(_arg, "Auto7z_WPF", "Auto7z_WPF")):
     P = _arg
     SRC = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF")

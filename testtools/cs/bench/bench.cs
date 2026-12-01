@@ -449,18 +449,28 @@ class Bench
 
     static void BenchFolderName(Type fsType)
     {
-        Console.WriteLine("[B8] FileSystemHelper.GenerateSafeFolderName");
+        Console.WriteLine("[B8] FileSystemHelper.GenerateTaskFolderName");
         if (fsType == null) return;
 
-        var method = fsType.GetMethod("GenerateSafeFolderName", BindingFlags.Public | BindingFlags.Static);
-        if (method == null) { Console.WriteLine("  !! 找不到 GenerateSafeFolderName"); return; }
+        var method = fsType.GetMethod("GenerateTaskFolderName", BindingFlags.Public | BindingFlags.Static);
+        var ctxType = fsType.Assembly.GetType("Auto7z_WPF.Models.TaskFolderContext");
+        if (method == null || ctxType == null)
+        {
+            Console.WriteLine("  !! 找不到 GenerateTaskFolderName / TaskFolderContext");
+            return;
+        }
 
-        for (int i = 0; i < 1000; i++) method.Invoke(null, null);
+        // 源名固定成一个中等长度的中文名：目录名生成的开销与源名长度相关，
+        // 取一个贴近真实场景的长度才有参考价值。
+        object ctx = ctxType.GetMethod("ForCompress", BindingFlags.Public | BindingFlags.Static)
+            .Invoke(null, new object[] { "我的文件备份" });
+
+        for (int i = 0; i < 1000; i++) method.Invoke(null, new[] { ctx });
 
         const int iters = 20000;
         var sw = Stopwatch.StartNew();
         string acc = null;
-        for (int i = 0; i < iters; i++) acc = (string)method.Invoke(null, null);
+        for (int i = 0; i < iters; i++) acc = (string)method.Invoke(null, new[] { ctx });
         sw.Stop();
 
         Console.WriteLine(Out("foldername.gen", iters, sw.Elapsed.TotalSeconds, iters));
