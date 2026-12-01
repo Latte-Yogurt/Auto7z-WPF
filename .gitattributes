@@ -1,0 +1,2 @@
+# 指示 Linguist 不要检测 Python 文件，因为程序主体是 C# 而非 Python
+*.py linguist-detectable=false
