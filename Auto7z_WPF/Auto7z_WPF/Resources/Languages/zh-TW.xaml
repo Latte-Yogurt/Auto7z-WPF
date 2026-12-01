@@ -189,4 +189,8 @@
     <sys:String x:Key="Console_PortableNoShellMenu">可攜模式下不註冊右鍵選單：拷走即可使用，程式不在系統裡留痕</sys:String>
     <sys:String x:Key="Err_UnknownSwitch">無法辨識的選項：{0}</sys:String>
     <sys:String x:Key="Err_ConflictingSwitch">選項不能同時使用：{0}</sys:String>
+    <!-- 产物目录名的中段词。这是**磁盘契约的一部分**，但可以按界面语言本地化：
+         识别侧接受全部语言的词，所以换语言后旧目录仍认得出来。 -->
+    <sys:String x:Key="FolderTag_Compress">壓縮檔</sys:String>
+    <sys:String x:Key="FolderTag_Extract">解壓縮檔</sys:String>
 </ResourceDictionary>

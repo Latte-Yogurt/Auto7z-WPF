@@ -537,7 +537,7 @@ namespace Auto7z_WPF.Services
                             // 在 using 之内 return 一个 Stream 看起来可疑：外层两个 using 会在
                             // 本方法返回时 Dispose，那个 Stream 是否还能读取决于 ResourceReader 的实现。
                             //
-                            // 实测确认可用（tools/streamlife.cs 探针）：ResourceReader 对
+                            // 实测确认可用（当年的一次性探针脚本 streamlife.cs，不在版本库内，未随仓库保留）：ResourceReader 对
                             // .g.resources 里的 Stream 条目返回的是**内存流**，生命周期不依赖
                             // 外层 listStream / reader。实测在 using 之外仍能读到完整的
                             // 557568 字节且首两字节是 PE 的 MZ 头。
@@ -1534,6 +1534,25 @@ namespace Auto7z_WPF.Services
         /// <returns>准备成功时为 true。</returns>
         public bool TryPrepareCompressOutput(string outputPath, IReadOnlyList<PendingFile> items, out string outputDirectory, out Exception error)
         {
+            return TryPrepareCompressOutput(outputPath, items, null, out outputDirectory, out error);
+        }
+
+        /// <summary>
+        /// 同上，但由调用方在**流程起点**给出源名与任务类型，用于生成可读的产物目录名。
+        ///
+        /// <paramref name="folderContext"/> 为 null 时退回「归档基名」自行推导 ——
+        /// 这只发生在旧调用方（测试探针）身上，产品内两条路径都显式传上下文，
+        /// 因为只有它们手里同时握着「这一批的第一个输入项」和「这一条任务在做什么」。
+        /// </summary>
+        /// <param name="outputPath">用户配置的输出路径。</param>
+        /// <param name="items">本次要压缩的全部输入项。</param>
+        /// <param name="folderContext">产物目录命名上下文（源名 + 任务类型）。</param>
+        /// <param name="outputDirectory">准备好的输出目录。</param>
+        /// <param name="error">失败原因。</param>
+        /// <returns>准备成功时为 true。</returns>
+        public bool TryPrepareCompressOutput(string outputPath, IReadOnlyList<PendingFile> items,
+            TaskFolderContext? folderContext, out string outputDirectory, out Exception error)
+        {
             error = null;
             outputDirectory = null;
 
@@ -1616,8 +1635,12 @@ namespace Auto7z_WPF.Services
                 return false;
             }
 
-            // 每任务一个随机子目录，避免并发任务互相覆盖同名归档。
-            string safeFolder = Path.Combine(candidate, FileSystemHelper.GenerateSafeFolderName());
+            // 每任务一个独立子目录，避免并发任务互相覆盖同名归档。
+            // 目录名带上「压的是什么」，让用户在输出目录里一眼能认出来。
+            TaskFolderContext context = folderContext
+                ?? TaskFolderContext.ForCompress(TryGetPerItemBaseName(firstItem?.Path));
+
+            string safeFolder = Path.Combine(candidate, FileSystemHelper.GenerateTaskFolderName(context));
             try
             {
                 Directory.CreateDirectory(safeFolder);
@@ -1632,6 +1655,24 @@ namespace Auto7z_WPF.Services
             return true;
         }
 
+        /// <summary>
+        /// 取单个路径用于目录名的名字：目录取目录名，文件取不含扩展名的主名。
+        ///
+        /// 分卷（<c>x.7z.001</c>）按逻辑名剥：只剥最后一层会得到 <c>x.7z</c>，
+        /// 而用户看到的是「x 这一套包」，多出来的 .7z 只会让目录名更难认。
+        /// </summary>
+        private static string TryGetPerItemBaseName(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+
+            string logical = GetLogicalArchiveName(path);
+            string name = Path.GetFileName(logical);
+            if (string.IsNullOrWhiteSpace(name)) return null;
+
+            string withoutExtension = Path.GetFileNameWithoutExtension(logical);
+            return string.IsNullOrWhiteSpace(withoutExtension) ? name : withoutExtension;
+        }
+
         #endregion
 
         #region 解压输出目录准备
@@ -1641,6 +1682,24 @@ namespace Auto7z_WPF.Services
         /// </summary>
         /// <param name="destinationDirectory">准备好的目标目录。</param>
         public bool TryPrepareExtractOutput(string archivePath, out string destinationDirectory, out Exception error)
+        {
+            return TryPrepareExtractOutput(archivePath, null, out destinationDirectory, out error);
+        }
+
+        /// <summary>
+        /// 同上，但由调用方在**流程起点**给出源名与任务类型，用于生成可读的目标目录名。
+        ///
+        /// <paramref name="folderContext"/> 为 null 时按归档逻辑名自行推导 ——
+        /// 产品内的解压路径都显式传上下文：源名要在「分卷归并成首卷」之前取，
+        /// 到了建目录这一步手上只剩首卷路径，卷号已经混进名字里了。
+        /// </summary>
+        /// <param name="archivePath">归档（或分卷任一卷）路径。</param>
+        /// <param name="folderContext">目录命名上下文（源名 + 任务类型）。</param>
+        /// <param name="destinationDirectory">准备好的目标目录。</param>
+        /// <param name="error">失败原因。</param>
+        /// <returns>准备成功时为 true。</returns>
+        public bool TryPrepareExtractOutput(string archivePath, TaskFolderContext? folderContext,
+            out string destinationDirectory, out Exception error)
         {
             error = null;
             destinationDirectory = null;
@@ -1671,17 +1730,10 @@ namespace Auto7z_WPF.Services
                 return false;
             }
 
-            // 先用逻辑名去掉卷号：只剥 .001 的话，.002 及以后会把卷号带进目录名，
-            // 三位以上的卷号（.010）还会剥不干净。逻辑名这一层对所有卷号一视同仁。
-            string folderName = Path.GetFileName(GetLogicalArchiveName(archivePath));
-            if (string.IsNullOrWhiteSpace(folderName)) folderName = "Auto7z_Extract";
+            TaskFolderContext context = folderContext
+                ?? TaskFolderContext.ForExtract(TryGetPerItemBaseName(archivePath));
 
-            if (folderName.EndsWith(".tar", StringComparison.OrdinalIgnoreCase))
-            {
-                folderName = folderName.Substring(0, folderName.Length - 4);
-            }
-
-            string safeFolder = Path.Combine(parent, FileSystemHelper.GenerateSafeFolderName());
+            string safeFolder = Path.Combine(parent, FileSystemHelper.GenerateTaskFolderName(context));
             try
             {
                 Directory.CreateDirectory(safeFolder);

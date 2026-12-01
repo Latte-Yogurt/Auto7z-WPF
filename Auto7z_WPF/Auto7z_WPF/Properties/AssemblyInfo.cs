@@ -43,7 +43,12 @@ using System.Windows;
 //
 // 2.5.0 → 2.5.1：本轮只修交互缺陷，没有新增功能 —— Ctrl+S 是把「关窗时才保存」这条已有
 // 能力的入口补上（SaveConfig 早就存在、只是按需调不到），回车确认与 Tab 顺序都是修补
-// 既有的键盘行为。因此按修复进位到修订号。内容见 Auto7z_ReleaseFix_2.5.1.md。
-[assembly: AssemblyVersion("2.5.1.0")]
-[assembly: AssemblyFileVersion("2.5.1.0")]
+// 既有的键盘行为。因此按修复进位到修订号。内容见 Auto7z_ReleaseFix.md。
+//
+// 2.5.1 → 2.5.2：产物目录名从「纯哈希乱码」改成可读的
+// 「<源名>_<压缩文件|解压文件>_<哈希>」。目录仍是每任务独立、仍不与并发任务相撞，
+// 只是把「压的是什么/在做什么」写进了名字本身。这属于体验性改进而非功能扩展
+// （产物位置、清理逻辑、并发语义都没变），按惯例进位到修订号。
+[assembly: AssemblyVersion("2.5.2.0")]
+[assembly: AssemblyFileVersion("2.5.2.0")]
 [assembly: Guid("F5D3B688-37B2-4259-B9CE-C8B4B0E2E8CD")]

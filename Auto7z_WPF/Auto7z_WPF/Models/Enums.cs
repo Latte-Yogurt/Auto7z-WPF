@@ -54,4 +54,63 @@ namespace Auto7z_WPF.Models
 
         ShellMenu = 2
     }
+
+    /// <summary>
+    /// 本次任务做什么：决定产物目录名里那一段「压缩文件 / 解压文件」。
+    ///
+    /// 与 <see cref="OperationMode"/> 的区别：那个是**用户选的模式**（自动/压缩/解压），
+    /// 而自动模式会把同一批输入拆成两种任务分别执行。目录名表达的是**这一条任务**
+    /// 实际在做什么，所以必须由分派结果决定，不能拿用户选的那个模式去猜。
+    /// </summary>
+    public enum ArchiveTaskKind
+    {
+        /// <summary>压缩：目录名带「压缩文件」。</summary>
+        Compress = 0,
+
+        /// <summary>解压：目录名带「解压文件」。</summary>
+        Extract = 1
+    }
+
+    /// <summary>
+    /// 产物目录的命名上下文：**源名 + 任务类型**，两者都在流程起点一次定下。
+    ///
+    /// 为什么要把它们装成一个类型，而不是让 <c>GenerateSafeFolderName()</c>
+    /// 各调用点自己拼名字：
+    ///
+    ///   1. 源名必须在**整个流程的起点**取（压缩侧取本批第一项、解压侧取归档逻辑名），
+    ///      到了真正建目录那一步，手上只剩一个临时路径，已经无从知道压的是什么；
+    ///   2. 目录名格式只允许存在一处实现。压缩与解压的调用点各拼一遍，迟早分叉 ——
+    ///      这类「两处拼同一个名字」的缺陷在本项目里已经出现过。
+    ///
+    /// 只做数据承载，不依赖任何服务，便于单元测试与静态检查。
+    /// </summary>
+    public struct TaskFolderContext
+    {
+        private readonly string _sourceName;
+
+        private readonly ArchiveTaskKind _kind;
+
+        private TaskFolderContext(string sourceName, ArchiveTaskKind kind)
+        {
+            _sourceName = sourceName;
+            _kind = kind;
+        }
+
+        /// <summary>被处理的文件（不含扩展名）或文件夹名；可能为空/含非法字符，由生成函数负责清洗。</summary>
+        public string SourceName => _sourceName;
+
+        public ArchiveTaskKind Kind => _kind;
+
+        /// <summary>压缩任务：<paramref name="sourceName"/> 取本批第一个输入项的名字（不含扩展名）。</summary>
+        public static TaskFolderContext ForCompress(string sourceName)
+        {
+            return new TaskFolderContext(sourceName, ArchiveTaskKind.Compress);
+        }
+
+        /// <summary>解压任务：<paramref name="sourceName"/> 取归档名（分卷归并成逻辑名后去掉扩展名）。</summary>
+        public static TaskFolderContext ForExtract(string sourceName)
+        {
+            return new TaskFolderContext(sourceName, ArchiveTaskKind.Extract);
+        }
+    }
 }

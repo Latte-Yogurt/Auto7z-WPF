@@ -502,7 +502,7 @@ namespace Auto7z_WPF.Services
 
         /// <summary>
         /// 保守清理：只删锁、清状态，绝不删任何用户文件。
-        /// 现有产物是「随机 43 字符目录 + 未知父目录」，JSON 损坏时连父目录都不知道，
+        /// 现有产物是「<源名>_<压缩文件|解压文件>_<哈希> 目录 + 未知父目录」，JSON 损坏时连父目录都不知道，
         /// 按命名模式扫描会误删其他正常任务的目录，因此保守清理不碰磁盘文件。
         /// </summary>
         private static void ConservativeCleanup(string reason)
@@ -852,7 +852,7 @@ namespace Auto7z_WPF.Services
         /// 这样既有锁不会把恢复永久卡死。
         ///
         /// **注意：「无法判定」不在本方法的返回值里表达**（布尔装不下三态）。
-        /// 恢复流程必须先用 <see cref="ProbeLockOwnerLiveness"/> 排除「无法判定」，
+        /// 恢复流程必须先用 <see cref="LockOwnerInspectionBlocked"/> 排除「无法判定」，
         /// 再落到这里 —— 早先的 `catch { return false; }` 把
         /// 「进程不存在」与「有权限制读不到 StartTime」合并成「已死」，
         /// 于是另一份**以管理员身份运行**的实例正在写的产物目录会被直接删掉。
@@ -1055,9 +1055,9 @@ namespace Auto7z_WPF.Services
         /// <summary>
         /// 核对目录的**归属**：它必须带着我们为 <paramref name="jobId"/> 写的标记。
         ///
-        /// 这是 BUG-04 的核心。早先只检查「目录名符合 43 字符的随机名格式」，
+        /// 这是 BUG-04 的核心。早先只检查「目录名符合随机名格式」，
         /// 而格式是可以被伪造的：状态文件一旦被改写成
-        /// `D:\ImportantData\xxxx...xxx`（43 个合法字符），
+        /// `D:\ImportantData\我的资料_压缩文件_aB3dE6gH9jK2mN5p`，
         /// 仅凭名字就会被递归删除 —— 删的是用户的真实数据。
         ///
         /// 名字格式只能说明「长得像」，标记才能说明「是我建的」。
@@ -1111,7 +1111,8 @@ namespace Auto7z_WPF.Services
             string trimmed = outputDirectory.Trim();
             if (string.IsNullOrWhiteSpace(trimmed)) return true;
 
-            // 白名单校验：只删本程序生成的随机安全目录（43 字符、只含 [A-Za-z0-9_-]）。
+            // 白名单校验：只删名字符合本程序产物格式的目录
+            // （<源名>_<压缩文件|解压文件>_<16 位 base64url>）。
             string name = Path.GetFileName(trimmed.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             if (!FileSystemHelper.IsGeneratedFolderName(name))
             {

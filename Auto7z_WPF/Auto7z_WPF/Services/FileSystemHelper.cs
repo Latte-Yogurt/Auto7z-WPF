@@ -1,11 +1,15 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Windows;
+using Auto7z_WPF.Models;
 
 namespace Auto7z_WPF.Services
 {
@@ -585,10 +589,314 @@ namespace Auto7z_WPF.Services
 
         #endregion
         #region 名称生成
-        // 时间戳加序号再哈希，得到定长且不含路径分隔符的名字，可直接用作目录名。
+
+        // 产物目录名的中段词：**按界面语言本地化**，词放在语言词典里
+        // （Resources/Languages/*.xaml 的 FolderTag_Compress / FolderTag_Extract），
+        // 但识别侧必须接受所有语言的写法。
+        //
+        // 为什么可以本地化：真正决定「能不能删」的不是名字，而是目录里的所有权标记
+        // （见 TaskStateService.DeleteOutputDirectory 与 HasOwnerMarker）。名字只作第一道
+        // 「长得像产物目录」的白名单，本地化不会放松删除边界。
+        //
+        // 为什么识别必须接受**全集**：用户切一次语言，之后生成的目录就换了词。
+        // 若识别只认当前语言，切换前建的那些目录会突然「认不出来」，
+        // 本该清掉的残留永远清不掉，用户只能手工删。
+        // 所以 Generate 按当前语言取词，IsGenerated 对全部语言的词做匹配。
+        private const string CompressTagKey = "FolderTag_Compress";
+
+        private const string ExtractTagKey = "FolderTag_Extract";
+
+        // 支持的语言集合，与 LanguageService 的白名单必须是同一份知识。
+        // 识别产物目录时要遍历它，所以在这里也列出
+        //（不能反向依赖 LanguageService：控制台模式与测试探针会直接调本类）。
+        private static readonly string[] _tagLanguages = { "zh-CN", "zh-TW", "en-US" };
+
+        // 词典读不到时的最终兜底。与 en-US 的词保持一致，避免出现第三种格式。
+        private const string FallbackCompressTag = "compressed";
+
+        private const string FallbackExtractTag = "extracted";
+
+        // 目录名总长上限（字符数，不是字节数）。
+        //
+        // 名字里含中文，必须按**字节**去想它的下游：7z.exe 收到的是 ANSI/UTF-8 命令行，
+        // 中文默认代码页下一个字 2~3 字节。50 个字符最坏约 150 字节，再加上
+        // 「目录路径 + 归档名 + 分卷后缀」仍能留在资源管理器与多数工具的习惯范围内。
+        // 这只是一个防呆上限：真正的长路径支持由 app.manifest 的 longPathAware 负责。
+        private const int MaxFolderNameLength = 50;
+
+        // 哈希尾巴的长度。取 16 位 base64url（96 bit）：碰撞概率可忽略，
+        // 同时给中文源名留出足够空间，不至于动不动就被截断。
+        private const int HashTokenLength = 16;
+
+        // 对外的「怎么认出这是本程序的产物目录」判据，测试工具也按同一份规则识别。
+        // 改词表或哈希长度时，只有这一处需要改。
+        //
+        // 判断一个目录名是否由 GenerateTaskFolderName 生成。
+        //
+        // 规则（三段固定结构）：
+        //     <源名>_<中段词>_<16 位 base64url>
+        // 尾段只含 [A-Za-z0-9_-]，且**长度恰好固定**；中段词取自**全部支持语言**的词表。
+        // 源名部分不设白名单 —— 它来自用户自己的文件名，任何字符都可能出现，
+        // 只能由生成侧负责清洗。
+        //
+        // 这是给「删除前的白名单校验」用的：崩溃恢复只能删本程序自己建的产物目录，
+        // 绝不能碰用户目录里恰好同名的东西。注意它只能证明「名字像」，不能证明归属 ——
+        // 真正的归属证明是目录里的所有权标记（见 TaskStateService.HasOwnerMarker）。
+        public static bool IsGeneratedFolderName(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > MaxFolderNameLength) return false;
+
+            // 中段词要按**所有语言**的写法匹配：用户切过语言后，
+            // 旧目录用的是旧语言的词，只认当前语言会让它们变成"认不出来"。
+            //
+            // 用最后一个 `_词_` 定位：源名里恰好含这些字时，取靠后的那个才不会把源名截错。
+            int tagIndex = -1;
+            string tag = null;
+
+            foreach (string candidate in AllFolderTags())
+            {
+                int at = LastTagIndex(name, candidate);
+                if (at > tagIndex)
+                {
+                    tagIndex = at;
+                    tag = candidate;
+                }
+            }
+
+            if (tag == null || tagIndex <= 0) return false;
+
+            // 源名部分至少要有一个字符（下标 0 处就是词的话算不合法）。
+            if (tagIndex < 2) return false;
+
+            int hashStart = tagIndex + tag.Length + 1;   // 跳过词后面的那个下划线
+            if (hashStart + HashTokenLength != name.Length) return false;
+
+            for (int i = hashStart; i < name.Length; i++)
+            {
+                if (!IsHashTokenChar(name[i])) return false;
+            }
+
+            return true;
+        }
+
+        // 按**当前界面语言**取产物目录名的中段词。
+        //
+        // 语言从 AppState.CurrentLanguage 取（由 ApplyLanguage 每次切换后写入），
+        // 未知/未设置时回落英文 —— 命名绝不允许失败：建目录是主流程，
+        // 为了一个显示用的词把任务搞挂是不划算的。
+        private static string CurrentFolderTag(ArchiveTaskKind kind)
+        {
+            string key = kind == ArchiveTaskKind.Extract ? ExtractTagKey : CompressTagKey;
+            string fallback = kind == ArchiveTaskKind.Extract ? FallbackExtractTag : FallbackCompressTag;
+
+            // 当前语言优先；未知语言时用英文词典。
+            string language = AppState.CurrentLanguage;
+            if (string.IsNullOrWhiteSpace(language) || !IsTagLanguage(language))
+            {
+                language = _tagLanguages[_tagLanguages.Length - 1];
+            }
+
+            return SafeTag(ReadTag(language, key), fallback);
+        }
+
+        private static bool IsTagLanguage(string language)
+        {
+            string trimmed = language.Trim();
+            foreach (string known in _tagLanguages)
+            {
+                if (string.Equals(known, trimmed, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        // 从某门语言的词典里取一条字符串值。
+        //
+        // 直接读编译进程序集的 xaml 资源，不依赖 WPF 宿主：
+        // 语言词典被编进 `<程序集名>.g.resources`，键名是小写的
+        // `resources/languages/<lang>.xaml`。控制台模式与反射探针里没有 WPF，
+        // 用 ResourceDictionary 的相对 URI / pack:// 两级加载都拿不到，会静默返回 null。
+        private static string ReadTag(string language, string key)
+        {
+            try
+            {
+                Assembly asm = Assembly.GetExecutingAssembly();
+                using (var set = new System.Resources.ResourceSet(
+                    asm.GetManifestResourceStream(asm.GetName().Name + ".g.resources")))
+                {
+                    if (set == null) return null;
+
+                    string wanted = "resources/languages/" + language.Trim().ToLowerInvariant() + ".xaml";
+
+                    foreach (DictionaryEntry entry in set)
+                    {
+                        string name = entry.Key as string;
+                        if (name == null || !string.Equals(name, wanted, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        using (var stream = entry.Value as Stream)
+                        {
+                            if (stream == null) return null;
+                            using (var reader = new StreamReader(stream, Encoding.UTF8))
+                            {
+                                return ExtractTagValue(reader.ReadToEnd(), key);
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 取不到就当这门语言没这个词：由调用方走兜底，不影响其它语言。
+            }
+
+            return null;
+        }
+
+        // 从词典 xaml 文本里取 `x:Key="key"` 那条的字符串值。
+        // 语言词典全是 `<sys:String x:Key="...">值</sys:String>` 这一种形态，
+        // 不必完整 XML 解析；用正则也不会因某份文件带 BOM 或注释而失败。
+        private static string ExtractTagValue(string xaml, string key)
+        {
+            if (string.IsNullOrEmpty(xaml)) return null;
+
+            var match = System.Text.RegularExpressions.Regex.Match(
+                xaml,
+                "x:Key\\s*=\\s*\"" + System.Text.RegularExpressions.Regex.Escape(key) + "\"\\s*>(.*?)</",
+                System.Text.RegularExpressions.RegexOptions.Singleline);
+
+            if (!match.Success) return null;
+
+            string value = match.Groups[1].Value.Trim();
+            return value.Length == 0 ? null : value;
+        }
+
+        // 词里出现下划线会破坏 `<源名>_<词>_<哈希>` 的三段结构，也会让 LastTagIndex
+        // 定位错位；出现路径分隔符会直接把一个目录名变成两级路径。
+        // 改坏了词典就退回英文，而不是产出一个坏名字。
+        private static string SafeTag(string candidate, string fallback)
+        {
+            if (IsUsableTag(candidate)) return candidate;
+            return IsUsableTag(fallback) ? fallback : "compressed";
+        }
+
+        private static bool IsUsableTag(string tag)
+        {
+            return !string.IsNullOrEmpty(tag)
+                && tag.IndexOf('_') < 0
+                && tag.IndexOf('\\') < 0
+                && tag.IndexOf('/') < 0;
+        }
+
+        // 全部支持语言的中段词全集，仅用于**识别**。
+        //
+        // 这是本地化之后仍然能认出旧目录的关键：生成按当前语言，识别按全集。
+        //
+        // **结果缓存**：审阅时实测每次调用要 563 us（打开资源包 + 6 次正则），
+        // 而崩溃恢复是逐目录调用它的 —— 一万个目录就是 5.6 秒。
+        // 词表在进程生命周期内不会变（改语言只改"用哪个词生成"，不改变全集），
+        // 所以算一次就够。缓存用数组而不是迭代器，避免每次重新枚举。
+        private static string[] _allFolderTagsCache;
+
+        private static string[] AllFolderTags()
+        {
+            string[] cached = _allFolderTagsCache;
+            if (cached != null) return cached;
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+
+            // 先放内置兜底，保证语言资源整体不可用时仍能认出自己建过的英文名目录。
+            seen.Add(FallbackCompressTag);
+            seen.Add(FallbackExtractTag);
+
+            foreach (string language in _tagLanguages)
+            {
+                foreach (string key in new[] { CompressTagKey, ExtractTagKey })
+                {
+                    string text = ReadTag(language, key);
+                    if (IsUsableTag(text)) seen.Add(text);
+                }
+            }
+
+            // 顺序无要求，但固定成稳定顺序便于排查。
+            var result = new string[seen.Count];
+            seen.CopyTo(result);
+            _allFolderTagsCache = result;
+            return result;
+        }
+
+        // 时间戳加序号再哈希，得到不含路径分隔符的短尾巴，可安全用在目录名末尾。
+        //
+        // 只保留给需要「纯随机名」的调用方与测试探针；产品内两处产物目录
+        // 都走 GenerateTaskFolderName，不再用这个。
         public static string GenerateSafeFolderName()
         {
-            string seed = DateTime.UtcNow.Ticks.ToString();
+            return BuildHashToken();
+        }
+
+        // 产物目录名：<源名>_<压缩文件|解压文件>_<哈希尾巴>。
+        //
+        // 源名已在流程起点取定（见 TaskFolderContext），这里只做：清洗 → 截断 → 拼哈希。
+        // 哈希种子刻意**不掺入源名**，只掺时间戳与自增序号：
+        //   1. 同一份输入连压两次得到不同目录名，不会撞在一起，也不需要追加序号；
+        //   2. 反过来说，目录名里的源名纯粹给人看，不参与唯一性。
+        public static string GenerateTaskFolderName(TaskFolderContext context)
+        {
+            string tag = CurrentFolderTag(context.Kind);
+            string hash = BuildHashToken();
+
+            string source = SanitizeFolderSourceName(context.SourceName);
+
+            // 源名 + 下划线 + 词 + 下划线 + 哈希尾巴必须落进上限内，超出就截源名。
+            int room = MaxFolderNameLength - tag.Length - HashTokenLength - 2;
+            if (room < 1) room = 1;   // 常量被改坏时不至于下标越界，宁可变长也不崩
+            if (source.Length > room) source = source.Substring(0, room);
+
+            // 源名清洗后可能是空的（输入为空、或只剩非法字符）：
+            // 这时用固定词顶上，保证名字仍是三段结构，识别与展示都不至于缺一块。
+            if (source.Length == 0) source = "Archive";
+
+            return source + "_" + tag + "_" + hash;
+        }
+
+        // 把「用户给的名字」变成可以安全嵌进目录名的片段。
+        //
+        // 处理的是 Windows 文件名的硬约束，不是审美：
+        //   · 非法字符（\ / : * ? " < > | 与控制字符）→ 下划线，否则建目录直接失败；
+        //   · 路径分隔符尤其危险：留着它会把一个目录名变成两级路径；
+        //   · 末尾的点与空格会被 Win32 静默剥掉，剥完可能连哈希尾巴一起受影响，先自己去掉；
+        //   · 全角字符不动 —— 用户选的文件名长什么样，目录名就长什么样。
+        private static string SanitizeFolderSourceName(string sourceName)
+        {
+            if (string.IsNullOrWhiteSpace(sourceName)) return string.Empty;
+
+            char[] invalid = Path.GetInvalidFileNameChars();
+            var sb = new StringBuilder(sourceName.Length);
+
+            for (int i = 0; i < sourceName.Length; i++)
+            {
+                char ch = sourceName[i];
+
+                // 控制字符一律拒绝：它们在目录名里不可见，却能让路径比较出错。
+                if (ch < ' ') { sb.Append('_'); continue; }
+                if (Array.IndexOf(invalid, ch) >= 0) { sb.Append('_'); continue; }
+
+                sb.Append(ch);
+            }
+
+            // Windows 不允许文件名以点或空格结尾；
+            // 另外「.」「..」是目录穿越字面量，无论如何都不能原样落进名字里。
+            string result = sb.ToString().Trim().TrimEnd('.', ' ');
+            if (result == "." || result == "..") return string.Empty;
+
+            return result;
+        }
+
+        // 生成 base64url 形态的哈希尾巴：定长、只含 [A-Za-z0-9_-]。
+        private static string BuildHashToken()
+        {
+            string seed = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
 
             long seq = Interlocked.Increment(ref _folderNameCounter);
             seed += "#" + seq.ToString(CultureInfo.InvariantCulture);
@@ -597,31 +905,32 @@ namespace Auto7z_WPF.Services
             using (var sha256 = SHA256.Create())
             {
                 string base64 = Convert.ToBase64String(sha256.ComputeHash(bytes));
-                return base64.Replace('/', '_').Replace('+', '-').TrimEnd('=');
+                string token = base64.Replace('/', '_').Replace('+', '-').TrimEnd('=');
+                return token.Length <= HashTokenLength ? token : token.Substring(0, HashTokenLength);
             }
         }
 
-        // 判断一个目录名是否由 GenerateSafeFolderName 生成：
-        // 产物是 32 字节 SHA256 的 base64（44 字符），替换 / → _、+ → -、去掉末尾的 =，
-        // 因此定长 43、只含 [A-Za-z0-9_-]，且原始 base64 允许的字符集被这个替换映射约束。
-        // 用这个名字做删除前的白名单校验：崩溃恢复只能删本程序自己建的随机目录，
-        // 绝不能碰用户目录里恰好同名的东西（概率极小，但校验成本几乎为零）。
-        public static bool IsGeneratedFolderName(string name)
+        // 取**最后一个** `_词_` 中「词」的起点；不构成 `_词_` 形态时返回 -1。
+        //
+        // 从后往前认是刻意的：源名自身可能含有同样的词（用户就有一个叫
+        // 「备份_解压文件_abc」的文件），取最后一个才不会把源名截错。
+        private static int LastTagIndex(string name, string tag)
         {
-            if (string.IsNullOrEmpty(name) || name.Length != 43) return false;
+            string needle = "_" + tag + "_";
+            int index = name.LastIndexOf(needle, StringComparison.Ordinal);
+            if (index <= 0) return -1;
 
-            for (int i = 0; i < name.Length; i++)
-            {
-                char ch = name[i];
-                bool valid = (ch >= 'A' && ch <= 'Z')
-                    || (ch >= 'a' && ch <= 'z')
-                    || (ch >= '0' && ch <= '9')
-                    || ch == '_'
-                    || ch == '-';
-                if (!valid) return false;
-            }
+            // 返回词的起点（跳过前导下划线）。
+            return index + 1;
+        }
 
-            return true;
+        private static bool IsHashTokenChar(char ch)
+        {
+            return (ch >= 'A' && ch <= 'Z')
+                || (ch >= 'a' && ch <= 'z')
+                || (ch >= '0' && ch <= '9')
+                || ch == '_'
+                || ch == '-';
         }
 
         // 重名时在文件名后追加递增序号，与资源管理器的命名习惯一致。

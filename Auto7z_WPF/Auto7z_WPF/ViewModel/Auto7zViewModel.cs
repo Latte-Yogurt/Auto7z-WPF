@@ -1569,7 +1569,11 @@ namespace Auto7z_WPF
 
             string validatedOutputPath = ValidateOutputPath();
 
-            if (!_sevenZipService.TryPrepareCompressOutput(validatedOutputPath, batch.Files, out string outputDirectory, out Exception pathError))
+            // 命名上下文在**流程起点**一次定下：源名取本批第一个输入项，任务类型是压缩。
+            // 到了建目录那一步只剩临时路径，已经无从知道压的是什么，所以必须在这里取。
+            TaskFolderContext folderContext = TaskFolderContext.ForCompress(BuildFolderSourceName(batch));
+
+            if (!_sevenZipService.TryPrepareCompressOutput(validatedOutputPath, batch.Files, folderContext, out string outputDirectory, out Exception pathError))
             {
                 FailWithError(pathError, report);
                 return;
@@ -1861,6 +1865,45 @@ namespace Auto7z_WPF
 
         #region 归档命名辅助
 
+        /// <summary>
+        /// 压缩产物目录名里的「源名」：本批第一个输入项的名字，不含扩展名。
+        ///
+        /// 与归档基名（<see cref="BuildArchiveBaseName"/>）刻意分开：
+        /// 归档基名会在多选时追加「等 N 个」，那个后缀属于归档文件名；
+        /// 目录名要短、要一眼能认，所以只取第一项，多选不在这里表达。
+        /// </summary>
+        private static string BuildFolderSourceName(PendingFileBatch batch)
+        {
+            if (batch == null || batch.IsEmpty) return null;
+
+            var first = batch.Files[0];
+            return first.IsDirectory ? first.Name : GetCompressSourceBaseName(first.Path);
+        }
+
+        /// <summary>
+        /// 解压产物目录名里的「源名」：归档的逻辑名再去掉扩展名。
+        ///
+        /// 先归一到逻辑名是必须的：<c>x.7z.001</c> 直接剥一层只会得到 <c>x.7z</c>，
+        /// 而用户认的是「x 这一套包」。逻辑名再去扩展名，任何卷号进来都落到同一个名字上。
+        /// </summary>
+        private static string BuildArchiveSourceName(string archivePath)
+        {
+            if (string.IsNullOrWhiteSpace(archivePath)) return null;
+
+            string logical = SevenZipService.GetLogicalArchiveName(archivePath);
+            string fileName = Path.GetFileName(logical);
+            if (string.IsNullOrWhiteSpace(fileName)) return null;
+
+            // .tar 这类复合容器的两层后缀都要剥：x.tar.zst 的源名是 x，不是 x.tar。
+            string name = Path.GetFileNameWithoutExtension(logical);
+            if (name.EndsWith(".tar", StringComparison.OrdinalIgnoreCase))
+            {
+                name = name.Substring(0, name.Length - 4);
+            }
+
+            return string.IsNullOrWhiteSpace(name) ? fileName : name;
+        }
+
         private static string BuildArchiveBaseName(PendingFileBatch batch)
         {
             if (batch == null || batch.IsEmpty) return "Archive";
@@ -2039,7 +2082,11 @@ namespace Auto7z_WPF
                 return;
             }
 
-            if (!_sevenZipService.TryPrepareExtractOutput(archive, out string destinationDirectory, out Exception pathError))
+            // 命名上下文在**流程起点**一次定下：源名取归档的逻辑名（分卷归并前的那一层），
+            // 任务类型是解压。到建目录时只剩首卷路径，卷号会混进名字里。
+            TaskFolderContext folderContext = TaskFolderContext.ForExtract(BuildArchiveSourceName(archive));
+
+            if (!_sevenZipService.TryPrepareExtractOutput(archive, folderContext, out string destinationDirectory, out Exception pathError))
             {
                 FailWithError(pathError, report);
                 return;
