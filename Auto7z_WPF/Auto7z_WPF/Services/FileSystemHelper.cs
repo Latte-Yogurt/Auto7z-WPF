@@ -65,6 +65,123 @@ namespace Auto7z_WPF.Services
         #endregion
 
         #region 路径规范化与校验
+        /// <summary>
+        /// 取父目录，长路径安全。
+        ///
+        /// **为什么不能直接用 <see cref="Path.GetDirectoryName"/>.**
+        /// .NET Framework 的 <c>Path.GetDirectoryName</c> 内部走
+        /// <c>Path.NormalizePath</c>，它**根本不看** AppContext 的长路径开关，
+        /// 只要入参超过 260 个字符就直接抛 <see cref="PathTooLongException"/>。
+        /// 于是产品会出现「一半能、一半不能」的怪状：
+        ///   7z.exe 能写 300+ 字符的路径（manifest 的 longPathAware 生效），
+        ///   而写校验清单前先算一次父目录就炸了，用户看到「压缩完成」却没有 `.sha256`。
+        ///
+        /// 绕法来自同一个 API 自己的行为：带 <c>\\?\</c> 前缀的路径它会**跳过**规范化
+        /// （前缀已表明是完整的 NT 路径，不需要再展开短名或解析相对段），
+        /// 于是不再触发那条长度检查。取完再把前缀去掉，调用方拿到的仍是普通路径。
+        ///
+        /// 短路径仍走原 API：保持「末尾分隔符被去掉」「盘符根返回 null」这些既有语义，
+        /// 不为了长路径把常见情况的行为也改掉。
+        /// </summary>
+        public static string GetDirectoryNameLongPathSafe(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return null;
+
+            // 相对路径不走扩展前缀：`\\?\` 只对**完整**路径有意义，把相对路径拼成
+            // `\\?\abc\def` 会被当成「卷名为 abc 的 UNC」，得到一个畸形结果。
+            // 本方法的所有调用点传的都是绝对路径（逐级向上遍历前已 GetFullPath）。
+            // 这里仍不接受抛异常：返回 null 表示「没有父目录」，与根目录一致。
+            if (!Path.IsPathRooted(path))
+            {
+                try
+                {
+                    return Path.GetDirectoryName(path);
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            // 短路径：原样委托，语义与改动前完全一致。
+            if (path.Length < LongPathThreshold) return Path.GetDirectoryName(path);
+
+            string extended = ToExtendedPath(path);
+            try
+            {
+                string parent = Path.GetDirectoryName(extended);
+                return parent == null ? null : FromExtendedPath(parent);
+            }
+            catch
+            {
+                // 真取不到时返回 null：调用方一律把 null 当作「没有父目录」，
+                // 与 Path.GetDirectoryName 对根目录的返回值一致。
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 会被 .NET Framework 的路径规范化拒绝的长度阈值。
+        ///
+        /// 取 250 而不是 260：规范化过程中可能补上盘符、去掉 <c>..</c> 段，
+        /// 结果比入参更长；提前一点走扩展前缀，免得刚好卡在边界上偶发失败。
+        /// </summary>
+        private const int LongPathThreshold = 250;
+
+        private const string ExtendedPathPrefix = @"\\?\";
+
+        private const string ExtendedUncPrefix = @"\\?\UNC\";
+
+        /// <summary>
+        /// 把普通路径转成 <c>\\?\</c> 形式，已是扩展形式则原样返回。
+        ///
+        /// UNC（<c>\\server\share</c>）必须转成 <c>\\?\UNC\server\share</c> ——
+        /// 直接拼 <c>\\?\</c> 会得到 <c>\\?\\\server\share</c>，那是个非法路径。
+        /// </summary>
+        private static string ToExtendedPath(string path)
+        {
+            if (path.StartsWith(ExtendedPathPrefix, StringComparison.Ordinal)) return path;
+
+            if (path.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                return ExtendedUncPrefix + path.Substring(2);
+            }
+
+            return ExtendedPathPrefix + path;
+        }
+
+        /// <summary>把 <c>\\?\</c> 形式转回普通路径；不是扩展形式则原样返回。</summary>
+        private static string FromExtendedPath(string path)
+        {
+            if (path.StartsWith(ExtendedUncPrefix, StringComparison.Ordinal))
+            {
+                return @"\\" + path.Substring(ExtendedUncPrefix.Length);
+            }
+
+            if (path.StartsWith(ExtendedPathPrefix, StringComparison.Ordinal))
+            {
+                string plain = path.Substring(ExtendedPathPrefix.Length);
+
+                // **盘符根要补回末尾分隔符。** 实测：GetDirectoryName(@"\\?\C:\a")
+                // 返回 `\\?\C:`（没有结尾反斜杠），脱掉前缀就成了 `C:` ——
+                // 而 `C:` 在 Win32 里的意思是「C 盘的当前目录」，不是根。
+                // 调用方（逐级向上的重解析点检查）会因此去查一个完全不相干的位置。
+                if (IsDriveRoot(plain)) return plain + Path.DirectorySeparatorChar;
+
+                return plain;
+            }
+
+            return path;
+        }
+
+        /// <summary>是否是 <c>X:</c> 这种「盘符 + 冒号、没有分隔符」的残缺根形式。</summary>
+        private static bool IsDriveRoot(string path)
+        {
+            return path.Length == 2
+                && path[1] == ':'
+                && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'));
+        }
+
         // 拖拽来源的路径常带引号和多余空白，先清洗再交给 Path 解析。
         public static string NormalizeDirectoryPath(string path)
         {
@@ -275,15 +392,12 @@ namespace Auto7z_WPF.Services
                 // 早先那句额外的存在性检查正是缺陷的来源。
                 if (ExistsAsReparsePoint(current)) return true;
 
-                string parent;
-                try
-                {
-                    parent = Path.GetDirectoryName(current);
-                }
-                catch
-                {
-                    return true;
-                }
+                // 向上取父目录必须走长路径安全版：Path.GetDirectoryName 在路径超过
+                // 260 字符时抛 PathTooLongException，而下面的 catch 会把它当成
+                // 「无法确认」→ 返回 true（判为不安全）→ 调用方拒绝删除。
+                // 症状是「产物目录里始终躺着一个删不掉的 .auto7z-owner」，
+                // 而且只在目录名接近上限时出现，极难联想到路径长度。
+                string parent = GetDirectoryNameLongPathSafe(current);
 
                 // 到根了（C:\ 的 GetDirectoryName 返回 null）或不再变化。
                 if (string.IsNullOrEmpty(parent) ||
@@ -616,13 +730,28 @@ namespace Auto7z_WPF.Services
 
         private const string FallbackExtractTag = "extracted";
 
+        /// <summary>
+        /// 单个路径组件（一个文件名或一个目录名）的长度上限，单位是 UTF-16 码元。
+        ///
+        /// 255 不是随便挑的数：NTFS、exFAT、ReFS 对**单个组件**的限制都是 255 个字符，
+        /// 超过这个值 CreateDirectory / File.Create 会直接失败（ERROR_INVALID_NAME 或
+        /// ERROR_PATH_NOT_FOUND），而不是截断。所以这是唯一的硬边界，
+        /// 与整条路径的长路径支持（app.manifest 的 longPathAware，上限 32767）是两件事。
+        /// </summary>
+        public const int MaxPathComponentLength = 255;
+
         // 目录名总长上限（字符数，不是字节数）。
         //
-        // 名字里含中文，必须按**字节**去想它的下游：7z.exe 收到的是 ANSI/UTF-8 命令行，
-        // 中文默认代码页下一个字 2~3 字节。50 个字符最坏约 150 字节，再加上
-        // 「目录路径 + 归档名 + 分卷后缀」仍能留在资源管理器与多数工具的习惯范围内。
-        // 这只是一个防呆上限：真正的长路径支持由 app.manifest 的 longPathAware 负责。
-        private const int MaxFolderNameLength = 50;
+        // **这里取文件系统组件上限，不再人为压到 50。** 50 是早先的防呆值，理由是按字节
+        // 估算「目录路径 + 归档名 + 分卷后缀」的余量；实测它带来的问题比它防住的更多：
+        // 用户把文件命名得越长，目录名越会在第 50 个字符处被拦腰截断，
+        // 两个长名只要前 50 字相同就无法区分，而 255 以内本来是**完全合法**的目录名。
+        // 真正的长路径支持由 app.manifest 的 longPathAware 负责；这里只需守住
+        // 「单个组件不超过 255」这一条系统硬约束，剩下的长度应当完整保留。
+        //
+        // 注意 testtools\product_naming.py 会从源码里解析这个常量（它支持引用另一个常量），
+        // 改名或改写成别的形态时要同步那边。
+        private const int MaxFolderNameLength = MaxPathComponentLength;
 
         // 哈希尾巴的长度。取 16 位 base64url（96 bit）：碰撞概率可忽略，
         // 同时给中文源名留出足够空间，不至于动不动就被截断。
@@ -849,15 +978,42 @@ namespace Auto7z_WPF.Services
             string source = SanitizeFolderSourceName(context.SourceName);
 
             // 源名 + 下划线 + 词 + 下划线 + 哈希尾巴必须落进上限内，超出就截源名。
+            //
+            // 上限就是文件系统的组件上限（255），所以只有源名本身已贴着硬上限时
+            // 才会走到截断；正常长度的名字一律原样保留，不再出现「50 字符被拦腰砍」。
             int room = MaxFolderNameLength - tag.Length - HashTokenLength - 2;
             if (room < 1) room = 1;   // 常量被改坏时不至于下标越界，宁可变长也不崩
-            if (source.Length > room) source = source.Substring(0, room);
+            source = TruncateWithoutSplittingSurrogates(source, room);
 
             // 源名清洗后可能是空的（输入为空、或只剩非法字符）：
             // 这时用固定词顶上，保证名字仍是三段结构，识别与展示都不至于缺一块。
             if (source.Length == 0) source = "Archive";
 
             return source + "_" + tag + "_" + hash;
+        }
+
+        /// <summary>
+        /// 把字符串截到不超过 <paramref name="maxLength"/> 个码元，且绝不切开代理对。
+        ///
+        /// 为什么不能直接用 <c>Substring</c>：它按 UTF-16 码元切，而 emoji 与扩展平面汉字
+        /// 占两个码元（一对高低代理）。在中间切开得到的**不是**「短一点的字符串」，
+        /// 而是一个含孤立代理的非法序列 —— Win32 收到它只会换成「?」，
+        /// 于是用户看到的目录名和程序以为的名字不一致，按名字查找/清理也会落空。
+        /// 少留一个字符是这里唯一可接受的代价。
+        /// </summary>
+        private static string TruncateWithoutSplittingSurrogates(string value, int maxLength)
+        {
+            if (string.IsNullOrEmpty(value)) return string.Empty;
+            if (maxLength <= 0) return string.Empty;
+            if (value.Length <= maxLength) return value;
+
+            int cut = maxLength;
+
+            // 切口正好落在低位代理之后：说明切口前一个码元是高位代理（一对被劈开了），
+            // 退一格把这一对完整留下。
+            if (char.IsHighSurrogate(value[cut - 1]) && cut > 1) cut--;
+
+            return value.Substring(0, cut);
         }
 
         // 把「用户给的名字」变成可以安全嵌进目录名的片段。

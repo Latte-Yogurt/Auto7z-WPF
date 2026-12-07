@@ -49,6 +49,11 @@ using System.Windows;
 // 「<源名>_<压缩文件|解压文件>_<哈希>」。目录仍是每任务独立、仍不与并发任务相撞，
 // 只是把「压的是什么/在做什么」写进了名字本身。这属于体验性改进而非功能扩展
 // （产物位置、清理逻辑、并发语义都没变），按惯例进位到修订号。
-[assembly: AssemblyVersion("2.5.2.0")]
-[assembly: AssemblyFileVersion("2.5.2.0")]
+//
+// 2.5.2 → 2.5.3：本轮没有功能变化，也没有行为变化 —— 是一次纯工程收口：
+// 把产物目录名的中段词接进三语词典之后的收尾补齐（测试侧按名字识别产物目录的
+// 判据改为从源码解析常量，不再抄字面量），并统一版本资源。按惯例进位到修订号。
+// 内容见 Auto7z_ReleaseFix.md。
+[assembly: AssemblyVersion("2.5.3.0")]
+[assembly: AssemblyFileVersion("2.5.3.0")]
 [assembly: Guid("F5D3B688-37B2-4259-B9CE-C8B4B0E2E8CD")]

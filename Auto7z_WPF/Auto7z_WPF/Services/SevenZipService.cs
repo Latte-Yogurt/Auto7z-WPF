@@ -294,8 +294,7 @@ namespace Auto7z_WPF.Services
             if (survivors.Count > 0)
             {
                 // 这里在静态上下文里跑，拿不到 LogService 实例，所以走 Trace ——
-                // 与文件末尾 PeriodicTrace 的既有做法一致，LogService 挂的监听器
-                // 若在就会接住，没挂也不会抛。
+                // LogService 在 Trace 上挂了监听器就会接住，没挂也不会抛。
                 try
                 {
                     Trace.WriteLine(string.Format(
@@ -1569,7 +1568,7 @@ namespace Auto7z_WPF.Services
 
             if (FileSystemHelper.IsExistingFile(candidate))
             {
-                candidate = Path.GetDirectoryName(candidate);
+                candidate = FileSystemHelper.GetDirectoryNameLongPathSafe(candidate);
             }
 
             // 输出目录若落在**任意一个**待压缩目录内部，7z 会把正在写入的归档再压进自己，
@@ -1583,7 +1582,8 @@ namespace Auto7z_WPF.Services
             {
                 if (item == null || !item.IsDirectory) continue;
 
-                string itemParent = Path.GetDirectoryName(item.Path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                string itemParent = FileSystemHelper.GetDirectoryNameLongPathSafe(
+                    item.Path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
                 if (string.IsNullOrWhiteSpace(itemParent)) continue;
 
                 string sourceFull = Path.GetFullPath(item.Path);
@@ -1614,7 +1614,7 @@ namespace Auto7z_WPF.Services
 
             if (string.IsNullOrWhiteSpace(candidate))
             {
-                candidate = Path.GetDirectoryName(firstItem.Path);
+                candidate = FileSystemHelper.GetDirectoryNameLongPathSafe(firstItem.Path);
             }
 
             if (string.IsNullOrWhiteSpace(candidate))
@@ -1717,7 +1717,7 @@ namespace Auto7z_WPF.Services
                 return false;
             }
 
-            string parent = Path.GetDirectoryName(archivePath);
+            string parent = FileSystemHelper.GetDirectoryNameLongPathSafe(archivePath);
             if (string.IsNullOrWhiteSpace(parent))
             {
                 error = new ArgumentException(EnumText.GetErrorText("Err_UnknownExtractDir", "无法确定解压目录"));
@@ -1764,7 +1764,75 @@ namespace Auto7z_WPF.Services
                 extension += ".zst";
             }
 
-            return FileSystemHelper.MakeUniqueFilePath(outputDirectory, safeName + extension);
+            // 归档名和产物目录名一样受「单个组件不超过 255」约束。
+            //
+            // 目录名放宽到 255 之后，源名可以完整保留，于是基名也跟着变长 ——
+            // 一个 250 字符的基名加上 `.tar.zst` 直接越界，建文件会失败。
+            // 这里按**扩展名之后**的余量截基名，扩展名完整保留：它是 7z 与
+            // 各种工具识别格式的唯一线索，切掉它就等于产出一个人人都不认的包。
+            safeName = TruncateArchiveBaseName(safeName, extension);
+
+            return FileSystemHelper.MakeUniqueFilePath(outputDirectory,
+                safeName + extension);
+        }
+
+        /// <summary>
+        /// 校验清单名相对归档名**多出来的最大字符数**。
+        ///
+        /// 清单名 = 归档逻辑名 + 算法后缀（`.sha256` / `.sha512-256` / `.blake2b-256` …）。
+        /// 最长的算法后缀是 12 个字符（`\.sha512-256`），而归档名本身已按 255 截过 ——
+        /// 若不在归档命名时就预留这 12 个字符，清单名必然越界。
+        ///
+        /// **越是贴近上限越容易踩到**，而症状是「压缩成功、`.sha256` 却没生成」：
+        /// 用户只看到日志里一行 WARNING，拿到的包却没有校验文件。
+        /// </summary>
+        private static int ChecksumSuffixRoom
+        {
+            get
+            {
+                int longest = 0;
+                foreach (HashAlgorithmInfo algorithm in HashAlgorithms.All)
+                {
+                    foreach (string extension in algorithm.Extensions)
+                    {
+                        if (extension.Length > longest) longest = extension.Length;
+                    }
+                }
+
+                // 目录里没有任何算法时按 ".checksum" 兜底，不留 0 让预留失效。
+                return longest > 0 ? longest : ".checksum".Length;
+            }
+        }
+
+        /// <summary>
+        /// 按「组件上限 − 扩展名长度」截断归档基名，且不切开代理对。
+        ///
+        /// 截断留出的余量还要能装下：
+        ///   1. <see cref="FileSystemHelper.MakeUniqueFilePath"/> 追加的 " (2)" 之类的重名序号；
+        ///   2. 校验清单比归档名多出的算法后缀（见 <see cref="ChecksumSuffixRoom"/>）。
+        /// 少留任何一项，都会表现为「第一次能压、第二次压不动」或
+        /// 「包压出来了、校验清单没生成」—— 两种都只在贴近上限时才暴露。
+        /// </summary>
+        private static string TruncateArchiveBaseName(string baseName, string extension)
+        {
+            if (string.IsNullOrEmpty(baseName)) return baseName;
+
+            // 重名后缀最长为 " (N)"；N 超过两位数的场景（同一输出目录里压同一份输入
+            // 上千次）不再为它预留，那时多出的两位由 MakeUniqueFilePath 自己承担。
+            const int uniqueSuffixRoom = 5;
+
+            int room = FileSystemHelper.MaxPathComponentLength
+                - extension.Length
+                - uniqueSuffixRoom
+                - ChecksumSuffixRoom;
+            if (room < 1) room = 1;
+
+            if (baseName.Length <= room) return baseName;
+
+            int cut = room;
+            if (char.IsHighSurrogate(baseName[cut - 1]) && cut > 1) cut--;
+
+            return baseName.Substring(0, cut);
         }
 
         /// <summary>
@@ -1791,7 +1859,7 @@ namespace Auto7z_WPF.Services
                 return files;
             }
 
-            string directory = Path.GetDirectoryName(archivePath);
+            string directory = FileSystemHelper.GetDirectoryNameLongPathSafe(archivePath);
             string prefix = Path.GetFileName(archivePath) + ".";
             if (Directory.Exists(directory))
             {

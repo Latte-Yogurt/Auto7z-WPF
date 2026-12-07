@@ -71,9 +71,12 @@ namespace Auto7z_WPF.Services
             // 直接 new StreamWriter(path, false, ...) 会先把目标截断再写：一旦中途抛异常
             // （磁盘满、进程被结束、句柄被占用），旧的校验清单已经被毁，新的又不完整 ——
             // 两头都没有可用清单。这里沿用 TaskStateService 已有的那套原子写法。
-            string directory = Path.GetDirectoryName(Path.GetFullPath(path));
-            string tempPath = Path.Combine(directory,
-                Path.GetFileName(path) + ".tmp" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            //
+            // 取父目录**必须**走长路径安全版：Path.GetDirectoryName 在 .NET Framework 上
+            // 不看长路径开关，路径一旦超过 260 字符就直接抛 PathTooLongException，
+            // 于是「目录名放宽之后 .sha256 生不出来」—— 详见 FileSystemHelper 里那段说明。
+            string directory = FileSystemHelper.GetDirectoryNameLongPathSafe(Path.GetFullPath(path));
+            string tempPath = BuildTempPath(directory, Path.GetFileName(path));
 
             try
             {
@@ -114,6 +117,33 @@ namespace Auto7z_WPF.Services
                     // 临时文件删不掉不影响已经成功写入的结果。
                 }
             }
+        }
+
+        /// <summary>
+        /// 为原子写生成同目录临时路径，长度不越组件上限。
+        ///
+        /// 不能简单拼 `名字 + ".tmp" + 8 位 guid`：校验清单名本身可以是
+        /// 「255 − 若干字符」那么长（归档名已按组件上限截过），再拼 12 个字符
+        /// 就让**临时文件**先越界 —— 于是目标文件名合法、写入却抛
+        /// PathTooLongException，而那正是「.sha256 生不出来」的唯一原因。
+        /// 这里把被拼接后的总长压回上限内，前缀按需让位。
+        /// </summary>
+        private static string BuildTempPath(string directory, string fileName)
+        {
+            string suffix = ".tmp" + Guid.NewGuid().ToString("N").Substring(0, 8);
+
+            // 至少留 1 个字符给名字主体，否则退化成目录下的裸 ".tmpXXXXXXXX"。
+            int room = FileSystemHelper.MaxPathComponentLength - suffix.Length;
+            if (room < 1) room = 1;
+
+            if (fileName.Length > room)
+            {
+                int cut = room;
+                if (char.IsHighSurrogate(fileName[cut - 1]) && cut > 1) cut--;
+                fileName = fileName.Substring(0, cut);
+            }
+
+            return Path.Combine(directory, fileName + suffix);
         }
     }
 

@@ -1,6 +1,6 @@
 # Auto7z
 
-v2.5.2
+v2.5.3
 
 Windows 图形化压缩工具，基于 7-Zip ZS 内核（7-Zip 26.05 ZS v1.5.7 R1，x64）。
 
@@ -324,8 +324,12 @@ end;
 - **哈希尾巴**：时间戳 + 进程内自增序号再 SHA256，取 base64url 前 16 位（96 bit）。
   它只用于唯一性，不掺源名 —— 同一份输入连压两次也会得到不同目录，不会相撞。
 
-名字总长上限 50 个字符。源的非法字符（`\ / : * ? " < > |` 与控制字符）替换成下划线，
-末尾的点与空格去掉，超出上限就截源名；清洗后为空时源名段用 `Archive` 顶上。
+名字总长上限 **255 个字符** —— 这不是本程序挑的数字，而是 NTFS / exFAT / ReFS 对
+**单个路径组件**的硬限制，超过它 `CreateDirectory` 会直接失败（不是截断）。
+源的非法字符（`\ / : * ? " < > |` 与控制字符）替换成下划线，末尾的点与空格去掉；
+只有真的顶到 255 才截源名，且截断**不切开代理对**（emoji 与扩展平面汉字占两个码元，
+从中间切会留下一个孤立代理，Win32 收到它只会换成 `?`）。清洗后为空时源名段用
+`Archive` 顶上。
 
 **识别侧接受所有语言的词，而不只是当前语言。** 崩溃恢复靠名字认出「这是本程序建的产物目录」
 （`FileSystemHelper.IsGeneratedFolderName`），如果只认当前语言，用户切一次语言之后，
@@ -336,6 +340,28 @@ end;
 
 举例：中文界面下压缩 `我的文件.txt` → `我的文件_压缩文件_3aF7s8R_wBTivPxG`；
 英文界面下压缩 `myFile.txt` → `myFile_compressed_…`。
+
+#### 长路径：产品自己要能吃下自己产出的路径
+
+目录名可以长到 255，整条路径就很容易超过 260 —— 这时**必须由产品自己**把这条路走通，
+否则它会产出自己打不开的东西。长路径支持要三层同时到位，缺一层的症状都很隐蔽：
+
+| 层 | 在哪 | 不开的后果 |
+|---|---|---|
+| Win32 长路径感知 | `app.manifest` 的 `longPathAware` + 系统策略 | `7z.exe` 自己写不了长路径的包 |
+| .NET Framework 长路径开关 | `App.config` 的 `AppContextSwitchOverrides`（`UseLegacyPathHandling=false`、`BlockLongPaths=false`） | 托管侧 `System.IO` 一律抛 `PathTooLongException` |
+| 避开不看开关的 API | `FileSystemHelper.GetDirectoryNameLongPathSafe` | 见下 |
+
+第三层是最难想到的：**`Path.GetDirectoryName` 在 .NET Framework 上根本不看那两个开关**，
+它内部走 `Path.NormalizePath`，入参一超过 260 字符就直接抛 `PathTooLongException`。
+症状因此非常不对称 —— `7z.exe` 已经把包写出来了，但写校验清单前先算一次父目录就炸，
+用户看到「压缩完成」却拿不到 `.sha256`，日志里只有一行 WARNING。
+同一件事还发生在 `HasReparsePointAncestor` 里：取父目录抛异常 → 被当成「无法确认」
+→ 判为不安全 → 产物目录里的 `.auto7z-owner` 永远删不掉。
+
+`GetDirectoryNameLongPathSafe` 的绕法是给路径加 `\\?\` 前缀（UNC 用 `\\?\UNC\`）：
+带前缀的路径会被 `NormalizePath` **跳过规范化**，于是不再触发长度检查；取完再脱掉前缀。
+短路径仍走原生 API，不为了长路径改掉常见情况的行为。
 
 ### 校验算法
 
