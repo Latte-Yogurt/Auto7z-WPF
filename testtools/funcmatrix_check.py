@@ -57,11 +57,33 @@ def prep(tag):
     return work, data, env
 
 
+def decode_console(raw):
+    """按控制台**实际**代码页解字节，而不是假定 UTF-8。
+
+    产品的控制台输出编码跟着启动它的那个控制台代码页走：默认 cmd 是 936(GBK)，
+    chcp 65001 才是 UTF-8。原先这里写死 `decode("utf-8","replace")`，
+    在 936 控制台下把「解压完成」解成替换字符，于是 A3/A4 两条「输出含某字样」的
+    断言必然失败 —— 而产品本身是好的。这不是产品缺陷，是工具的解码假设错了。
+
+    做法与 run_system_test.decode_console 一致：UTF-8 与 GBK 各试一次，
+    取没有替换字符的那一份；两种都解不干净时退回 GBK 的宽松解码。
+    """
+    if not raw:
+        return ""
+    for enc in ("utf-8", "gbk"):
+        try:
+            text = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        if "\ufffd" not in text:
+            return text
+    return raw.decode("gbk", "replace")
+
+
 def cli(args, env, cwd, timeout=180):
     try:
         p = subprocess.run([CLI] + args, capture_output=True, env=env, cwd=cwd, timeout=timeout)
-        return p.returncode, (p.stdout or b"").decode("utf-8", "replace") + \
-               (p.stderr or b"").decode("utf-8", "replace")
+        return p.returncode, decode_console(p.stdout or b"") + decode_console(p.stderr or b"")
     except subprocess.TimeoutExpired:
         return None, "(超时)"
 

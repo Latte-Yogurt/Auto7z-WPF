@@ -82,6 +82,41 @@ def _read_source():
     return path, raw.decode("utf-8")
 
 
+_INT_CONST_HINT = (
+    "\n  注意：本模块接受两种写法 ——\n"
+    '      private const int Name = 255;\n'
+    '      private const int Name = OtherConstant;   // 指向同文件的另一个 int 常量\n'
+    "  第二种是刻意支持的：产品把「组件上限」与「产物目录名上限」拆成两个常量，\n"
+    "  后者引用前者。测试必须解析到**最终数字**，不能只认字面量。"
+)
+
+
+def resolve_intconst(text, path, name, seen=()):
+    """解析 `private const int <name> = <数字 | 另一个常量名>;` 到最终数字。
+
+    为什么要跟随引用：产品的 <c>MaxFolderNameLength</c> 现在写成
+    <c>= MaxPathComponentLength</c>，只认数字字面量的解析会直接 SystemExit ——
+    而那种失败看起来像「产品改坏了」，实际是解析器太窄。
+    None 若在链路里循环引用会无限递归，seen 用来截断。
+    """
+    if name in seen:
+        raise SystemExit(_FAIL_HINT % (path,) +
+                         "\n  int 常量循环引用：%s" % " -> ".join(list(seen) + [name]) +
+                         _INT_CONST_HINT)
+
+    m = re.search(
+        r'(?:public|private|internal)\s+const\s+int\s+' + re.escape(name) +
+        r'\s*=\s*([A-Za-z_]\w*|\d+)\s*;', text)
+    if not m:
+        raise SystemExit(_FAIL_HINT % (path,) + "\n  缺常量：%s" % name + _INT_CONST_HINT)
+
+    rhs = m.group(1)
+    if rhs.isdigit():
+        return int(rhs)
+
+    return resolve_intconst(text, path, rhs, seen=tuple(seen) + (name,))
+
+
 def _parse():
     path, text = _read_source()
 
@@ -96,10 +131,7 @@ def _parse():
         return value
 
     def intconst(name):
-        m = re.search(r'private\s+const\s+int\s+' + name + r'\s*=\s*(\d+)\s*;', text)
-        if not m:
-            raise SystemExit(_FAIL_HINT % (path,) + "\n  缺常量：%s" % name)
-        return int(m.group(1))
+        return resolve_intconst(text, path, name, seen=())
 
     return {
         "path": path,

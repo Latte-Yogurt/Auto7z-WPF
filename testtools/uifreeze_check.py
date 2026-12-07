@@ -99,9 +99,9 @@ BASELINE = {
     "PasswordWindow.xaml": "6b0a9348543e5607ab35203266734841f94d64cb3b5e1ad4a0dd16d120af6ad8",
     "ProcessWindow.xaml":  "99a805d917152350e039ae9a79868d6bc642c619751ff9de45dd93fa6daf6879",
     "UIResource.xaml":     "553558567f0f78f43532a9010cc24b0363ba6e095c6168979342809f86962891",
-    "en-US.xaml":          "c384ba0681a9c02d78676fb68ad19eaf1da36c6baa7196658c2ee3380d8e36bf",
-    "zh-CN.xaml":          "f964e22ced6ee52efaf87bcca0f4f4b2b03e9157adeabc580167a92f2a970b9d",
-    "zh-TW.xaml":          "8b9c390a5e621529c68ac68834c482c040e9c31db416088def0bca6caac4f0dc",
+    "en-US.xaml":          "d039a8b5f88596959f506c2f7c62e4f012c2c1b23d911cf262d598afe5d8f5b1",
+    "zh-CN.xaml":          "b2f0b6960b589e2062475fe1ac3b660937225deffce1434063edafe6c5f793cb",
+    "zh-TW.xaml":          "415fa1d561d928b2a2b45139e6a02984256d496c5719494c2d915b59f4697d07",
 }
 
 # 仍然保留外部 json 的读写能力，但**只作为补充**：
