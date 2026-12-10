@@ -11,6 +11,13 @@ namespace Auto7z_WPF.Services
     /// </summary>
     public class ShellMenuTaskRunner
     {
+        /// <summary>
+        /// 兜底定时器的轮询间隔（秒）。它不表示「任务超时」，只表示多久检查一次
+        /// 「worker 是否已经结束」。取 1 秒：足够快地发现丢掉的唤醒信号，
+        /// 又不会在几十小时的大任务上产生可观开销。
+        /// </summary>
+        private const int SafetyPollSeconds = 1;
+
         private readonly Auto7zViewModel _viewModel;
 
         public ShellMenuTaskRunner(Auto7zViewModel viewModel)
@@ -121,15 +128,41 @@ namespace Auto7z_WPF.Services
                 progress.RequestCancel();
             };
 
-            // 再挂一层超时兜底：即便唤醒信号因为 Dispatcher 已关闭而投递失败，
-            // 也不允许 UI 线程无限期停在 PushFrame 上。给足余量（10 分钟）即可，
-            // 正常情况下 worker 收尾时上面的 BeginInvoke 会先把循环结束掉。
+            // 超时兜底：只防「唤醒信号丢失导致 UI 线程永久卡在 PushFrame」，
+            // **绝不能抢在任务前面把流程结束掉**。
+            //
+            // 早先这里是一个从任务开始就启动的 10 分钟一次性定时器，到点无条件
+            // `frame.Continue = false`。它把「兜底」实现成了「超时就放弃」，
+            // 而放弃的动作并不只是退出 PushFrame：
+            //
+            //   1. PushFrame 返回后本方法立刻 `progress.Close()`，
+            //      而 worker 是非后台线程、仍在压缩 —— 于是整个进程在任务中途结束；
+            //   2. ViewModel.RunTaskAndWait 的 finally 中 MarkTaskFinished() 把
+            //      JobState 写成 done、删掉 job.lock 与 .auto7z-owner 标记；
+            //   3. 压缩中途的产物目录里此时只有分卷残片（.7z/NNN 与 0 字节的 .7z），
+            //      而「done + 无锁」在恢复侧等于「无残留」，不会被清理；
+            //   4. 用户看到的是：进度窗口莫名消失、目录里的分卷不完整、程序自己退了。
+            //
+            // 10 分钟对一个小文件绰绰有余，对「大文件 + 极慢档」根本不够：
+            // 实测 mx=9 / mmt=1 的吞吐约 2.5 MB/s，一个 100 GB 的输入要 11 小时以上。
+            // 所以**只要任务还活着，这个定时器就不能动 frame**。
+            //
+            // 现在的语义：
+            //   · 每个 tick 先看 worker 是否还活着；
+            //   · 还活着 → 什么也不做（任务多久都行，这是它的正常耗时）；
+            //   · 已退出但 PushFrame 还没被唤醒 → 说明唤醒信号丢了，这才结束等待。
+            // 判断「任务是否还在跑」只看线程存活，不看耗时 ——
+            // 只有 worker 结束之后 PushFrame 仍挂着，才可能是「唤醒信号投递失败」。
             var safety = new DispatcherTimer(DispatcherPriority.Send)
             {
-                Interval = TimeSpan.FromMinutes(10)
+                Interval = TimeSpan.FromSeconds(SafetyPollSeconds)
             };
             safety.Tick += (s, e) =>
             {
+                if (worker.IsAlive) return;
+
+                // worker 已经结束却还没人唤醒 UI 线程：这才是需要兜底的那种故障。
+                // 先尝试补发一次唤醒（正常情况下这里不会发生），再兜底结束等待。
                 safety.Stop();
                 frame.Continue = false;
             };

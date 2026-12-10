@@ -122,6 +122,7 @@
     <sys:String x:Key="Log_ChecksumManifestCleared">No file could be hashed, so no new checksum manifest was written; the stale manifest left over from a previous run was removed: {0}</sys:String>
     <sys:String x:Key="Log_ChecksumManifestStaleKept">No file could be hashed, and the previous manifest could not be confirmed as removed (it may still be there). It may not describe these files — please check it manually: {0}</sys:String>
     <sys:String x:Key="Log_ChecksumChangedDuringRead">{0} file(s) in the manifest were modified while being hashed, so their digests may no longer match what is on disk: {1}</sys:String>
+    <sys:String x:Key="Log_ChecksumCancelledArchived">Checksum calculation was cancelled; the archive itself is intact and was kept, but no manifest was written: {0}</sys:String>
     <sys:String x:Key="Err_NoCompressInput">Nothing to compress</sys:String>
     <sys:String x:Key="Err_UnknownOutputDir">Cannot determine the output directory</sys:String>
     <sys:String x:Key="Err_OutputDirNotFound">Output directory does not exist: {0}</sys:String>

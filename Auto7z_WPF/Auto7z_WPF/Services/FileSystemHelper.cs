@@ -174,6 +174,8 @@ namespace Auto7z_WPF.Services
             return path;
         }
 
+        #endregion
+        #region 路径合法性校验
         /// <summary>是否是 <c>X:</c> 这种「盘符 + 冒号、没有分隔符」的残缺根形式。</summary>
         private static bool IsDriveRoot(string path)
         {
@@ -299,6 +301,8 @@ namespace Auto7z_WPF.Services
             }
         }
 
+        #endregion
+        #region 文件系统边界判定
         /// <summary>
         /// **写盘 / 删除前的实际文件系统边界校验**：字符串在目录内，且路径上
         /// 没有任何一个现存层级是重解析点（Junction / SymbolicLink / MountPoint）。
@@ -339,6 +343,8 @@ namespace Auto7z_WPF.Services
             }
         }
 
+        #endregion
+        #region 重解析点检测
         /// <summary>
         /// 从 <paramref name="path"/> 向上遍历**每一个现存祖先**（含自身），
         /// 判断其中是否有重解析点。
@@ -691,14 +697,167 @@ namespace Auto7z_WPF.Services
         {
             if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath)) return;
 
+            // 递归删除前的 fail-closed 校验。
+            //
+            // 本方法是 public static，调用方目前传的都是内部生成、或已经过
+            // DeleteOutputDirectory 三重校验（名字格式 / 所有权标记 / 无重解析点）
+            // 的路径。但方法本身对「传进来什么」不设防 —— 一旦将来新增调用方
+            // 传入外部可控值，这里就是一条直通 Directory.Delete(..., true) 的路。
+            //
+            // 不做「必须在某个允许根之下」的判断：那需要额外的根参数、会改变公开
+            // 签名，而调用方分散在压缩清理与崩溃恢复两处、各自的根不同。改为拒绝
+            // **无论根是什么都绝不该递归删**的四类目标：
+            //   1. 规范化失败（通配符 / 非法字符 / 超长路径）
+            //   2. 盘符根或 UNC 共享根
+            //   3. 系统关键目录及其祖先（删 C:\Windows 与删 C:\ 一样危险）
+            //   4. 路径上存在重解析点（否则会穿过联接删到别处）
+            //
+            // 失败方向一律「拒绝删除」：删错不可逆，留一份残留可以再清。
+            string safePath;
             try
             {
-                Directory.Delete(directoryPath, true);
+                // GetFullPath 对通配符 / 非法字符 / 超长路径都会抛异常 —— 一律拒绝。
+                safePath = Path.GetFullPath(directoryPath);
+            }
+            catch (ArgumentException)
+            {
+                System.Diagnostics.Debug.WriteLine("[Auto7z] 递归删除被拒绝（路径无法规范化）：" + directoryPath);
+                return;
+            }
+            catch (NotSupportedException)
+            {
+                System.Diagnostics.Debug.WriteLine("[Auto7z] 递归删除被拒绝（路径格式不支持）：" + directoryPath);
+                return;
+            }
+            catch (PathTooLongException)
+            {
+                System.Diagnostics.Debug.WriteLine("[Auto7z] 递归删除被拒绝（路径过长）：" + directoryPath);
+                return;
+            }
+
+            // IsPathRooted 保证拿到绝对路径；IsSafeToDeleteRecursively 判危险目标。
+            if (!Path.IsPathRooted(safePath) || !IsSafeToDeleteRecursively(safePath))
+            {
+                System.Diagnostics.Debug.WriteLine("[Auto7z] 递归删除被拒绝（目标路径不安全）：" + directoryPath);
+                return;
+            }
+
+            try
+            {
+                Directory.Delete(safePath, true);
             }
             catch
             {
                 // 被占用或权限不足时保留，交由下次启动重试
             }
+        }
+
+        #endregion
+        #region 递归删除安全判定
+        /// <summary>
+        /// 递归删除的 fail-closed 目标校验：判断一个路径是否**绝不该**被递归删除。
+        ///
+        /// 与 <see cref="IsUnderDirectory"/> / <see cref="IsWithinFilesystemBoundary"/>
+        /// 的分工：那两个需要「允许根」；本方法**不需要根**，
+        /// 只回答「这个目标本身是不是危险目标」。
+        ///
+        /// 失败方向：任何无法确认的情形一律返回 false（= 不安全 = 拒绝删除）。
+        /// </summary>
+        /// <param name="directoryPath">待删除的目录路径。</param>
+        /// <returns>可以安全递归删除返回 true。</returns>
+        private static bool IsSafeToDeleteRecursively(string directoryPath)
+        {
+            if (string.IsNullOrWhiteSpace(directoryPath)) return false;
+
+            string full;
+            try
+            {
+                // 规范化失败（通配符、非法字符、超长路径）→ 拒绝。
+                full = Path.GetFullPath(directoryPath);
+            }
+            catch
+            {
+                return false;
+            }
+
+            // 去掉末尾分隔符后，若等于根（`C:\`）说明要删整个盘 → 拒绝。
+            string trimmed = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (trimmed.Length == 0) return false;
+            if (trimmed.Length == 2 && trimmed[1] == ':') return false;   // C:
+            if (full.Length <= 3 && full.Length > 0 && full[1] == ':') return false;  // C:\
+
+            // UNC 共享根（`\\server\share`）下直接删 → 拒绝。
+            if (full.StartsWith(@"\\", StringComparison.Ordinal))
+            {
+                string rest = full.Substring(2).TrimEnd(Path.DirectorySeparatorChar);
+                if (rest.IndexOf(Path.DirectorySeparatorChar) < 0) return false;
+            }
+
+            // 系统关键目录：无论允许根是什么都不该递归删除。
+            string[] protectedRoots = BuildProtectedRoots();
+            string cmp = trimmed + Path.DirectorySeparatorChar;
+            foreach (string root in protectedRoots)
+            {
+                if (root.Length == 0) continue;
+                string rc = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                // 目标是受保护目录**本身或其祖先**都拒绝：
+                // 删 `C:\Windows` 与删 `C:\` 一样危险。
+                if (cmp.StartsWith(rc, StringComparison.OrdinalIgnoreCase)
+                    || rc.StartsWith(cmp, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+
+            // 路径上存在重解析点 → 拒绝（否则会穿过去删到别的地方）。
+            try
+            {
+                if (HasReparsePointAncestor(trimmed)) return false;
+            }
+            catch
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 构造「系统关键目录」清单：系统盘根下的 Windows / Program Files 系列 / ProgramData，
+        /// 以及 System32、SysWOW64 这类绝对路径。
+        ///
+        /// 取不到的项直接跳过（例如某些精简系统没有 SysWOW64）——
+        /// 少一项保护不会造成误删，多一项保护可能误拒合法删除，两者权衡取前者更安全：
+        /// 真正要删的产物目录都在用户输出目录或数据目录下，不会命中这些路径。
+        /// </summary>
+        private static string[] BuildProtectedRoots()
+        {
+            var list = new List<string>();
+            try
+            {
+                string win = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                if (!string.IsNullOrWhiteSpace(win)) list.Add(win);
+
+                string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                if (!string.IsNullOrWhiteSpace(pf)) list.Add(pf);
+
+                string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+                if (!string.IsNullOrWhiteSpace(pf86)) list.Add(pf86);
+
+                string pd = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                if (!string.IsNullOrWhiteSpace(pd)) list.Add(pd);
+
+                string sys = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                if (!string.IsNullOrWhiteSpace(sys)) list.Add(sys);
+
+                string sysx = Environment.GetFolderPath(Environment.SpecialFolder.SystemX86);
+                if (!string.IsNullOrWhiteSpace(sysx)) list.Add(sysx);
+            }
+            catch
+            {
+                // 枚举失败就少几项保护，由其余的判据继续兜底。
+            }
+            return list.ToArray();
         }
 
         #endregion
@@ -828,6 +987,8 @@ namespace Auto7z_WPF.Services
             return SafeTag(ReadTag(language, key), fallback);
         }
 
+        #endregion
+        #region 本地化标签读取与校验
         private static bool IsTagLanguage(string language)
         {
             string trimmed = language.Trim();
@@ -928,6 +1089,8 @@ namespace Auto7z_WPF.Services
         // 所以算一次就够。缓存用数组而不是迭代器，避免每次重新枚举。
         private static string[] _allFolderTagsCache;
 
+        #endregion
+        #region 文件夹名生成
         private static string[] AllFolderTags()
         {
             string[] cached = _allFolderTagsCache;
@@ -992,6 +1155,8 @@ namespace Auto7z_WPF.Services
             return source + "_" + tag + "_" + hash;
         }
 
+        #endregion
+        #region 名称净化与去重
         /// <summary>
         /// 把字符串截到不超过 <paramref name="maxLength"/> 个码元，且绝不切开代理对。
         ///

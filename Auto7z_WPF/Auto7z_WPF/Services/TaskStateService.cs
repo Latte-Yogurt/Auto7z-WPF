@@ -23,7 +23,7 @@ namespace Auto7z_WPF.Services
     /// 6. 恢复时检查锁文件里的 PID 是否还活着：活着说明任务正在进行，跳过清理，
     ///    否则第二个实例启动时会把第一个实例进行中的任务目录误删。
     ///
-    /// 状态机：active → (崩溃后) cleaning → done。done 之后只删锁、不动文件。
+    /// 状态机：active → （崩溃后）cleaning → done。done 之后只删锁、不动文件。
     /// </summary>
     public static class TaskStateService
     {
@@ -135,12 +135,30 @@ namespace Auto7z_WPF.Services
             {
                 using (var mutex = AcquireMutex())
                 {
-                    if (mutex == null) return; // 拿不到互斥体：放弃记录，残留清理降级为不可用，但不阻断任务。
+                    // 拿不到互斥体：放弃记录，残留清理降级为不可用，但不阻断任务。
+                    // **必须留痕**：这意味着本次任务的崩溃保护根本没建立起来，
+                    // 一旦此刻崩溃，那个产物目录永远不会被自动清理。早先这里是静默 return。
+                    if (mutex == null)
+                    {
+                        LogService_Write(
+                            "未能取得状态互斥体，本次任务未建立崩溃保护：产物目录 " + outputDirectory
+                            + " 若发生崩溃残留，将不会被自动清理（需人工确认）",
+                            LogService.ErrorLevel.Warning);
+                        return;
+                    }
 
                     // 先清掉上次崩溃残留的旧锁，再建新锁。
                     RecoverUnderLock();
 
-                    if (!TryCreateLock(out string jobId, out string startedAt)) return;
+                    // 锁建不起来（旧锁还在且删不掉）：同样意味着本次没有崩溃保护。
+                    if (!TryCreateLock(out string jobId, out string startedAt))
+                    {
+                        LogService_Write(
+                            "未能建立 job.lock（可能被上一次任务的锁占用且无法清除），"
+                            + "本次任务未建立崩溃保护：产物目录 " + outputDirectory,
+                            LogService.ErrorLevel.Warning);
+                        return;
+                    }
 
                     // 记下「本进程当前任务」的 jobId：收尾要靠它确认状态文件里的
                     // active 记录确实是自己的，再去改（见 _currentJobId 的说明）。
@@ -157,9 +175,13 @@ namespace Auto7z_WPF.Services
                     WriteState(StateActive, jobId, outputDirectory, startedAt);
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // 状态记录失败不影响任务本身：残留清理是尽力而为的兜底，不是主流程的一部分。
+                // **但不能静默**：这正是「崩溃了却没人知道为什么没清理」的来源。
+                LogService_Write(
+                    "任务状态记录失败（崩溃保护未建立）：" + outputDirectory + "；" + ex.Message,
+                    LogService.ErrorLevel.Warning);
             }
             finally
             {
@@ -167,6 +189,8 @@ namespace Auto7z_WPF.Services
             }
         }
 
+        #endregion
+        #region 任务收尾（成功/失败/取消统一收敛）
         /// <summary>任务结束（成功/失败/取消）后调用：原子写 state=done，再删锁。</summary>
         public static void MarkTaskFinished()
         {
@@ -296,9 +320,20 @@ namespace Auto7z_WPF.Services
                     DetachOwnershipMarkerForCurrentJob();
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // 写失败留着旧状态：下次启动会按锁 + active 再走一遍清理，幂等收敛。
+                //
+                // **但这是一条会删产物的路径，必须留痕。**
+                //
+                // 收尾失败留下的现场是「active + job.lock + .auto7z-owner 都在」，
+                // 也就是下次启动眼里的标准崩溃现场 —— 若此时任务其实已经成功，
+                // 那份产物就会在下一次启动时被当成残片删掉。用户看到的是
+                // 「压完了，重启后没了」，而日志里原先一个字都没有。
+                LogService_Write(
+                    "任务收尾（MarkTaskFinished）失败，崩溃保护状态未能收敛，"
+                    + "下次启动可能按崩溃现场处理其产物目录：" + ex.Message,
+                    LogService.ErrorLevel.Warning);
             }
             finally
             {
@@ -316,6 +351,8 @@ namespace Auto7z_WPF.Services
         /// 这一步必须做：没有它，一份已成功的产物会因为一次互斥体竞争
         /// 而在下次启动时被当成崩溃残片删掉（纯数据丢失，且不留日志）。
         /// </summary>
+        #endregion
+        #region 收尾降级：摘除所有权标记
         private static void DetachOwnershipMarkerForCurrentJob()
         {
             try
@@ -343,26 +380,41 @@ namespace Auto7z_WPF.Services
         /// 启动时调用：检查上次是否有未完成任务，有则清理残留产物目录。
         /// 先拿互斥体，拿不到说明有实例在跑，直接跳过恢复。
         /// </summary>
+        #endregion
+        #region 启动入口：检查并清理上次残留
         public static void CleanupStaleTask()
         {
             try
             {
                 using (var mutex = AcquireMutex(immediate: true))
                 {
-                    if (mutex == null) return; // 有实例在跑，跳过恢复，避免误删进行中任务。
+                    if (mutex == null)
+                    {
+                        // 另一个实例正在跑：跳过恢复是正确的（否则会误删它正在写的目录），
+                        // 但「这次没做恢复」本身值得留痕 —— 用户随后看到残留时会需要这个线索。
+                        LogService_Write(
+                            "另一个实例正在运行，本次启动跳过崩溃残留恢复（残留目录留待下次启动处理）",
+                            LogService.ErrorLevel.Info);
+                        return;
+                    }
 
                     RecoverUnderLock();
                 }
             }
-            catch
+            catch (Exception ex)
             {
                 // 清理失败不阻断启动：残留目录只是占点空间，不该让程序起不来。
+                // **但必须留痕**：恢复流程本身出错意味着「该清的没清」，
+                // 而残留目录里可能就是用户以为已经丢失的那批产物。
+                LogService_Write(
+                    "崩溃残留恢复流程异常终止，本次未完成收敛：" + ex.Message,
+                    LogService.ErrorLevel.Warning);
             }
         }
 
         #endregion
 
-        #region 恢复核心（调用方必须已持有互斥体）
+        #region 崩溃残留恢复（调用方必须已持有互斥体）
 
         /// <summary>恢复流程的完整实现，按「锁文件是否存在 → JSON 是否可信 → 状态」逐级判定。</summary>
         private static void RecoverUnderLock()
@@ -477,11 +529,34 @@ namespace Auto7z_WPF.Services
 
                     // **把 jobId 一起传下去**：删除前要靠它核对目录里的所有权标记。
                     // 只传路径的话，删除侧就只剩「名字格式」这一条判据 —— 那正是 BUG-04。
+                    //
+                    // **删除前先落一条日志。**
+                    //
+                    // 早先只有「删不掉」才写日志，真正的删除是静默的。于是最常见的
+                    // 一种现场完全不可追：用户崩溃后重启，恢复流程把半套分卷删掉了，
+                    // 而日志里一个字都没有 —— 用户来问「我压了一大半的东西去哪了」，
+                    // 开发者手上没有任何记录可查，只能靠猜。
+                    //
+                    // 崩溃清理删的是**用户的磁盘内容**，这类动作必须留下「谁、为什么、
+                    // 删了哪里」三条信息，且要在删除**之前**写：删到一半进程被杀，
+                    // 这条日志仍然在。
+                    LogService_Write(
+                        "崩溃恢复：上次任务未正常结束，正在清理其产物目录（判定依据：状态="
+                        + jobState + "，锁存在且其进程已退出，目录带本次 JobId 的所有权标记）。"
+                        + " 将被删除：" + outputDir,
+                        LogService.ErrorLevel.Warning);
+
                     if (DeleteOutputDirectory(outputDir, jobId))
                     {
                         // 删干净才写 done、删锁；删不掉保留锁，下次启动继续。
                         WriteState(StateDone, jobId: string.Empty, outputDirectory: string.Empty, startedAt: string.Empty);
                         TryDeleteLock();
+
+                        // 删除成功也要留痕：这是「产物被系统收走」的唯一证据。
+                        LogService_Write(
+                            "崩溃恢复：残留产物目录已清理：" + outputDir
+                            + "（状态已置 done、锁已删除）",
+                            LogService.ErrorLevel.Warning);
                     }
                     else
                     {
@@ -505,6 +580,8 @@ namespace Auto7z_WPF.Services
         /// 现有产物是「<源名>_<压缩文件|解压文件>_<哈希> 目录 + 未知父目录」，JSON 损坏时连父目录都不知道，
         /// 按命名模式扫描会误删其他正常任务的目录，因此保守清理不碰磁盘文件。
         /// </summary>
+        #endregion
+        #region 保守清理（无法定位产物时的兜底）
         private static void ConservativeCleanup(string reason)
         {
             LogService_Write("任务残留无法精确清理（" + reason + "），已保留磁盘文件、仅清空状态", LogService.ErrorLevel.Warning);
@@ -562,6 +639,8 @@ namespace Auto7z_WPF.Services
             WriteStateAtomic(entries, isBoolean);
         }
 
+        #endregion
+        #region 状态原子写入与临时文件清理
         private static void ClearJob()
         {
             // 清空 = 写一份「全空」的合法状态；读侧据此判断「无 job」。
@@ -767,25 +846,8 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        private static bool IsProcessAlive(int pid)
-        {
-            if (pid <= 0) return false;
-            try
-            {
-                using (var process = Process.GetProcessById(pid))
-                {
-                    return !process.HasExited;
-                }
-            }
-            catch
-            {
-                // 进程不存在或已退出：都视为「已死」，可以清理。
-                return false;
-            }
-        }
-
         /// <summary>
-        /// 读锁文件第 3 行的进程启动时间（UTC ISO-8601，见 <see cref="TryCreateLock"/>）。
+        /// 读锁文件第 4 行（索引 3）的进程启动时间（UTC ISO-8601，见 <see cref="TryCreateLock"/>）。
         ///
         /// 老版本锁文件只有两行，这里返回空串；调用方据此退回到
         /// 「只比 PID」的旧判据 —— 兼容升级前留下的锁，不至于让它们卡住恢复。
@@ -798,9 +860,9 @@ namespace Auto7z_WPF.Services
                 // **索引是 3，不是 2。**
                 //
                 // 锁文件四行：0=jobId、1=PID、2=任务开始时间、3=**进程启动时间**。
-                // 第 2 行与第 3 行是两件不同的事：
-                //   · 第 2 行「这个任务什么时候开始」—— 业务时间，不是身份证据；
-                //   · 第 3 行「这个进程什么时候起来的」—— 用于证明 PID 指向的还是同一个进程。
+                // 第 3 行与第 4 行是两件不同的事：
+                //   · 第 3 行「这个任务什么时候开始」—— 业务时间，不是身份证据；
+                //   · 第 4 行「这个进程什么时候起来的」—— 用于证明 PID 指向的还是同一个进程。
                 //
                 // 第一版这里写成 `Length > 2` + `lines[2]`：读到的其实是**任务开始时间**。
                 // 拿它去和 `process.StartTime` 比，两者必然相差很大（任务可能在进程
@@ -819,6 +881,8 @@ namespace Auto7z_WPF.Services
             return string.Empty;
         }
 
+        #endregion
+        #region 锁持有进程存活判定
         /// <summary>锁文件记录的那个进程的三态存活判定结果。</summary>
         private enum ProcessLiveness
         {
@@ -917,6 +981,8 @@ namespace Auto7z_WPF.Services
             }
         }
 
+        #endregion
+        #region 锁检查阻断与删除
         /// <summary>
         /// 锁文件里那个 PID 的进程信息**是否因权限/会话隔离而无法查询**。
         ///
@@ -1013,11 +1079,20 @@ namespace Auto7z_WPF.Services
 
                 File.WriteAllText(OwnerMarkerPath(outputDirectory), content, _utf8NoBom);
             }
-            catch
+            catch (Exception ex)
             {
                 // 目录只读、被占用等：放弃写标记。
                 // 后果是 DeleteOutputDirectory 会因「无归属证据」而拒绝删除 ——
                 // 也就是宁可留一份残片，也不冒险删一个来历不明的目录。
+                //
+                // **必须留痕**：标记缺失是「这个目录将来永远清不掉」的直接原因。
+                // 早先这里完全静默，于是崩溃后重启时「为什么拒绝删除」这条链
+                // 在日志里断在最上游 —— 看到的只有下游那句「缺少所有权标记」，
+                // 却没有任何线索说明标记为什么没写上。
+                LogService_Write(
+                    "产物目录的所有权标记写入失败（该目录将来不会被自动清理）："
+                    + OwnerMarkerPath(outputDirectory) + "；" + ex.Message,
+                    LogService.ErrorLevel.Warning);
             }
         }
 

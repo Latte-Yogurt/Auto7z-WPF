@@ -298,6 +298,8 @@ namespace Auto7z_WPF.Services
             listener.Start();
         }
 
+        #endregion
+        #region 命名管道监听循环
         private void ListenLoop(Action<string[], string> onFiles)
         {
             while (_running)
@@ -444,6 +446,8 @@ namespace Auto7z_WPF.Services
             }
         }
 
+        #endregion
+        #region 释放与监听线程收尾
         /// <summary>
         /// 停止监听并释放互斥量。
         ///

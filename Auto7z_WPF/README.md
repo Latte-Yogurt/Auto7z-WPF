@@ -1,6 +1,6 @@
 # Auto7z
 
-v2.5.3
+v2.5.4
 
 Windows 图形化压缩工具，基于 7-Zip ZS 内核（7-Zip 26.05 ZS v1.5.7 R1，x64）。
 
@@ -72,11 +72,11 @@ Auto7z.exe [选项] [文件或目录...]
 右键菜单组件是独立的 C++ 项目，源码在 `..\Auto7zShell\src\`，构建工具在 `..\Auto7zShell\buildtool\`。要出右键菜单功能，两个都要构建：
 
 ```bat
-..\Auto7zShell\buildtool\buildtool.bat
+python ..\Auto7zShell\buildtool\buildtool.py
 ..\Auto7zShell\buildtool\buildtool.exe --vcvars "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 ```
 
-第一条把 `buildtool.exe` 编译出来，第二条用它把组件编到 `..\Auto7zShell\build\Auto7zShell.dll`（`buildtool.bat` 默认用 VS 2022 Community 的 `vcvars64.bat`，装在别处就用 `--vcvars` 传真实路径）。把那个 dll 拷到主程序的输出目录（`bin\Release\` 或 `bin\Debug\`）里。
+第一条把 `buildtool.exe` 编译出来，第二条用它把组件编到 `..\Auto7zShell\build\Auto7zShell.dll`（`buildtool.py` 默认探测 VS 2022 Community 的 `vcvars64.bat`，装在别处就用 `--vcvars` 传真实路径）。把那个 dll 拷到主程序的输出目录（`bin\Release\` 或 `bin\Debug\`）里。
 
 构建完的目录里要有：
 

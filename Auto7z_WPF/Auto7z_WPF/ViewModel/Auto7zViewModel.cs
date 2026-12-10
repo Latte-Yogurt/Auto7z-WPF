@@ -187,6 +187,8 @@ namespace Auto7z_WPF
         }
 
 
+        #endregion
+        #region 便携模式切换
         public bool SetPortableMode(bool portable)
         {
             if (portable == _isPortable) return true;
@@ -902,6 +904,8 @@ namespace Auto7z_WPF
             _pendingBatch = new PendingFileBatch(items);
         }
 
+        #endregion
+        #region 输入路径分类
         /// <summary>
         /// 把一条输入路径归类成待处理项；无法接受时返回 null（由调用方计为「被丢弃」）。
         ///
@@ -1728,10 +1732,21 @@ namespace Auto7z_WPF
             var produced = _sevenZipService.CollectProducedFiles(archivePath);
             if (produced.Count == 0) return;
 
-            // 校验文件是「一次任务一份」，把这套产物全部列在里面。
-            // 分卷尤其明显：7 个卷各写一份只含一行的清单是没法用的，
-            // 校验工具需要的是「一份清单覆盖整套包」。清单路径取逻辑名（归档名 + 算法后缀），
-            // 而不是挂到某个分卷上，否则用户面对 7 个后缀各异的文件无从下手。
+            // **模型在这里切换：压缩结束之后，取消不再等于「这次任务没有产物」。**
+            //
+            // 校验清单是在**归档已经完全落地之后**才开始算的，用户此时取消，
+            // 取消的是「算校验值」这一步，不是「压缩」。早先这里把 produced
+            // （也就是整套分卷 / 整个归档）连同清单一起删掉，并把任务报成取消：
+            //
+            //   · 用户看到进度到 100% 之后点了一下取消，几分钟的压缩成果就此消失；
+            //   · 对 100 GB 级的任务，算校验值本身可能就要十几分钟到一小时，
+            //     在这个窗口里点取消的概率一点都不低；
+            //   · 而分卷被删掉一半（删到某个卷时失败）留下的是**成套但残缺**的残片，
+            //     比完全没有更糟 —— 那套包已经解不开了。
+            //
+            // 现在的语义：取消只中止「算清单」，清单文件按「未生成」处理并如实留痕；
+            // 归档产物一律保留，任务结论按「完成但校验值未生成」上报。
+            // 这既符合「产物已产出就不该被撤销」的方向，也避免了半套残留。
             HashAlgorithmInfo algorithm = ChecksumAlgorithm;
             string checksumPath = GetChecksumFilePath(archivePath, algorithm);
 
@@ -1770,10 +1785,24 @@ namespace Auto7z_WPF
             }
             catch (OperationCanceledException)
             {
-                CleanupProducedFiles(produced);
+                // **绝不删 produced。** 压缩已经完成、产物已经在盘上，取消只中止算摘要。
+                // 清掉这次没写完的清单（它是半截的，留着会被当成本次产物的校验文件），
+                // 然后如实告诉用户「包好了，但校验值没算完」。
                 DeleteQuietly(checksumPath);
-                _sevenZipService.CleanupUnfinished(outputDirectory);
-                FailFromCommand(null, report, cancelled: true);
+
+                _logService.WriteLog(
+                    EnumText.GetErrorText("Log_ChecksumCancelledArchived",
+                        "校验值计算被取消；压缩产物已完整保留，未生成校验清单：{0}", checksumPath),
+                    LogService.ErrorLevel.Warning);
+
+                // 不把任务判成失败：归档确实产出了，退出码仍应为 0 ——
+                // 用户取消的是一个附加步骤，不是压缩本身。
+                // 但控制台要留一句，避免脚本以为清单也生成了。
+                if (CurrentRunMode == RunMode.Console)
+                {
+                    WriteConsoleText(EnumText.GetErrorText("Log_ChecksumCancelledArchived",
+                        "校验值计算被取消；压缩产物已完整保留，未生成校验清单：{0}", checksumPath), true);
+                }
             }
             catch (Exception ex)
             {
@@ -1783,6 +1812,8 @@ namespace Auto7z_WPF
             }
         }
 
+        #endregion
+        #region 校验清单辅助
         /// <summary>
         /// 校验清单不完整时的收尾：写日志、必要时把「旧清单怎么了」也说清楚、并计入任务失败。
         ///
@@ -2066,6 +2097,8 @@ namespace Auto7z_WPF
             ExtractOne(report, archive);
         }
 
+        #endregion
+        #region 单项解压
         /// <summary>
         /// 解压单个归档。批量解压与单发解压共用这一段，避免两条路径悄悄分叉。
         /// </summary>
@@ -2240,6 +2273,8 @@ namespace Auto7z_WPF
             return true;
         }
 
+        #endregion
+        #region 密码采纳与记忆
         /// <summary>
         /// 把一个**已被验证通过**的解压密码写回配置。
         ///
@@ -2465,6 +2500,8 @@ namespace Auto7z_WPF
             return line;
         }
 
+        #endregion
+        #region 控制台与窗口取密码
         private static string ReadConsoleLine()
         {
             try

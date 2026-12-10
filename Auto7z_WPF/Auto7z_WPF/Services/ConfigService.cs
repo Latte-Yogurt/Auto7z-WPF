@@ -200,6 +200,8 @@ namespace Auto7z_WPF.Services
             }
         }
 
+        #endregion
+        #region 配置文档构建与原子写入
         /// <summary>
         /// 把解析失败的原配置改名留证（`Auto7z.json.broken-{时间戳}`）。
         ///

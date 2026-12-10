@@ -123,6 +123,8 @@ namespace Auto7z_WPF.Services
             StandardOutput.IndexOf("Wrong password", StringComparison.OrdinalIgnoreCase) >= 0
             || StandardError.IndexOf("Wrong password", StringComparison.OrdinalIgnoreCase) >= 0;
 
+    #endregion
+    #region 失败详情提取
         /// <summary>
         /// 按异常、关键错误行、原始输出的优先级提取失败原因，供界面直接展示。
         /// </summary>
@@ -202,6 +204,15 @@ namespace Auto7z_WPF.Services
 
         // -bsp1 让进度走 stdout 而不是原地重绘，解析才有稳定输入；-sccUTF-8 固定字符集，避免中文路径乱码。
         private const string CommonSwitches = "-bsp1 -sccUTF-8";
+
+        /// <summary>
+        /// 7-Zip 写分卷时的中间文件后缀：正在写的那一卷叫 <c>x.7z.001.tmp</c>。
+        ///
+        /// 实测（7-Zip ZS 26.05，<c>-v</c>）：写满一个卷就改名成正式名，
+        /// 再开下一个 <c>.tmp</c>。所以运行中的目录里同时存在
+        /// 「若干正式卷 + 一个 0 字节的 .tmp」；进程被强杀时那个 .tmp 会留下。
+        /// </summary>
+        private const string TempVolumeSuffix = ".tmp";
 
         public static bool SupportsEncryption(ArchiveFormat format)
         {
@@ -752,6 +763,8 @@ namespace Auto7z_WPF.Services
             }
         }
 
+        #endregion
+        #region 运行时开关与线程与字典参数
         private static void AppendRuntimeModeSwitches(StringBuilder sb, AppConfig config)
         {
             sb.AppendFormat(" -mmt{0}", GetThreadCount(config.RuntimeMode));
@@ -1463,6 +1476,8 @@ namespace Auto7z_WPF.Services
             return trimmed;
         }
 
+        #endregion
+        #region 路径与进程号安全工具
         /// <summary>
         /// <paramref name="candidate"/> 是否位于 <paramref name="root"/> **内部**（不含等于）。
         ///
@@ -1848,6 +1863,8 @@ namespace Auto7z_WPF.Services
             return false;
         }
 
+        #endregion
+        #region 产物收集与文件名净化
         public List<string> CollectProducedFiles(string archivePath)
         {
             var files = new List<string>();
@@ -1869,7 +1886,21 @@ namespace Auto7z_WPF.Services
                     {
                         // 只认纯数字后缀：归档名可能是别的文件名的前缀，不能让无关文件混进产物列表。
                         string suffix = f.Substring((Path.Combine(directory, prefix)).Length);
-                        if (suffix.Length > 0 && suffix.All(char.IsDigit)) files.Add(f);
+
+                        // **还要认 7-Zip 的写入中间名 `<卷号>.tmp`。**
+                        //
+                        // 实测（7-Zip ZS 26.05，-v 分卷）：正在写的那一卷叫
+                        // `x.7z.001.tmp`，写满一个就改名成 `x.7z.001` 并开下一个 `.tmp`。
+                        // 进程被强杀时，磁盘上留下的是「若干正式卷 + 一个 0 字节的 .tmp」。
+                        //
+                        // 早先这里只认纯数字，于是这个 `.tmp` 既不在产物清单里、
+                        // 也不会被当成产物清理 —— 崩溃残留目录里会永远留着一个
+                        // 含义不明的 `.001.tmp`，用户看到只会更困惑。
+                        string numberPart = suffix.EndsWith(TempVolumeSuffix, StringComparison.Ordinal)
+                            ? suffix.Substring(0, suffix.Length - TempVolumeSuffix.Length)
+                            : suffix;
+
+                        if (numberPart.Length > 0 && numberPart.All(char.IsDigit)) files.Add(f);
                     }
                 }
                 catch

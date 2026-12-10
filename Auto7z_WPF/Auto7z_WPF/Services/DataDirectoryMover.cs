@@ -1234,7 +1234,7 @@ namespace Auto7z_WPF.Services
             IntPtr templateFile);
 
         /// <summary>
-        /// 取一个路径当前的（卷序列号, 文件索引）。
+        /// 取一个路径当前的（卷序列号，文件索引）。
         ///
         /// 访问权限给 0（只要句柄），共享给足 Read|Write|Delete ——
         /// 这里只是**读身份**，不该因为别的程序正开着它就判断不了。

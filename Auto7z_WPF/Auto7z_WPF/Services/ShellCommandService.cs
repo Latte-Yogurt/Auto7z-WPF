@@ -274,6 +274,8 @@ namespace Auto7z_WPF.Services
             }
         }
 
+        #endregion
+        #region 开关形态与磁盘存在性判定
         /// <summary>
         /// 判断参数长得像开关：至少两个字符且以 - 或 / 开头。
         ///
