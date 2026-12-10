@@ -14,7 +14,7 @@ Windows 资源管理器右键菜单扩展。右键文件或文件夹时提供「
 Auto7zShell/
 ├── buildtool/
 │   ├── BuildTool.cpp      构建工具源码
-│   ├── buildtool.bat      编译构建工具用
+│   ├── buildtool.py       编译构建工具用
 │   └── buildtool.exe      构建工具
 ├── README.md              本文件
 ├── src/
@@ -32,13 +32,13 @@ Auto7zShell/
 ## 构建
 
 ```bat
-buildtool\buildtool.bat
+python buildtool\buildtool.py
 buildtool\buildtool.exe --vcvars "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 ```
 
 第一个用 `BuildTool.cpp` 编译构建工具本身，第二个构建组件。产物在 `build\Auto7zShell.dll`，要拷到主程序旁边 —— 组件按同目录找主程序。
 
-`buildtool.bat` 现在默认指向 Visual Studio 2022 Community 的 `vcvars64.bat`，该路径不存在时会依次回退到 2022 的 Enterprise / Professional / Build Tools；工具链装在别处时，按上面的样子用 `--vcvars` 传入真实路径，或者改掉 bat 里的 `VCVARS` 常量。
+`buildtool.py` 按顺序探测 Visual Studio 2022 的 `vcvars64.bat`：Community、Professional、Enterprise、BuildTools，最后是 `Program Files (x86)` 下的 BuildTools；工具链装在别处时，按上面的样子用 `--vcvars` 传入真实路径，或者改掉脚本里的 `VCVARS_CANDIDATES` 列表。
 
 组件的 `buildtool.exe` 支持 `--clean` 先清空 `build\` 目录再构建。
 
@@ -53,7 +53,9 @@ buildtool\buildtool.exe --vcvars "C:\Program Files\Microsoft Visual Studio\2022\
 
 `buildtool.exe` 是静态链接的，只依赖 `KERNEL32.dll` 与 `SHELL32.dll`，拷到任何 Windows 机器上都能跑。
 
-用 bat 而不是直接改构建步骤，是因为 bat 是明文脚本，谁都能改；编译成 exe 之后要改就得先看懂 C++。
+用脚本而不是直接改构建步骤，是因为脚本是明文，谁都能改；编译成 exe 之后要改就得先看懂 C++。
+
+脚本本身是 Python（`buildtool.py`）而不是 bat，原因是编码：cmd 按**本地代码页**读 bat，UTF-8 的中文注释会被解析错，只能存成 GBK —— 那又和仓库「UTF-8 无 BOM + LF」的约定打架，git 每次都要为它做特殊处理。Python 按 UTF-8 读源码，换行统一 LF，和 `testtools\` 下其它脚本一致。
 
 不过要说清楚 —— **exe 也不等于防篡改**。反编译工具照样能改。真要防篡改得做 **Authenticode 代码签名**，改了签名就失效。
 
@@ -62,14 +64,14 @@ buildtool\buildtool.exe --vcvars "C:\Program Files\Microsoft Visual Studio\2022\
 构建工具找不到 MSVC 工具链时，会打印下载步骤并**直接打开浏览器**：
 
 ```
-找不到 MSVC 的 x64 工具链
-需要 Visual Studio Build Tools 的 x64 工具链才能编译。
-下载地址:
-  https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022
-装的时候勾选「使用 C++ 的桌面开发」, 右边的工作负载选「MSVC 生成工具」,
-组件里保留「适用于 Windows 的 C++ MSVC 生成工具」与「Windows 11 SDK」。
+找不到 vcvars64.bat，编译不了 buildtool.exe。
+需要 Visual Studio 2022（Community/Professional/Enterprise）
+或 Build Tools，并且装了 x64 的 C++ 工具链。
+下载地址: https://visualstudio.microsoft.com/downloads/
+装的时候勾选「使用 C++ 的桌面开发」，组件里保留
+「适用于 Windows 的 C++ MSVC 生成工具」与「Windows 11 SDK」。
 装完重开命令行再跑一次就行。
-已经装在别的位置的话, 用 --vcvars 指定 vcvars64.bat。
+已经装在别的位置的话，把 VCVARS_CANDIDATES 里的路径改成实际的。
 正在打开下载页...
 ```
 
@@ -79,19 +81,19 @@ buildtool\buildtool.exe --vcvars "C:\Program Files\Microsoft Visual Studio\2022\
 - 右侧工作负载选「MSVC 生成工具」
 - 组件里保留「适用于 Windows 的 C++ MSVC 生成工具」与「Windows 11 SDK」
 
-工具链默认在几个常见位置找（按顺序）：VS 18 的 BuildTools、VS 2022 的 BuildTools / Community / Professional / Enterprise，每个都试 `Program Files (x86)` 与 `Program Files` 两个路径。装在别处就用 `--vcvars` 指定 `vcvars64.bat` 的完整路径。
-
-`buildtool.bat` 里的默认路径是 VS 2022 Community，缺失时会回退到 2022 的其它版本；装在别处就把那一行改掉，或者直接用 `--vcvars`。
+工具链默认在几个常见位置找（按顺序）：VS 2022 的 Community / Professional / Enterprise / BuildTools，最后是 `Program Files (x86)` 下的 BuildTools。装在别处就把 `buildtool.py` 里的 `VCVARS_CANDIDATES` 改掉，或者直接用 `--vcvars` 指定 `vcvars64.bat` 的完整路径。
 
 ### 构建工具内部做了什么
 
-三步放在**同一个 cmd 会话**里一次做完：
+组件这一步（`buildtool.exe`）把三步放在**同一个 cmd 会话**里一次做完：
 
 ```
 call vcvars64.bat && cl ... && rc ... && link ...
 ```
 
 之所以不把工具链的环境变量搬回自己的进程：那样要读 `set` 的输出、处理编码、还容易在变量名大小写上出岔子（`Path` 与 `PATH` 是同一项，删一次会把刚设好的也删掉）。让同一个 cmd 先跑 vcvars 再跑 cl 与 link，环境变量自然是对的。
+
+`buildtool.py` 编 `buildtool.exe` 时同理：`call vcvars64.bat && cl ...` 拼成一条 `cmd.exe /c` 的命令行，分两次调用的话，vcvars 设好的环境只活在它自己的会话里。
 
 构建失败时会把编译器的输出显示出来，不会只丢一句「构建失败」。
 
@@ -117,12 +119,14 @@ call vcvars64.bat && cl ... && rc ... && link ...
 | `ShellProtocol.h` | UTF-8 无 BOM | 同上 |
 | `ShellExtension.def` | ASCII | 链接器只认这个 |
 | **`ShellResource.rc`** | **UTF-8 无 BOM** | **靠 `rc /c 65001` 让 rc 按 UTF-8 读，中文菜单文字不乱码** |
-| `BuildTool.cpp` | UTF-8 无 BOM | 同上，`buildtool.bat` 编译它时也带 `/utf-8` |
-| `buildtool.bat` | ASCII | cmd 按本地代码页读，UTF-8 会解析出错 |
+| `BuildTool.cpp` | UTF-8 无 BOM | 同上，`buildtool.py` 编译它时也带 `/utf-8` |
+| `buildtool.py` | UTF-8 无 BOM | Python 源码，LF 换行；`/utf-8` 只作用于它编译的 C++，与之无关 |
 
 改 `ShellResource.rc` 时存成 **UTF-8 无 BOM**，靠构建命令里的 `/c 65001` 识别。
 
 改 `ShellExtension.cpp` / `BuildTool.cpp` 时反过来，存成 **UTF-8 无 BOM** —— 这两个文件靠编译器的 `/utf-8` 开关识别，带 BOM 也能编，但源码里的中文注释会依赖编译器版本的处理方式。
+
+`buildtool.py` 存成 **UTF-8 无 BOM + LF**：Python 3 按 UTF-8 读源码，LF 是仓库统一的换行，不需要任何额外约定。
 
 ## 组件接口
 
