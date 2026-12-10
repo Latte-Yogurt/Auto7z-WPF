@@ -145,7 +145,7 @@ python run_all_tests.py
 python run_all_tests.py                 # 构建 + 全跑 + 清理
 python run_all_tests.py --no-build      # 跳过构建（已有产物时）
 python run_all_tests.py --no-clean      # 跑完不清理（留现场排查）
-python run_all_tests.py --keep-temp     # 清临时目录但保留编译产物
+python run_all_tests.py --keep-temp     # 清临时目录与缓存，但保留编译产物
 python run_all_tests.py --only run_regress.py,run_system_test.py
 python run_all_tests.py --list          # 只列出会跑哪些套件
 ```
@@ -323,14 +323,20 @@ testtools/
 ├── cs_check.py            静态检查：命名类型一致性、文档标签、路径边界、空 catch
 ├── namecheck.py           命名风格一致性：字段/属性/方法/局部变量各自风格
 ├── regioncheck.py         region 结构：配对、嵌套 ≤1、跨度 ≤150 行
-├── behaviorcheck.py       行为约束断言（BC1–BC13）
+├── behaviorcheck.py       行为约束断言（BC1–BC18）
 ├── guardcheck.py          破坏性操作防护检查（safe_ops 规则还在不在、拦不拦得住）
 ├── shellreg_check.py      外壳扩展注册/注销契约：Approved 两边必须指向同一个键
 ├── renamecheck.py         改名残留：旧名必须清零、新名定义与引用一致
 ├── regress.py             主回归脚本（T01–T22，22 项）
 ├── cmdline_test.py        命令行测试（T1–T7）
 ├── cmd_real_test.py       真实 cmd 语义测试（C1–C4）
-├── check_reg.py           右键菜单注册状态检查
+├── check_reg.py           右键菜单注册状态检查（手工诊断，只打印）
+├── diff_reg.py            7-Zip 与 Auto7z 注册表结构对比（手工诊断，只打印）
+├── ack_negative_test.py   负向验证：接收方不回 ACK 时必须判失败
+├── raw_pipe_test.py       裸管道可行性实验（InOut + 长度前缀 + ACK）
+├── mutation_runner.py     通用变异夹具（需自备 patch.json，不进日常回归）
+├── replay_session_edits.py 灾后恢复：从 DSH 会话日志重放 edit/write 重建文件
+├── manual_tools_check.py  上面这些手工工具的串联入口（只验「还跑得起来」）
 ├── find_dead2.py          更全面的废键审查（含 C++ 导出函数）
 ├── tipcheck.py            提示文案质量：过长 / 空文案 / 真实换行 / 手工折行 / 标点风格
 ├── deadcode.py            死代码审查（零引用成员 / 只写不读状态 / 废词典键 / 死枚举 / 无人调用的工具）
@@ -472,10 +478,23 @@ Windows 的路径规范化会把它折叠掉，同一路径出现两种写法，
 ```powershell
 python clean_test_artifacts.py         # 预演：只列会删什么，不动手
 python clean_test_artifacts.py --yes   # 真删
-python clean_test_artifacts.py --yes --only temp    # 只清测试临时目录
-python clean_test_artifacts.py --yes --only build   # 只清编译产物
-python clean_test_artifacts.py --yes --only cache   # 只清缓存与生成文件
+python clean_test_artifacts.py --yes --only temp         # 只清测试临时目录
+python clean_test_artifacts.py --yes --only build        # 只清编译产物
+python clean_test_artifacts.py --yes --only cache        # 只清缓存与生成文件
+python clean_test_artifacts.py --yes --only temp,cache   # 多选：清临时目录+缓存
 ```
+
+`--only` 支持逗号分隔多选。拼错的取值会**直接报错退出**（不会被静默当成
+"别的类别"而漏清）—— 早先靠 argparse 的 `choices` 挡，改成多选后必须显式校验，
+否则 `--only temp,biuld` 会悄悄只清 temp，看起来就像"清理器删不掉产物"。
+
+**为什么"有时删不掉"**（三个真实原因，都已修）：
+
+| 现象 | 原因 | 修法 |
+|---|---|---|
+| `testtools\__pycache__` 残留 | 清理器自己 `import test_temp` 时，解释器当场往里写 `.pyc`，与自己抢 | `sys.dont_write_bytecode = True`（`clean_test_artifacts.py` 与 `run_all_tests.py` 都加） |
+| `--keep-temp` 跑完 `__pycache__` 必残留 | `--keep-temp` 只传 `--only temp`，缓存根本不在清理范围内 | 改传 `--only temp,cache` |
+| `bin\` / `obj\` / `Auto7zShell\build\` 偶尔删不掉 | 测试遗留的 `Auto7z.exe` / `Auto7zGUI.exe` 还活着，映像文件被占用（WinError 32）；`Auto7zShell.dll` 被 explorer 加载时同理 | 清理前先 `taskkill` 收掉遗留被测进程；失败时点名占用方并**递增退避重试** |
 
 删三类东西：
 
@@ -1010,7 +1029,7 @@ UTF-8 源文件里本不该出现这类字符。
 右键菜单能不能出来，取决于几件事，工具分别查。
 
 **`Auto7zShell.dll` 不在产物目录时，`run_system_test.py` 会自己构建并部署**（见 `ensure_shell_dll`）：
-先调 `buildtool.bat` 编出 `buildtool.exe`，再用它编组件（自动探测 VS 2022 的 `vcvars64.bat`），
+先调 `buildtool.py` 编出 `buildtool.exe`，再用它编组件（自动探测 VS 2022 的 `vcvars64.bat`），
 最后把 `Auto7zShell\build\Auto7zShell.dll` 拷到主程序旁边。
 
 这条能力是补上的，不是本来就有的。原先的写法是「找不到 DLL 就跳过」，
@@ -1075,7 +1094,8 @@ python check_reg.py
 | 静态检查（空 catch 必须写明原因） | `cs_check.py` | 命名/类型不一致、文档标签、路径边界、空 catch、**源文件编码**（⑤ 之后新增 ⑥：非 UTF-8 / 带 BOM / GBK 乱码特征 / 私用区字符，任一命中即失败。理由见「源文件编码」一节 —— 这里真出过事故）。**未说明**的空 catch 判失败；已说明的登记计数（会随代码增减，以报告里的 `REGISTERED: N` 为准） |
 | 命名风格一致 | `namecheck.py` | 字段/常量/属性/方法/局部变量各自的风格，**判失败** |
 | region 结构一致 | `regioncheck.py` | 配对、嵌套 ≤1、跨度 ≤150 行 |
-| 行为约束成立 | `behaviorcheck.py` | BC1–BC13，13 条关键行为断言 |
+| 手工诊断工具均可执行 | `manual_tools_check.py` | 把 `check_reg` / `diff_reg` / `ack_negative_test` / `raw_pipe_test` / `mutation_runner` / `replay_session_edits` 这 6 个**只能手工敲**的工具串起来跑一遍，**只验「还跑得起来」**（退出码在允许集合内、无未处理异常），**不在回归里复制它们各自的业务判据**。加这一项的理由：这些工具从未进入任何自动化，历史上出现过「19 个工具零引用，其中 4 个一调用就 NameError 崩溃」，坏了没人知道 |
+| 行为约束成立 | `behaviorcheck.py` | BC1–BC18，18 条关键行为断言（BC14–BC18 是 2.5.4 产物丢失路径的守卫） |
 | 破坏性操作防护完好 | `guardcheck.py` | `safe_ops.py` 的四条规则还在不在、拿真实危险输入实测拦不拦得住 |
 | 三语词典键集合一致 | `find_dead2.py` | 各语言键数相等且无「多出」的键 |
 | 残留目录归属校验 | `ownership_check.py` | 崩溃恢复的删除白名单：名字符合产物格式且带本次 `JobId` 标记的目录才允许清理；无标记、`JobId` 不匹配、标记是链接一律保留。夹具用的目录名必须符合 **`<源名>_<压缩文件\|解压文件>_<16 位 hash>`** —— 按「43 个字符」之类旧长度判据识别会在格式变更后静默匹配不到，从而报出一个并未赢得的通过 |

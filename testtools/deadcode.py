@@ -340,21 +340,82 @@ def dynamic_resource_keys(corpus):
 
 # ---------------------------------------------------------------- 测试工具
 
+#: 入口脚本自身：它们不「被调用」，而是发起调用的那一端。
+#: 把它们当成「无人调用」报出来是纯噪声，所以显式排除。
+TEST_ENTRYPOINTS = {
+    "run_all_tests.py", "run_regress.py", "run_system_test.py",
+    "run_cs_probes.py", "legacy_suites.py", "dualcheck.py", "run_bench.py",
+    "clean_test_artifacts.py", "test_temp.py",
+}
+
+#: 设计上就是「给人手工敲一遍」的诊断工具：只读、只打印、无断言。
+#: 它们没有自动化调用者是**预期状态**，不算死代码 —— 与 C# 探针里的
+#: killwait / ltfprobe / resultedge 同理（见 README「自动化做不到的部分」）。
+MANUAL_DIAGNOSTICS = {
+    "check_reg.py",       # 打印注册状态
+    "diff_reg.py",        # 7-Zip vs Auto7z 注册表对比
+    "ui_probe.ps1",       # UI Automation 读进度
+    "ui_feed_test.ps1",   # 拖拽入窗（接口级）
+    "raw_pipe_test.py",   # 裸管道可行性实验（只打印，不判失败）
+    "ack_negative_test.py",  # 不回 ACK 时判失败的负向验证
+    "mutation_runner.py",    # 通用变异夹具，需自备 patch.json，不进日常回归
+    "replay_session_edits.py",  # 灾后从会话日志重放补丁
+    "heuristic_probe.py",    # 启发式探测，由 legacy_suites 跑但仍算专项
+}
+
+
 def tool_usage(corpus):
-    cs_dir = WORKSPACE / "testtools" / "cs"
-    if not cs_dir.exists():
-        return []
-    tools = sorted(d.name for d in cs_dir.iterdir()
-                   if d.is_dir() and (d / (d.name + ".cs")).exists())
+    """统计「测试工具是否有人调用」。
 
-    scripts = {p: t for p, t in corpus.items()
-               if p.suffix in (".py", ".ps1") and "testtools" in str(p)}
+    覆盖两类，以前只查 C# 探针、把 testtools/*.py 整个漏掉了：
 
+      1. **C# 探针**（testtools/cs/<name>/<name>.cs）——有没有 .py/.ps1 提到它；
+      2. **Python 工具**（testtools/*.py）——有没有**别的** .py/.ps1 提到它。
+
+    判定口径（与 run_regress.t_dead_code 的 hard/soft 划分一致）：
+      - 入口脚本（TEST_ENTRYPOINTS）：不参与，它们本来就是发起端；
+      - 手工诊断工具（MANUAL_DIAGNOSTICS）：参与但**预期无调用者**，不算死代码，
+        在报告里单独标注「手工工具（预期无调用）」；
+      - 其余 .py：**无人提及**才算真候选。
+
+    注意：这里只做「文件名是否被提及」的文本级判断，属正则级、非语义级。
+    拿到候选仍须人工复核（§1.6 四条门槛），不得直接删。
+    """
     report = []
-    for tool in tools:
-        mentioned = [p.name for p, t in scripts.items()
-                     if re.search(r"(?<![\w])" + re.escape(tool) + r"(?![\w])", t)]
-        report.append((tool, mentioned))
+
+    # ---- 1. C# 探针 ----
+    cs_dir = WORKSPACE / "testtools" / "cs"
+    if cs_dir.exists():
+        probes = sorted(d.name for d in cs_dir.iterdir()
+                        if d.is_dir() and (d / (d.name + ".cs")).exists())
+        scripts = {p: t for p, t in corpus.items()
+                   if p.suffix in (".py", ".ps1") and "testtools" in str(p)}
+        for tool in probes:
+            mentioned = [p.name for p, t in scripts.items()
+                         if re.search(r"(?<![\w])" + re.escape(tool) + r"(?![\w])", t)]
+            report.append((tool, mentioned, "testtools/cs"))
+
+    # ---- 2. Python 工具（本次新增，补上原来的盲区）----
+    tt_dir = WORKSPACE / "testtools"
+    if tt_dir.exists():
+        all_scripts = {p: t for p, t in corpus.items()
+                       if p.suffix in (".py", ".ps1") and "testtools" in str(p)}
+        for p in sorted(tt_dir.glob("*.py")):
+            name = p.name
+            if name in TEST_ENTRYPOINTS:
+                continue
+            stem = p.stem
+            # 找「除自己之外」的脚本是否提到它（by 文件名 或 by import 的模块名）
+            mentioned = []
+            for q, qtext in all_scripts.items():
+                if q.name == name:
+                    continue
+                hit = re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", qtext)
+                if not hit:
+                    hit = re.search(r"(?m)^\s*(from|import)\s+" + re.escape(stem) + r"\b", qtext)
+                if hit:
+                    mentioned.append(q.name)
+            report.append((name, mentioned, "testtools"))
     return report
 
 
@@ -494,11 +555,14 @@ def main():
     print("-" * 74)
     print("六、测试工具调用情况")
     print("-" * 74)
-    for tool, mentioned in tool_usage(corpus):
+    for tool, mentioned, where in tool_usage(corpus):
         if mentioned:
-            print("  %-14s 被调用: %s" % (tool, ", ".join(sorted(mentioned)[:3])))
+            print("  %-30s 被调用: %s" % (tool, ", ".join(sorted(mentioned)[:3])))
+        elif tool in MANUAL_DIAGNOSTICS:
+            # 预期无自动化调用者：手工诊断工具与需要自备 patch 的夹具。
+            print("  %-30s 手工工具（预期无调用）" % tool)
         else:
-            emit("tool", tool, "testtools/cs", 0, "没有任何脚本调用")
+            emit("tool", tool, where, 0, "没有任何脚本调用")
 
     print("")
     print("=" * 74)

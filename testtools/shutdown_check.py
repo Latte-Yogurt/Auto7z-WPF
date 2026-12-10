@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
 from safe_ops import safe_rmtree
+from conout import decode_product_output
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
@@ -213,7 +214,7 @@ def main():
     src2.write_text("restart2", encoding="utf-8")
     rc2 = subprocess.run([EXE, "-z", str(src2)], env=env_b, cwd=work_b,
                          capture_output=True, timeout=120)
-    out2 = (rc2.stdout or b"").decode("utf-8", "replace")
+    out2 = decode_product_output(rc2.stdout)[0]
 
     archives = list(Path(work_b).rglob("*.7z"))
     check("立即重启后新实例正常完成任务", rc2.returncode == 0 and len(archives) >= 1,

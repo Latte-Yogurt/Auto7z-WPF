@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+from conout import decode_product_output
 
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
@@ -54,7 +55,7 @@ def run(args, cwd):
         p = subprocess.run([EXE] + args, capture_output=True, env=env, cwd=cwd, timeout=60)
     except subprocess.TimeoutExpired:
         return None, "(超时)", None
-    out = (p.stdout or b"").decode("utf-8", "replace") + (p.stderr or b"").decode("utf-8", "replace")
+    out = decode_product_output(p.stdout)[0] + decode_product_output(p.stderr)[0]
     return p.returncode, out, p
 
 

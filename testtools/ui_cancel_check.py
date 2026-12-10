@@ -26,6 +26,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+from conout import decode_product_output
 
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
@@ -223,8 +224,8 @@ def main():
     r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
                         "-File", ps_path, "-TargetPid", str(proc.pid)],
                        capture_output=True, timeout=90)
-    ps_out = ((r.stdout or b"").decode("utf-8", "replace") +
-              (r.stderr or b"").decode("utf-8", "replace")).strip()
+    ps_out = (decode_product_output(r.stdout)[0]
+              + decode_product_output(r.stderr)[0]).strip()
     print("UIAutomation: %s" % ps_out.replace("\n", " | "))
     clicked = "CLICKED" in ps_out
 

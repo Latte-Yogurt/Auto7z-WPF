@@ -1146,7 +1146,20 @@ def run():
         main()
     finally:
         guard.leave_chain(token)
-        cleanup()
+        # **必须是 TEMP.cleanup()，不是裸 cleanup()。**（2026-12-09 修复 T-03）
+        #
+        # 本模块没有名叫 cleanup 的全局函数 —— 清理临时产物的是
+        # SafeTemp 实例的 TEMP.cleanup() 方法（main() 末尾已经调过一次）。
+        # 早先这里写成裸 cleanup()，于是**每次运行结束都抛
+        # NameError: name 'cleanup' is not defined**。
+        #
+        # 更麻烦的是它被吞掉了：run_regress.py 只从 **stdout** 正则提取
+        # TOTAL ISSUES: (\d+) 判通过，而这个 NameError 走 **stderr**，
+        # 又被 errors="replace" 兜住 —— 结果是「测试结论全对但进程退出码恒为 1」，
+        # 一条永远红的退出码最后就没人看了。
+        #
+        # 这里再清一次是幂等的：目录已删时 cleanup() 返回「无需清理」。
+        TEMP.cleanup()
 
 
 if __name__ == "__main__":

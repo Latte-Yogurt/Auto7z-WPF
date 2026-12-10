@@ -43,6 +43,7 @@ PROJECT_APP = WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF" / "bin" / "Debug" / "Auto7
 # 串行守卫：本脚本会串行拉起 9 个测试脚本，期间必须独占临时目录。
 sys.path.insert(0, str(HERE))
 from run_lock import guard_test_run  # noqa: E402
+from conout import decode_product_output
 guard_test_run(Path(__file__).name)
 
 # 逐个脚本的执行方式。有些需要额外参数，有些输出格式不同。
@@ -172,7 +173,7 @@ def run_one(name, extra, pattern, build="Debug", support="none"):
     except subprocess.TimeoutExpired:
         return False, "超时（900 秒）"
 
-    out = (proc.stdout or b"").decode("utf-8", "replace")
+    out = decode_product_output(proc.stdout)[0]
     tail = out.strip().splitlines()[-1] if out.strip() else "(无输出)"
 
     # 崩溃检测：Python 异常栈比「退出码非 0」更明确

@@ -45,6 +45,7 @@ BUILDS = ("Debug", "Release")
 # 见下方 CHILD_ENV 与 _child_env()。
 sys.path.insert(0, str(HERE))
 from run_lock import guard_test_run  # noqa: E402
+from conout import decode_product_output
 guard_test_run(Path(__file__).name)
 
 
@@ -128,7 +129,7 @@ def run_suite(script, build, timeout):
                               timeout=timeout)
     except subprocess.TimeoutExpired:
         return False, "超时（%d 秒）" % timeout, ""
-    out = (proc.stdout or b"").decode("utf-8", "replace")
+    out = decode_product_output(proc.stdout)[0]
     return proc.returncode == 0, out, out
 
 
@@ -206,7 +207,7 @@ def main():
                               cwd=str(WORKSPACE), env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               timeout=3600)
-        out = (proc.stdout or b"").decode("utf-8", "replace")
+        out = decode_product_output(proc.stdout)[0]
         m = re.search(r"共 (\d+) 项，通过 (\d+)，失败 (\d+)", out)
         total += 1
         if proc.returncode == 0 and m and m.group(3) == "0":

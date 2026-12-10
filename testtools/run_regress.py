@@ -76,7 +76,7 @@ class Result:
     #
     # 注意 t_mover_safety 里的 22 个专项检查器**合并成 1 项**计入
     # （它按「整组是否全绿」给一个结论），所以不是 +22。
-    EXPECTED = 58
+    EXPECTED = 59
 
     def __init__(self):
         self.items = []
@@ -110,12 +110,21 @@ class Result:
             print("  [%s] %-34s %s" % ("通过" if ok else "失败", name, detail))
 
 
-def run(cmd, encoding="gbk", **kw):
+def run(cmd, encoding="utf-8", **kw):
     """跑一个命令并收回输出。
 
-    encoding 要按被测程序实际用的代码页来定：
-    Auto7z 往控制台写的是 GBK（跟控制台代码页一致），
-    而 cs_check.py / find_dead2.py 这些 python 工具输出的是 UTF-8。
+    **encoding 的默认值是 utf-8，不是 gbk。**（2026-12-09 修复 T-01）
+
+    这个函数有两类被调对象，编码不同：
+      · **python 脚本**（cs_check.py / reskeycheck.py / cmdcontract_check.py …）
+        输出 UTF-8 —— 这是绝大多数调用点；
+      · **产品** Auto7z.exe 往控制台写的是 GBK（跟控制台代码页一致）——
+        这类调用点必须显式传 `encoding="gbk"`。
+
+    早先默认值是 gbk，而 28 个调用点里只有 13 个显式写了 utf-8，
+    其余 15 个吃默认值 —— 于是那些 python 工具的中文输出被按 GBK 解码，
+    得到「鍛戒护琛屽弬鏁」这类乱码，errors="replace" 又把坏字节替换成替代符，
+    中文断言全部失败。表现是「同一个脚本单独跑 15/15 通过、在回归里 7 项不符合」。
     """
     # 统一带上数据目录改道变量：子测试脚本与产品都会继承到，
     # 漏传一次产品就会写进用户真实的数据目录。
@@ -315,11 +324,11 @@ def ensure_shell_dll(app):
     product = shell_dir / "build" / "Auto7zShell.dll"
 
     if not buildtool.exists():
-        bat = shell_dir / "buildtool" / "buildtool.bat"
-        if not bat.exists():
-            return None, "缺少 buildtool.bat，无法构建"
+        script = shell_dir / "buildtool" / "buildtool.py"
+        if not script.exists():
+            return None, "缺少 buildtool.py，无法构建"
         print("  现编 buildtool.exe ...")
-        r = subprocess.run(["cmd", "/c", str(bat)], cwd=str(bat.parent),
+        r = subprocess.run([sys.executable, str(script)], cwd=str(script.parent),
                            capture_output=True)
         if not buildtool.exists():
             return None, "buildtool.exe 编译失败（退出码 %d）" % r.returncode
@@ -885,6 +894,30 @@ def t_dead_code(res, app):
     return out
 
 
+def t_manual_tools(res, app):
+    """手工诊断工具的串联检查。
+
+    `testtools/` 里有一批工具设计上就是给人手工敲的（打印注册状态、对比注册表、
+    测管道可行性……），从来没有进入任何自动化。后果是：它们坏了没人知道 ——
+    历史上就出现过「19 个测试工具零引用，其中 4 个一调用就 NameError 崩溃」。
+
+    本项**只验「还跑得起来」**：退出码在允许集合内、且没有未处理异常。
+    **不**在这里复制它们各自的业务判据 —— 那会让两边漂移
+    （与 deadcode.py 只查 cs/ 目录而漏掉全部 .py 属同一类错误）。
+
+    判失败的门槛因此很低，但正是这一层能抓住"工具自己烂掉"。
+    """
+    print("")
+    print("=== 手工诊断工具可执行性 ===")
+    r = run([sys.executable, str(HERE / "manual_tools_check.py")],
+            encoding="utf-8")
+    out = (r.stdout or "") + (r.stderr or "")
+    ok = r.returncode == 0 and "全部工具可正常执行" in out
+    m = re.search(r"汇总: (\d+) 项，通过 (\d+)，失败 (\d+)", out)
+    detail = m.group(0) if m else out.strip()[-120:]
+    res.add("手工诊断工具均可执行", ok, detail)
+
+
 def t_shellreg(res, app):
     """外壳扩展注册/注销的注册表契约（B02 的回归保护）。
 
@@ -1124,6 +1157,7 @@ def main():
         t_tip_text(res, app)
         t_dead_code(res, app)
         t_shellreg(res, app)
+        t_manual_tools(res, app)
         t_rename(res, app)
         t_guardprobe(res, app)
         t_resultprobe(res, app)

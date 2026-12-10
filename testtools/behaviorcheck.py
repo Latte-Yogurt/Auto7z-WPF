@@ -132,6 +132,25 @@ CHECKS = [
     ("BC15", "D31", "portable 探针切换后必须核对数据目录没有落到真实位置",
      str(HERE / "cs" / "portable" / "portable.cs"),
      "CheckNotRealData(dataDir, realData,"),
+
+    # BC17/BC18 护的是 2.5.4 修掉的两条产物丢失路径。
+    #
+    # 为什么用「源码约束」而不是纯行为测试：
+    # 缺陷二（算校验值时取消会删掉已完成归档）在行为上极难稳定复现 ——
+    # 1 GB 的 SHA-256 只要约 1 秒，GUI 轮询 + UIAutomation 点击本身就要几百毫秒，
+    # 很容易落在算摘要**之后**，此时旧代码的删除分支根本不执行，
+    # 于是「旧代码也判绿」（反向验证连查三轮才发现测试测错了对象）。
+    # 而这条缺陷的语义其实非常窄：取消分支里**不许出现删产物的调用**。
+    # 用一条反向断言把它钉死，比任何时序竞赛都可靠。
+    ("BC17", "D32", "算校验值被取消时不许删除已完成的归档（只能删清单）",
+     "ViewModel/Auto7zViewModel.cs",
+     "!CleanupProducedFiles(produced);\n                DeleteQuietly(checksumPath);"),
+
+    # BC18：兜底定时器只许在 worker 已退出时结束等待。
+    # 原实现是「到点无条件放开 frame」，把正常的长任务当故障处理掉了。
+    ("BC18", "D32", "外壳菜单兜底定时器必须只在 worker 已退出时才结束等待",
+     "Services/ShellMenuTaskRunner.cs",
+     "if (worker.IsAlive) return;"),
 ]
 
 

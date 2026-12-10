@@ -34,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
 from safe_ops import safe_rmtree
+from conout import decode_product_output
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
@@ -160,7 +161,7 @@ def main():
 
     rc2 = subprocess.run([EXE, "-z", str(src_dir)], env=env2, cwd=work2,
                          capture_output=True, timeout=180)
-    out2 = (rc2.stdout or b"").decode("utf-8", "replace")
+    out2 = decode_product_output(rc2.stdout)[0]
     # 归档不应出现在 out 里（会被自吞）；若产品改道，会落在 src 的父目录
     inside_archives = list(inside_out.rglob("*.7z"))
     all_archives = list(Path(work2).rglob("*.7z"))

@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
 from safe_ops import safe_rmtree
+from conout import decode_product_output
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
@@ -74,7 +75,7 @@ def prep(tag, **over):
 def run(args, env, cwd, timeout=180):
     try:
         p = subprocess.run([EXE] + args, capture_output=True, env=env, cwd=cwd, timeout=timeout)
-        return p.returncode, ((p.stdout or b"") + (p.stderr or b"")).decode("utf-8", "replace")
+        return p.returncode, decode_product_output((p.stdout or b"") + (p.stderr or b""))[0]
     except subprocess.TimeoutExpired:
         return None, "(超时)"
 
@@ -109,28 +110,74 @@ def main():
     # 用 .NET 的 FileShare.None 独占该文件 —— 这是实测**确实**能让 7-Zip 报
     # exit=1 的方式。先前用 msvcrt.locking 锁不住（7z 仍能读），
     # 于是「部分成功」场景根本没被触发，测试误判成产品没报部分成功。
+    # **让 PowerShell 只负责持锁，不要再由它去调产品并拼接输出。**
+    # （2026-12-09 修复：编码链路 + 退出码判据）
+    #
+    # 早先 ps1 里写的是 `& $Exe -z $A $B 2>&1 | Out-String`，有两个问题：
+    #   1. PowerShell 5.1 的 Out-String 输出走**控制台代码页**（实测 936），
+    #      而这里用 encoding="utf-8" 解码 → 「未完全成功」这种中文提示全丢，
+    #      于是「界面明确标为部分成功」这一项必然判红；
+    #   2. 退出码要靠解析 `RC=<n>` 文本才拿得到，多一层易错环节。
+    #
+    # 现在：ps1 只打开独占句柄并保持到我们放行为止；
+    # 产品由 Python 直接调（T-02 已给它补上 stdin=DEVNULL），
+    # 拿到的是原始字节 → 交给 conout 自适应解码；退出码直接用 returncode。
     lock_ps = os.path.join(w2, "_lock.ps1")
+    release_flag = os.path.join(w2, "_release.flag")
     open(lock_ps, "w", encoding="utf-8").write(
-        'param([string]$Lock, [string]$Exe, [string]$A, [string]$B)\n'
+        'param([string]$Lock, [string]$ReleaseFlag)\n'
         '$ErrorActionPreference = "Stop"\n'
         '$fs = [System.IO.File]::Open($Lock, [System.IO.FileMode]::Open,\n'
         '    [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)\n'
         'try {\n'
-        '    $out = & $Exe -z $A $B 2>&1 | Out-String\n'
-        '    Write-Output "===BEGIN==="\n'
-        '    Write-Output $out\n'
-        '    Write-Output "===END==="\n'
-        '    Write-Output ("RC=" + $LASTEXITCODE)\n'
+        '    while (-not (Test-Path $ReleaseFlag)) { Start-Sleep -Milliseconds 100 }\n'
         '} finally { $fs.Close() }\n')
 
-    proc = subprocess.run(
+    # **stdin 必须显式关掉。**（2026-12-09 修复 T-02）
+    #
+    # 这里给产品传了**两个**文件（ok_file 与 locked），产品的设计是弹一句
+    # 「检测到多个文件，是否合并为单个压缩包？(Y/N)」并等键盘输入。
+    # capture_output=True 只重定向 stdout/stderr，**不碰 stdin** ——
+    # 于是子进程继承父进程的 stdin，一旦不是交互式终端就永久阻塞，
+    # 实测在回归里卡了 7 分钟，直到外部强杀才继续（而强杀又让退出码变成 -1，
+    # 把这一项判成失败，掩盖了真正的问题）。
+    #
+    # 关掉 stdin 后，产品的 ReadLine 立即读到 EOF，按「不合并」继续，
+    # 正好是我们想测的「部分成功」路径。
+    locker = subprocess.Popen(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-         "-File", lock_ps, locked, EXE, ok_file, locked],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env=env2, cwd=w2, timeout=300)
-    out2 = (proc.stdout or "") + (proc.stderr or "")
-    m = [l.strip() for l in out2.splitlines() if l.strip().startswith("RC=")]
-    rc2 = int(m[-1].split("=", 1)[1]) if m else None
+         "-File", lock_ps, locked, release_flag],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, cwd=w2)
+    try:
+        # 等持锁的 ps1 真正打开句柄（最多 10 秒）
+        import time as _time
+        for _ in range(100):
+            if locker.poll() is not None:
+                break
+            _time.sleep(0.1)
+            # 句柄一旦打开，产品读该文件就会失败 —— 用一个短探测确认
+            try:
+                with open(locked, "rb"):
+                    pass
+            except OSError:
+                break
+        proc = subprocess.run(
+            [EXE, "-z", ok_file, locked],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            env=env2, cwd=w2, timeout=300)
+    finally:
+        try:
+            open(release_flag, "w").close()
+        except OSError:
+            pass
+        try:
+            locker.wait(timeout=10)
+        except Exception:
+            locker.kill()
+    out2 = decode_product_output((proc.stdout or b"") + (proc.stderr or b""))[0]
+    rc2 = proc.returncode
 
     has_partial_line = "未完全成功" in out2 or "部分文件被跳过" in out2
     check("退出码 1（README 契约）", rc2 == 1, "rc=%s" % rc2)

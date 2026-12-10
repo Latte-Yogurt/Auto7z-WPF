@@ -25,6 +25,7 @@
 import os
 import re
 import sys
+from conout import decode_product_output
 
 __all__ = [
     "COMPRESS_TAG", "EXTRACT_TAG", "HASH_TOKEN_LENGTH", "MAX_FOLDER_NAME_LENGTH",
@@ -167,7 +168,7 @@ def _parse_language_tags():
             raw = open(p, "rb").read()
             if raw.startswith(b"\xef\xbb\xbf"):
                 raw = raw[3:]
-            txt = raw.decode("utf-8", "replace")
+            txt = decode_product_output(raw)[0]
             for key in ("FolderTag_Compress", "FolderTag_Extract"):
                 m = re.search(r'x:Key\s*=\s*"' + key + r'"\s*>(.*?)</',
                               txt, re.S)

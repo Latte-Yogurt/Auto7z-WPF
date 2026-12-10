@@ -1,4 +1,4 @@
-﻿param(
+param(
   [Parameter(Mandatory=$true)][ValidateSet('shellmenu','gui')][string]$Scenario,
   [string]$App,
   [int]$HoldSeconds = 6

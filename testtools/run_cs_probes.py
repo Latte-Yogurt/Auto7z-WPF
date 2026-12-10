@@ -340,6 +340,18 @@ def main():
         else:
             r.status, r.detail = judge(text, code)
 
+    # 分卷产物清单必须包含 7-Zip 正在写的 `<卷号>.tmp`。
+    # 漏掉它的后果很具体：崩溃残留目录里会永远留着一个含义不明的文件，
+    # 而且它不在校验清单里 —— 用户拿清单核对时永远对不上。
+    r = add("volumetmp", "分卷产物清单包含 7-Zip 的写入中间名 <卷号>.tmp")
+    if ensure_tool(r):
+        code, text = run(tool("volumetmp"), [app])
+        r.raw, r.code = text, code
+        if is_release_skip(code, text):
+            r.status, r.detail = "跳过", "Release 构建无测试钩子"
+        else:
+            r.status, r.detail = judge(text, code)
+
     r = add("batchprog", "批量进度不跨任务残留（GUI/命令行两条入口一致）")
     if ensure_tool(r):
         code, text = run(tool("batchprog"), [app, work])

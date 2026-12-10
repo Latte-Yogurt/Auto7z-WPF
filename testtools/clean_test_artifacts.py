@@ -26,16 +26,18 @@ r"""测试残留清理器：**只能在全部测试跑完之后**调用。
 ## 删什么
 
 1. **测试临时目录** —— `%LOCALAPPDATA%\Temp\Auto7z-WPF_Test_temp\` 整棵，
-   以及散落在 `%TEMP%` 根层、本该归它管的旧目录（`Auto7zTest*`、`ackneg*`）。
+   以及散落在 `%TEMP%` 根层、本该归它管的旧目录（`Auto7zTest*`、`ackneg*`、
+   `rawpipe*`）。
    位置口径由 `test_temp.py` 决定，本模块不另算一套。
 2. **编译产物** —— 只删这四处，不多不少：
      Auto7z_WPF\Auto7z_WPF\bin\
      Auto7z_WPF\Auto7z_WPF\obj\
      Auto7z_WPF\Auto7z_WPF\objgui\
      Auto7zShell\build\
-3. **缓存与测试写进源码树的生成文件**（`--only cache`）：
+3. **缓存与测试写进源码树的生成文件**：
      testtools\__pycache__\                  Python 字节码缓存，import 自动生成
      testtools\uifreeze_baseline.json        uifreeze_check.py 首次运行写入的基线
+     Auto7z_WPF\Auto7z_WPF\*_wpftmp.csproj   MSBuild 的 WPF 标记编译残留
 
 ## 不删什么（硬约束）
 
@@ -43,8 +45,10 @@ r"""测试残留清理器：**只能在全部测试跑完之后**调用。
   `.rc` / `.def` / `.resx` 等一律不删。删编译产物目录时如果**发现里面混着
   源码**（说明路径搞错了），立刻整目录放弃，并在报告里点名。
 - `Auto7zShell\src\` —— 那是 C++ 源码，不是产物。`Auto7zShell\build\` 才是产物。
-- `testtools\` 下的任何东西 —— 包括 `__pycache__`，那是测试资产的一部分，
-  不属于"程序的编译产物"。
+- `testtools\` 下的**源码与脚本**（`*.py` / `*.ps1` / `*.md` / `*.json` 配置等）
+  一律不删。但 `testtools\__pycache__\` 例外 —— 它是 Python 解释器生成的
+  字节码缓存，**不是测试资产，是生成物**，由 `--only cache` 负责删除
+  （早先这里写成"包括 __pycache__ 都不删"，与 CACHE_DIRS 的声明自相矛盾）。
 - 项目外的任何路径。
 
 ## 安全设计
@@ -53,9 +57,14 @@ r"""测试残留清理器：**只能在全部测试跑完之后**调用。
   之一，且规范化后仍在项目根之下（防 `..` 穿越、防符号链接逃逸）。
 - 删临时目录用 `test_temp._assert_managed()`：目标名必须是受控根名。
 - 默认 **dry-run**（只列不删）。真删要显式 `--yes`。
-- 有文件被占用时重试 3 次，仍失败就如实报告"未清干净"，不假装成功。
+- 有文件被占用时**递增退避重试 3 次**（0.4 / 1.0 / 1.6 秒），仍失败就如实
+  报告"未清干净"，并**点名可能的占用方**（Auto7z.exe / VBCSCompiler / explorer）。
+  早先只写"文件被占用？"，重跑同一条命令永远救不回来。
 - 跑完把结果写一份 `clean-report.json` 到工作区外（`%TEMP%` 的父层），
   便于事后核对；写不进去也不影响清理本身。
+- **本进程不写字节码**（`sys.dont_write_bytecode = True`）：否则 `import
+  test_temp` 会当场在 `testtools\__pycache__\` 里造出一个新 `.pyc`，
+  自己和自己抢 —— 这是"删不掉 `__pycache__`"的头号原因。
 
 ## 用法
 
@@ -65,9 +74,10 @@ r"""测试残留清理器：**只能在全部测试跑完之后**调用。
     # 真删（测试全部结束后）
     python clean_test_artifacts.py --yes
 
-    # 只清测试临时目录 / 只清编译产物
+    # 只清某一类；可逗号分隔多选（temp / build / cache）
     python clean_test_artifacts.py --yes --only temp
     python clean_test_artifacts.py --yes --only build
+    python clean_test_artifacts.py --yes --only temp,cache
 
     # 机器可读
     python clean_test_artifacts.py --json
@@ -83,6 +93,18 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+# **必须在 import 任何本目录模块之前关掉字节码写入。**
+#
+# 这是"清理器删不掉 `testtools\__pycache__`"的头号原因，而且是自伤：
+# 本脚本 `import test_temp` 的那一刻，解释器就会往
+# `testtools\__pycache__\` 里写 `test_temp.cpython-3xx.pyc` —— 于是
+# 「删之前它刚好被自己又建了一次」。多数时候后续 rmtree 还能把整个目录
+# 带走，看起来是成功的；但只要本进程之后再 import 一个 testtools 模块
+# （或另一个测试进程同时在跑），目录就会重新出现，表现为"有时删不掉"。
+#
+# 关掉之后，本进程不再贡献任何 .pyc；已经存在的旧 .pyc 照常会被删除。
+sys.dont_write_bytecode = True
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent
@@ -111,6 +133,9 @@ BUILD_DIRS = [
     "Auto7z_WPF/Auto7z_WPF/objgui",
     "Auto7zShell/build",
 ]
+
+#: `--only` 的合法取值。三类互不包含，缺省=全部。
+VALID_ONLY = ("temp", "build", "cache")
 
 #: 允许删除的 Python 字节码缓存目录（相对项目根）。任何 .py 被 import 就会生成，
 #: 删掉不影响功能，下次 import 会重建。
@@ -243,12 +268,26 @@ def dir_stat(root: Path):
 # ---------------------------------------------------------------------------
 
 def plan(only=None):
-    """收集所有待删目标。不执行任何删除。"""
-    items = []
+    """收集所有待删目标。不执行任何删除。
 
-    want_temp = only in (None, "temp")
-    want_build = only in (None, "build")
-    want_cache = only in (None, "cache")
+    `only` 接受**单个类别名**（兼容旧用法）或**类别名集合/逗号串**。
+    支持多选是为了 `run_all_tests.py --keep-temp`：它要"清临时目录但保留
+    编译产物"，而缓存（`__pycache__`）不属于编译产物，也该一起清掉 ——
+    早先 `--only temp` 只清 temp，于是 `--keep-temp` 跑完 `__pycache__`
+    永远留下，看起来就像"清理器不会删 __pycache__"。
+    """
+    if only is None:
+        wants = {"temp", "build", "cache"}
+    elif isinstance(only, str):
+        wants = {s.strip() for s in only.split(",") if s.strip()}
+    else:
+        wants = set(only)
+
+    want_temp = "temp" in wants
+    want_build = "build" in wants
+    want_cache = "cache" in wants
+
+    items = []
 
     if want_temp:
         root = test_temp_root()
@@ -532,8 +571,38 @@ def safe_rmtree(target: Path, kind: str, retries=3):
             last = e
             # 第一次失败后很可能还有新出现的只读项，再清一次
             _clear_readonly(target)
-            time.sleep(0.4)
-    return False, "没能删干净（文件被占用？）: %s" % last
+            time.sleep(0.4 + 0.6 * attempt)   # 0.4 / 1.0 / 1.6 秒，给占用方时间退出
+    return False, "没能删干净：%s%s" % (last, _lock_hint(last))
+
+
+#: OSError 里代表"被别的进程占着"的 Windows 错误码。
+#: 32  = ERROR_SHARING_VIOLATION（文件被打开且不允许删除共享）
+#: 33  = ERROR_LOCK_VIOLATION（文件区域被锁）
+#: 5   = ERROR_ACCESS_DENIED（多数是目录里还有打开着的文件/映射）
+LOCKED_WINERRORS = {5, 32, 33}
+
+
+def _lock_hint(err):
+    """被占用时给出**具体该关谁**的提示，而不是只说"文件被占用？"。
+
+    这几个目录的占用方是固定的，实测过的有：
+      - `bin\\` / `obj\\`：跑着的 `Auto7z.exe` / `Auto7zGUI.exe`，或测试留下的
+        进程；也可能是 `VBCSCompiler.exe`（Roslyn 编译服务器，MSBuild 结束后
+        会继续驻留约 10 分钟）握着 `obj\\` 里的引用。
+      - `Auto7zShell\\build\\`：`explorer.exe` 加载了 `Auto7zShell.dll`
+        时该 DLL 不可删（外壳扩展被 explorer 映射进地址空间就不会卸载）。
+    只说"被占用"会让人反复重跑同一条命令；点名占用方才救得回来。
+    """
+    code = getattr(err, "winerror", None)
+    if code is None:
+        code = getattr(err, "errno", None)
+    if code not in LOCKED_WINERRORS:
+        return ""
+    return ("\n           占用方多半是：Auto7z.exe / Auto7zGUI.exe（跑着的被测程序）、"
+            "VBCSCompiler.exe（Roslyn 编译服务器，MSBuild 退出后仍驻留）、"
+            "explorer.exe（加载了 Auto7zShell.dll）。\n"
+            "           关掉它们再重跑；`Auto7zShell\\build` 被 explorer 占用时"
+            "需要重启 explorer（或注销后重登）。")
 
 
 def safe_unlink(target: Path, kind: str) -> tuple:
@@ -669,12 +738,24 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         description="清理测试临时目录与编译产物（默认预演；必须在测试全部结束后调用）")
     ap.add_argument("--yes", action="store_true", help="真的删除")
-    ap.add_argument("--only", choices=["temp", "build", "cache"], default=None,
-                    help="只清测试临时目录 / 只清编译产物 / 只清缓存与生成文件")
+    ap.add_argument("--only", default=None,
+                    help="只清指定类别，可逗号分隔多选：temp / build / cache "
+                         "（缺省=全部三类）")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出")
     ap.add_argument("--force", action="store_true",
                     help="无视锁强制清理（仅在确认测试进程已死时使用）")
     a = ap.parse_args(argv)
+
+    # `--only` 的拼写错误必须立刻报错。早先是 argparse 的 choices 挡住的；
+    # 改成支持多选后如果不显式校验，`--only temp,biuld` 会静默变成"只清 temp"，
+    # 用户以为产物清了、其实没清 —— 那正是"有时删不掉"的伪装形态。
+    if a.only is not None:
+        given = [s.strip() for s in a.only.split(",") if s.strip()]
+        unknown = [s for s in given if s not in VALID_ONLY]
+        if not given or unknown:
+            ap.error("--only 取值无效: %s（可选 %s，逗号分隔）"
+                     % (", ".join(unknown) or "<空>", " / ".join(VALID_ONLY)))
+        a.only = ",".join(given)
 
     if not a.yes:
         # 预演不取锁：只是想看看会删什么，不应该挡住正在跑的测试。

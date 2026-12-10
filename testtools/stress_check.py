@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
 from safe_ops import safe_rmtree
+from conout import decode_product_output
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
@@ -71,7 +72,7 @@ def prep(tag):
 def run(args, env, cwd, timeout=120):
     try:
         p = subprocess.run([EXE] + args, capture_output=True, env=env, cwd=cwd, timeout=timeout)
-        out = ((p.stdout or b"") + (p.stderr or b"")).decode("utf-8", "replace")
+        out = decode_product_output((p.stdout or b"") + (p.stderr or b""))[0]
         return p.returncode, out
     except subprocess.TimeoutExpired:
         return None, "(超时)"
@@ -168,7 +169,7 @@ def main():
         except subprocess.TimeoutExpired:
             p.kill()
             out, _ = p.communicate()
-        text = (out or b"").decode("utf-8", "replace")
+        text = decode_product_output(out or b"")[0]
         if crashed(p.returncode, text):
             crash_c.append((i, p.returncode, text[:200]))
 

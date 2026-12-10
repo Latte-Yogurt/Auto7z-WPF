@@ -338,7 +338,7 @@ def ensure_shell_dll(app):
     完整链路）长期没有真正被执行过 —— 外壳扩展明明就在工程里，构建它只需要
     一条 buildtool 命令，跳过反而让回归出现了盲区。
 
-    构建链：buildtool.bat 编出 buildtool.exe，buildtool.exe 再编组件。
+    构建链：buildtool.py 编出 buildtool.exe，buildtool.exe 再编组件。
     产物在 Auto7zShell\\build\\Auto7zShell.dll，要拷到主程序旁边（组件按同目录找主程序）。
     """
     dll = app.parent / "Auto7zShell.dll"
@@ -351,11 +351,11 @@ def ensure_shell_dll(app):
     product = shell_dir / "build" / "Auto7zShell.dll"
 
     if not buildtool.exists():
-        bat = shell_dir / "buildtool" / "buildtool.bat"
-        if not bat.exists():
-            return None, "缺少 buildtool.bat，无法构建"
+        script = shell_dir / "buildtool" / "buildtool.py"
+        if not script.exists():
+            return None, "缺少 buildtool.py，无法构建"
         print("  现编 buildtool.exe ...")
-        r = subprocess.run(["cmd", "/c", str(bat)], cwd=str(bat.parent),
+        r = subprocess.run([sys.executable, str(script)], cwd=str(script.parent),
                            capture_output=True)
         if not buildtool.exists():
             return None, "buildtool.exe 编译失败（退出码 %d）" % r.returncode

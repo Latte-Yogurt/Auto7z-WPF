@@ -77,9 +77,21 @@ def main():
             allok = False
             print("  [缺失] %s 少了 %d 个: %s" % (lang, len(miss), ", ".join(miss[:8])))
         if extra:
+            # **多余也必须判失败。**（2026-12-09 修复 T-05）
+            #
+            # 早先这里只打印、不置 allok=False，于是三语键数 186/187/187 时
+            # 输出「[多余] zh-TW 多了 1 个: AutoModeButton」之后**仍然打印
+            # 『三语键集合完全一致 ✓』并 exit 0** —— 检测逻辑发现了差异，
+            # 判定语句却没把它当失败。这正是「一条永远判绿的断言，价值等于零」。
+            #
+            # 这是被 §6.2 的变异测试 M4 抓出来的：删掉 zh-CN 的 AutoModeButton 后，
+            # 本检查器明明报出了差异，却仍判绿。
+            allok = False
             print("  [多余] %s 多了 %d 个: %s" % (lang, len(extra), ", ".join(extra[:8])))
     if allok:
         print("  三语键集合完全一致 ✓")
+    else:
+        print("  三语键集合**不一致** ✗")
 
     # ---- B. 代码引用的键是否存在 ----
     used = set()
