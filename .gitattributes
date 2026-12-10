@@ -1,2 +1,14 @@
 # 指示 Linguist 不要检测 Python 文件，因为程序主体是 C# 而非 Python
 *.py linguist-detectable=false
+
+# 批处理必须保住 CRLF。
+#
+# cmd.exe 处理 LF-only 的 .bat 时，多行 `^` 续行会断 —— 命令被拆成一堆孤立词
+# 逐个当命令执行，表现是满屏「'xx' 不是内部或外部命令」，而真正的原因（换行）
+# 完全看不出来。这个仓库曾经就有一个 buildtool.bat 这样静默坏掉（退出码 1、
+# 不产出 exe），当时被误判成编码问题。
+#
+# 现在仓库里已经没有 .bat 了（构建脚本改成了 buildtool.py，Python 接受 LF），
+# 这条规则是防御性的：万一将来再引入批处理，git 不会把它 LF 化。
+*.bat text eol=crlf
+*.cmd text eol=crlf
