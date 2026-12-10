@@ -112,13 +112,13 @@ The solution contains two projects, so this produces **both** `bin\<Configuratio
 The shell extension, in two steps — the first builds the build tool itself, the second builds the component with it:
 
 ```bat
-Auto7zShell\buildtool\buildtool.bat
+python Auto7zShell\buildtool\buildtool.py
 Auto7zShell\buildtool\buildtool.exe --vcvars "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 ```
 
-`buildtool.bat` compiles `buildtool.exe` from `BuildTool.cpp`; `buildtool.exe` then compiles the component and leaves it in `Auto7zShell\build\Auto7zShell.dll`. `buildtool.exe` is statically linked and only needs `KERNEL32.dll` and `SHELL32.dll`. It needs the MSVC x64 toolchain; if it can't find one it prints the download steps and opens the browser.
+`buildtool.py` compiles `buildtool.exe` from `BuildTool.cpp`; `buildtool.exe` then compiles the component and leaves it in `Auto7zShell\build\Auto7zShell.dll`. `buildtool.exe` is statically linked and only needs `KERNEL32.dll` and `SHELL32.dll`. It needs the MSVC x64 toolchain; if it can't find one it prints the download steps and opens the browser.
 
-`buildtool.bat` defaults to the Visual Studio 2022 Community `vcvars64.bat` and falls back to the other 2022 editions (Enterprise / Professional / Build Tools) when that exact path is missing. If your toolchain lives somewhere else, pass it with `--vcvars` as shown above, or edit the `VCVARS` constant in the bat.
+`buildtool.py` probes the Visual Studio 2022 `vcvars64.bat` in order: Community, Professional, Enterprise, Build Tools, then Build Tools under `Program Files (x86)`. If your toolchain lives somewhere else, pass it with `--vcvars` as shown above, or edit the `VCVARS_CANDIDATES` list in the script.
 
 Copy the resulting `Auto7zShell.dll` next to `Auto7z.exe` — the application looks for it in its own directory. `Auto7zGUI.exe` belongs in the same directory: the Explorer context menu and drag-and-drop use it, and it has to sit next to `Auto7z.exe`.
 
@@ -339,13 +339,13 @@ C# 部分：
 右键菜单组件，两步走 —— 第一步编译构建工具本身，第二步用它编译组件：
 
 ```bat
-Auto7zShell\buildtool\buildtool.bat
+python Auto7zShell\buildtool\buildtool.py
 Auto7zShell\buildtool\buildtool.exe --vcvars "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 ```
 
-`buildtool.bat` 用 `BuildTool.cpp` 编出 `buildtool.exe`；`buildtool.exe` 再编组件，产物在 `Auto7zShell\build\Auto7zShell.dll`。`buildtool.exe` 是静态链接的，只依赖 `KERNEL32.dll` 与 `SHELL32.dll`。它需要 MSVC 的 x64 工具链；找不到时会打印下载步骤并打开浏览器。
+`buildtool.py` 用 `BuildTool.cpp` 编出 `buildtool.exe`；`buildtool.exe` 再编组件，产物在 `Auto7zShell\build\Auto7zShell.dll`。`buildtool.exe` 是静态链接的，只依赖 `KERNEL32.dll` 与 `SHELL32.dll`。它需要 MSVC 的 x64 工具链；找不到时会打印下载步骤并打开浏览器。
 
-`buildtool.bat` 现在默认指向 Visual Studio 2022 Community 的 `vcvars64.bat`，该路径不存在时会依次回退到 2022 的 Enterprise / Professional / Build Tools；工具链装在别处时，按上面的样子用 `--vcvars` 传入真实路径，或者改掉 bat 里的 `VCVARS` 常量。
+`buildtool.py` 按顺序探测 Visual Studio 2022 的 `vcvars64.bat`：Community、Professional、Enterprise、BuildTools，最后是 `Program Files (x86)` 下的 BuildTools。工具链装在别处时，按上面的样子用 `--vcvars` 传入真实路径，或者改掉脚本里的 `VCVARS_CANDIDATES` 列表。
 
 编出来的 `Auto7zShell.dll` 要放在 `Auto7z.exe` 旁边 —— 程序在同目录下找它。
 
