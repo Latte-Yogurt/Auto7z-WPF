@@ -29,6 +29,24 @@ namespace Auto7z_WPF.Services
         public const string SwitchHelp = "-h";
 
         /// <summary>
+        /// 只跑崩溃残留恢复、然后退出。
+        ///
+        /// **这个开关是给看门狗用的，不是给人的。** 主程序被强杀后，看门狗
+        /// （<c>Auto7zWatchdog.exe</c>）拿它把自己再拉起来一次，走的就是这里：
+        /// 跑一遍 <c>TaskStateService.CleanupStaleTask</c>，清掉上次留下的残片，然后退出。
+        ///
+        /// 为什么不让看门狗自己去删文件：那等于把「该删哪个目录、产物是否完整、
+        /// 有没有所有权标记」这套判据复制第二份。两份判据迟早会分叉，
+        /// 而分叉的后果是删错用户的东西。看门狗只负责**发现横死**，
+        /// 「怎么清」永远只有产品里那一份实现。
+        ///
+        /// 它必须是一个**不启动看门狗、不建锁、不起任何恢复链**的叶子。
+        /// 这条性质由 <c>App.RunRecoveryOnly</c> 与 <c>WatchdogLauncher.Start</c>
+        /// 的调用位置共同保证，见那两处的说明。
+        /// </summary>
+        public const string SwitchRecover = "-recover";
+
+        /// <summary>
         /// 合法的开关白名单。判断方式是「命中白名单才生效」，而不是「像开关且不在已知列表里就算未知」。
         ///
         /// 这两种写法的差别在边界上：
@@ -38,7 +56,8 @@ namespace Auto7z_WPF.Services
         /// </summary>
         private static readonly string[] _knownSwitches =
         {
-            SwitchAuto, SwitchZip, SwitchUnZip, SwitchRegister, SwitchUnRegister, SwitchHelp
+            SwitchAuto, SwitchZip, SwitchUnZip, SwitchRegister, SwitchUnRegister, SwitchHelp,
+            SwitchRecover
         };
 
         /// <summary>
@@ -128,12 +147,12 @@ namespace Auto7z_WPF.Services
 
         #endregion
 
-        #region 参数解析
+        #region 简化重载
         public static void Parse(string[] args, out List<string> paths, out string mode,
             out bool register, out bool unregister, out bool help, out bool fromShell)
         {
             Parse(args, out paths, out mode, out register, out unregister, out help, out fromShell,
-                out _, out _);
+                out _, out _, out _);
         }
 
         public static void Parse(string[] args, out List<string> paths, out string mode,
@@ -141,9 +160,11 @@ namespace Auto7z_WPF.Services
             out List<string> unknownSwitches)
         {
             Parse(args, out paths, out mode, out register, out unregister, out help, out fromShell,
-                out unknownSwitches, out _);
+                out unknownSwitches, out _, out _);
         }
 
+        #endregion
+        #region 完整解析入口与路径映射
         /// <summary>
         /// 完整解析入口。
         ///
@@ -152,10 +173,17 @@ namespace Auto7z_WPF.Services
         /// 前者是「两个互斥开关同时给了，删掉一个」，后者是「这个开关根本不存在」。
         /// 合并成一句「无法识别的选项」会让用户去查文档找那个"不存在"的开关，
         /// 而它其实存在、只是不能和另一个同时用。
+        ///
+        /// <paramref name="recover"/> 单列一个输出参数而不是塞进 mode：
+        /// <see cref="SwitchRecover"/> 与三个模式开关是**正交**的两件事 ——
+        /// 它不决定"压还是解"，只决定"这条进程是来收尾的还是来干活的"。
+        /// 混进 mode 会让 ParseOperationMode 多出一个既不压缩也不解压的返回值，
+        /// 而那三个分支的调用方全都在假设"拿到 mode 就必须跑一个任务"。
         /// </summary>
         public static void Parse(string[] args, out List<string> paths, out string mode,
             out bool register, out bool unregister, out bool help, out bool fromShell,
-            out List<string> unknownSwitches, out List<string> conflictingSwitches)
+            out List<string> unknownSwitches, out List<string> conflictingSwitches,
+            out bool recover)
         {
             // 先清零全部输出参数，调用方按 null 与 false 判断「本次没有指定」。
             paths = new List<string>();
@@ -164,6 +192,7 @@ namespace Auto7z_WPF.Services
             unregister = false;
             help = false;
             fromShell = false;
+            recover = false;
             unknownSwitches = new List<string>();
             conflictingSwitches = new List<string>();
 
@@ -212,6 +241,8 @@ namespace Auto7z_WPF.Services
                     // 格式不符合协议：当作普通文件名，继续往下走（不 continue）。
                 }
 
+        #endregion
+        #region 开关白名单与冲突判定
                 // 白名单命中才生效。这里逐一比对，未命中的一律不进 paths ——
                 // 是否算「未知开关」由下面的 LooksLikeSwitch 决定，避免把普通相对路径当开关。
                 //
@@ -248,6 +279,18 @@ namespace Auto7z_WPF.Services
                 if (string.Equals(arg, SwitchHelp, StringComparison.OrdinalIgnoreCase))
                 {
                     help = true;
+                    continue;
+                }
+
+                // 恢复开关：只是置位，不参与模式判定。
+                //
+                // 它**不**与模式开关互斥：将来若有人写 `-recover -uz`，那是毫无意义的组合，
+                // 但把它报成"选项冲突"会让看门狗这条路径多一个可能出错的分支，
+                // 而看门狗传的参数是我们自己生成的、永远只有这一个开关。
+                // 这里按"多给的东西一律忽略"处理 —— 恢复路径只有一件事要做。
+                if (string.Equals(arg, SwitchRecover, StringComparison.OrdinalIgnoreCase))
+                {
+                    recover = true;
                     continue;
                 }
 

@@ -1118,15 +1118,6 @@ namespace Auto7z_WPF.Services
             return result;
         }
 
-        // 时间戳加序号再哈希，得到不含路径分隔符的短尾巴，可安全用在目录名末尾。
-        //
-        // 只保留给需要「纯随机名」的调用方与测试探针；产品内两处产物目录
-        // 都走 GenerateTaskFolderName，不再用这个。
-        public static string GenerateSafeFolderName()
-        {
-            return BuildHashToken();
-        }
-
         // 产物目录名：<源名>_<压缩文件|解压文件>_<哈希尾巴>。
         //
         // 源名已在流程起点取定（见 TaskFolderContext），这里只做：清洗 → 截断 → 拼哈希。
@@ -1214,7 +1205,21 @@ namespace Auto7z_WPF.Services
             return result;
         }
 
-        // 生成 base64url 形态的哈希尾巴：定长、只含 [A-Za-z0-9_-]。
+        // 生成哈希尾巴：定长、只含 [A-Za-z0-9-]，**不含下划线**。
+        //
+        // **为什么生成侧不产出 `_`。** 产物目录名是三段结构 <源名>_<中段词>_<哈希尾巴>，
+        // 段间用 `_` 分隔。尾巴里若带 `_`，`LastTagIndex` 找「最后一个 `_词_`」时就可能
+        // 匹配到尾巴内部伪造出来的分隔符 —— 源名本身含这些字时尤其容易错位。
+        // 生成侧主动不产出 `_`，`IsGeneratedFolderName` 靠「哈希起点 + 恰好 16 位」
+        // 定位，尾巴内部不会再出现假分隔符，识别更稳。
+        //
+        // **识别侧仍然接受 `_`（`IsHashTokenChar` 未改）。** 这是刻意的：磁盘上已有的
+        // 旧产物目录有约四分之一的尾巴含 `_`，放宽识别口径会让它们「认不出来」，
+        // 崩溃恢复就不再清理它们。生成侧收紧、识别侧放宽，新旧目录都能正确识别。
+        //
+        // **跳过 `_` 而不是把它替换成 `-`。** 替换会让两个不同的 base64 字符塌缩成
+        // 同一个输出字符，凭空增加碰撞；跳过只是把字母表从 64 缩到 63
+        // （16 位约 95.6 bit，原 96 bit），且不产生别名。
         private static string BuildHashToken()
         {
             string seed = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
@@ -1225,9 +1230,22 @@ namespace Auto7z_WPF.Services
             byte[] bytes = Encoding.UTF8.GetBytes(seed);
             using (var sha256 = SHA256.Create())
             {
+                // base64 的 `+` 映射成 `-`，`/` 直接丢弃（它就是 `_` 的来源）。
                 string base64 = Convert.ToBase64String(sha256.ComputeHash(bytes));
-                string token = base64.Replace('/', '_').Replace('+', '-').TrimEnd('=');
-                return token.Length <= HashTokenLength ? token : token.Substring(0, HashTokenLength);
+                var token = new StringBuilder(HashTokenLength);
+                foreach (char ch in base64)
+                {
+                    if (ch == '/' || ch == '=') continue;
+                    token.Append(ch == '+' ? '-' : ch);
+                    if (token.Length == HashTokenLength) break;
+                }
+
+                // 32 字节 SHA256 的 base64 有 43 个有效字符，其中 `/` 期望只有约 0.7 个，
+                // 凑不满 16 位的概率约 (1/64)^27，可以忽略 —— 但命名绝不允许失败
+                // （建目录是主流程），所以这里补齐而不是抛异常。
+                while (token.Length < HashTokenLength) token.Append('0');
+
+                return token.ToString();
             }
         }
 

@@ -6,4 +6,28 @@
     <BaseIntermediateOutputPath>objgui\</BaseIntermediateOutputPath>
   </PropertyGroup>
   <Import Project="Auto7z_WPF.csproj" />
+  <!--
+    **图标必须在 Import 之后。**
+
+    MSBuild 按求值顺序处理，后写的赢。主工程里那句
+    `<ApplicationIcon>Yoimiya.ico</ApplicationIcon>` 是无条件赋值，
+    写在 Import 之前会被它原样覆盖 —— 实测就是这样：
+    三个 exe 出来全是主程序的图标，GUI 入口没有自己的脸。
+
+    ## 为什么两个 exe 用不同图标
+
+    Auto7z.exe（命令行）与 Auto7zGUI.exe（图形入口）是两个不同角色的程序：
+    前者双击只会打印用法，后者双击才是用户要的那个窗口。
+    图标一样时，用户从任务栏、从快捷方式、从「打开方式」列表里
+    根本分不清点的是哪个 —— 而点错 Auto7z.exe 的后果是
+    「弹个黑窗口又立刻没了」，看起来就像程序坏了。
+
+    看门狗（第三个 exe）另有自己的图标，理由相同。
+  -->
+  <PropertyGroup>
+    <ApplicationIcon>Escoffier.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Escoffier.ico" />
+  </ItemGroup>
 </Project>

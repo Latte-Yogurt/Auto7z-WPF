@@ -138,17 +138,6 @@ namespace Auto7z_WPF
             Cancel();
         }
 
-        // 关闭按钮按取消处理，并顺手清掉已输入的密码。
-        private void CloseButton_Click(object sender, MouseButtonEventArgs e)
-        {
-            Cancel();
-        }
-
-        // 最小化不改结论，窗口还开着，用户可以再回来继续输入。
-        private void MinimizeButton_Click(object sender, MouseButtonEventArgs e)
-        {
-            WindowState = WindowState.Minimized;
-        }
         #endregion
     }
 }

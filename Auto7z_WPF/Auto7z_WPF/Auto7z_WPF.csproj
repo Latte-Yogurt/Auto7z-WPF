@@ -7,9 +7,11 @@
     <ProjectGuid Condition=" '$(ProjectGuid)' == '' ">{D9E00C7F-8FD4-4C5E-85D1-F48735C63702}</ProjectGuid>
     <OutputType Condition=" '$(GuiEntry)' != 'true' and '$(OutputType)' == '' ">Exe</OutputType>
     <OutputType Condition=" '$(GuiEntry)' == 'true' and '$(OutputType)' == '' ">WinExe</OutputType>
+    <OutputType Condition=" '$(WatchdogEntry)' == 'true' and '$(OutputType)' == '' ">WinExe</OutputType>
     <RootNamespace>Auto7z_WPF</RootNamespace>
-    <AssemblyName Condition=" '$(GuiEntry)' != 'true' and '$(AssemblyName)' == '' ">Auto7z</AssemblyName>
+    <AssemblyName Condition=" '$(GuiEntry)' != 'true' and '$(WatchdogEntry)' != 'true' and '$(AssemblyName)' == '' ">Auto7z</AssemblyName>
     <AssemblyName Condition=" '$(GuiEntry)' == 'true' and '$(AssemblyName)' == '' ">Auto7zGUI</AssemblyName>
+    <AssemblyName Condition=" '$(WatchdogEntry)' == 'true' and '$(AssemblyName)' == '' ">Auto7zWatchdog</AssemblyName>
     <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
     <FileAlignment>512</FileAlignment>
     <ProjectTypeGuids>{60dc8134-eba5-43b8-bcc9-bb4bc16c2548};{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}</ProjectTypeGuids>
@@ -28,7 +30,7 @@
     <UpdateRequired>false</UpdateRequired>
     <MapFileExtensions>true</MapFileExtensions>
     <ApplicationRevision>0</ApplicationRevision>
-    <ApplicationVersion>2.5.4.%2a</ApplicationVersion>
+    <ApplicationVersion>2.5.5.%2a</ApplicationVersion>
     <UseApplicationTrust>false</UseApplicationTrust>
     <PublishWizardCompleted>true</PublishWizardCompleted>
     <BootstrapperEnabled>true</BootstrapperEnabled>
@@ -58,8 +60,11 @@
   <PropertyGroup Condition=" '$(GuiEntry)' == 'true' ">
     <DefineConstants>$(DefineConstants);GUI_ENTRY</DefineConstants>
   </PropertyGroup>
+  <PropertyGroup Condition=" '$(WatchdogEntry)' == 'true' ">
+    <DefineConstants>$(DefineConstants);WATCHDOG_ENTRY</DefineConstants>
+  </PropertyGroup>
   <PropertyGroup>
-    <ApplicationIcon>Escoffier.ico</ApplicationIcon>
+    <ApplicationIcon>Yoimiya.ico</ApplicationIcon>
   </PropertyGroup>
   <PropertyGroup>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -104,6 +109,9 @@
     <Compile Include="Services\FileSystemHelper.cs" />
     <Compile Include="Services\LanguageService.cs" />
     <Compile Include="Services\LogService.cs" />
+    <Compile Include="Services\LostWakeupGuard.cs" />
+    <Compile Include="Services\WatchdogLauncher.cs" />
+    <Compile Include="Services\WatchdogRunner.cs" />
     <Compile Include="Services\Hash\HashAlgorithms.cs" />
     <Compile Include="Services\Hash\HashingService.cs" />
     <Compile Include="Services\Hash\Cores\IHashCore.cs" />
@@ -230,9 +238,6 @@
     <Resource Include="Resources\Images\Escoffier256.png" />
   </ItemGroup>
   <ItemGroup>
-    <Resource Include="Escoffier.ico" />
-  </ItemGroup>
-  <ItemGroup>
     <Resource Include="Resources\Images\Chiori256.png" />
     <Resource Include="Resources\Images\Layla256.png" />
     <Resource Include="Resources\Images\Shenhe256.png" />
@@ -263,6 +268,9 @@
       <ProductName>.NET Framework 3.5 SP1</ProductName>
       <Install>false</Install>
     </BootstrapperPackage>
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="Yoimiya.ico" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

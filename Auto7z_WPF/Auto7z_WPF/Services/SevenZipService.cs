@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using Auto7z_WPF.Models;
 
 namespace Auto7z_WPF.Services
@@ -51,6 +52,34 @@ namespace Auto7z_WPF.Services
 
         /// <summary>超时（进程未在预算内退出）。</summary>
         TimedOut = 5,
+    }
+
+    /// <summary>
+    /// 归档完整性判定的三态结果（见 <see cref="SevenZipService.CheckArchiveIntegrity"/>）。
+    ///
+    /// **为什么必须是三态而不是布尔。** 这个判定唯一用途是决定崩溃残留删不删，
+    /// 而两个方向错了后果完全不对称：
+    ///   · 把完整当残片删 → **数据丢失**（用户几个小时的成果没了）；
+    ///   · 把残片当完整留 → 占点空间，用户手工删掉即可。
+    /// 所以「查不清楚」必须有独立的第三态，且它的处置方向是**保留**。
+    ///
+    /// 实测就踩到过：强杀后另一个 7z 进程仍持有归档句柄，`7z t` 返回非 0，
+    /// 错误行是 `Access is denied` —— 那是「读不到」，不是「坏了」。
+    /// 用布尔返回会把它判成损坏，进而删掉一份可能完整的产物。
+    /// </summary>
+    public enum ArchiveIntegrity
+    {
+        /// <summary>确认完整：7-Zip 测试通过。**保留产物。**</summary>
+        Intact = 0,
+
+        /// <summary>确认是残片：7-Zip 明确报数据错误 / 尾部缺失。**允许清理。**</summary>
+        Incomplete = 1,
+
+        /// <summary>
+        /// 无法判定：被占用、无权限、组件缺失、超时。
+        /// **保留产物**，留待下次启动再判 —— 不能因为此刻读不到就删。
+        /// </summary>
+        Unknown = 2
     }
 
     /// <summary>
@@ -374,6 +403,29 @@ namespace Auto7z_WPF.Services
             catch
             {
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// 尽力把组件释放到位，**失败不抛也不报**（供崩溃恢复这类非任务上下文使用）。
+        ///
+        /// 与 <see cref="EnsureComponents"/> 的区别只有一个：那个会回传 Exception
+        /// 让任务入口去报错，而恢复流程没有「报给用户」的通道 ——
+        /// 它只需要一个答案「现在能不能跑 7z」，跑不了就退到保守分支。
+        /// </summary>
+        private static void EnsureComponentsQuietly()
+        {
+            try
+            {
+                Directory.CreateDirectory(AppPaths.DataDirectory);
+                Directory.CreateDirectory(ComponentsDirectory);
+
+                ExtractResourceIfMissing(ExeResourcePath, SevenZipExePath);
+                ExtractResourceIfMissing(DllResourcePath, SevenZipDllPath);
+            }
+            catch
+            {
+                // 目录只读、磁盘满、资源损坏 —— 都由调用方按「组件仍缺失」处理。
             }
         }
 
@@ -1103,7 +1155,7 @@ namespace Auto7z_WPF.Services
         #endregion
 
 
-        #region 进程启动与输出排空
+        #region 进程启动与标准输入关闭
         /// <summary>
         /// 执行一次 7z.exe 并收集双路输出，超时或取消都通过杀死进程结束。
         /// </summary>
@@ -1182,6 +1234,8 @@ namespace Auto7z_WPF.Services
                 // 立刻关闭 stdin：7z 只在需要输入时才读它，保持打开会让进程停在等待输入而不退出。
                 try { process.StandardInput.Close(); } catch { /* 有意忽略：进程可能已自行退出，关不上不影响读取输出 */ }
 
+        #endregion
+        #region 输出回调与排空等待
                 // 两个输出回调抽成**局部函数**而不是内联 lambda。
                 //
                 // 逻辑一字未改：捕获同一批闭包变量（stdout/stderr/锁/
@@ -1262,6 +1316,8 @@ namespace Auto7z_WPF.Services
                 // 等待与收尾下沉到 WaitForProcess，让取消、超时、异常走同一条收尾路径。
                 WaitForProcess(process, result, cancellationToken, timeout, outputDrained);
             }
+        #endregion
+        #region 异常捕获与句柄收尾
             catch (Exception ex)
             {
                 result.Error = ex;
@@ -1864,7 +1920,7 @@ namespace Auto7z_WPF.Services
         }
 
         #endregion
-        #region 产物收集与文件名净化
+        #region 产物文件收集
         public List<string> CollectProducedFiles(string archivePath)
         {
             var files = new List<string>();
@@ -1910,6 +1966,184 @@ namespace Auto7z_WPF.Services
             }
 
             return files;
+        }
+
+        #endregion
+        #region 归档完整性判定
+        /// <summary>
+        /// 归档是否**完整可用**：交给 7-Zip 自己用 `t`（test）判定。
+        ///
+        /// **为什么必须问 7-Zip，而不是自己数文件/比大小。**
+        ///
+        /// 这个判定的唯一用途是决定「崩溃残留该不该删」：
+        ///   · 判「完整」→ 保留产物（可能是用户几个小时的成果）；
+        ///   · 判「不完整」→ 整目录删除。
+        /// 判错的方向不对称：把完整当残片删 = 数据丢失；把残片当完整留 = 占点空间。
+        ///
+        /// 自己实现判定的三条路都不成立：
+        ///   1. **看文件存在**：强杀时正在写的那一卷同样存在，但内容是半截；
+        ///   2. **看分卷编号连续**：编号连续不代表每卷写满了，更不代表尾部标记完整；
+        ///   3. **比大小**：除末卷外应等长，但 7-Zip 的分卷尾部有特殊标记，
+        ///      等长也可能缺了最后的收尾字节。
+        /// 7-Zip 的 `t` 会逐卷校验尾部与 CRC，是唯一可靠的判据。
+        ///
+        /// 参数只用 `t`：不加 `-y`（不回答提问）、不加 `-p`（不带密码）——
+        /// 带密码的归档在这里会失败，从而被判为「不完整」。
+        /// 这是**有意的保守方向**：加密归档崩溃残留会被清理，而不是被误当成完整产物留下。
+        /// 用户的密码并不掌握在恢复流程手里，无法安全地做完整性判定。
+        /// </summary>
+        /// <param name="archivePath">归档路径（分卷给首卷）。</param>
+        /// <returns>归档完整性的三态判定结果。</returns>
+        public static ArchiveIntegrity CheckArchiveIntegrity(string archivePath)
+        {
+            if (string.IsNullOrWhiteSpace(archivePath) || !File.Exists(archivePath))
+            {
+                return ArchiveIntegrity.Incomplete;
+            }
+
+            try
+            {
+                string exe = SevenZipExePath;
+                if (!File.Exists(exe))
+                {
+                    // **组件缺失时必须先把组件释放出来，不能直接答「查不清」。**
+                    //
+                    // 实测抓到的真实场景：用户在**首次运行**（数据目录里还没有
+                    // 7-Zip 组件）时崩溃，下次启动走恢复流程 —— 此时 EnsureComponents
+                    // 还没被任何任务调用过，`7z.exe` 不存在。早先这里直接返回 Unknown，
+                    // 而 Unknown 的处置是「保留且不写 done」，于是：
+                    //   · 残留目录永远清不掉（每次启动都查不清）；
+                    //   · 状态一直卡在 cleaning。
+                    // 而用户看到的正是「崩溃后残留没被删除」。
+                    //
+                    // 组件是本程序自己的资源，释放它没有副作用，也不依赖任务上下文。
+                    EnsureComponentsQuietly();
+                    if (!File.Exists(exe)) return ArchiveIntegrity.Unknown;
+                }
+
+                // 参数顺序与产品其它地方一致：命令 → 归档。
+                // 路径一律加引号：崩溃残留的路径完全可能含空格与中文。
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = exe,
+                    Arguments = "t \"" + archivePath + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    RedirectStandardInput = true,
+                    StandardOutputEncoding = new UTF8Encoding(false),
+                    StandardErrorEncoding = new UTF8Encoding(false)
+                };
+
+                using (var process = new Process { StartInfo = startInfo })
+                {
+                    process.Start();
+
+                    // 与 ExecuteCommand 同样的理由：立刻关 stdin，
+                    // 否则 7z 可能停在等输入上而不退出。
+                    try { process.StandardInput.Close(); } catch { /* 进程可能已退出 */ }
+
+                    // **必须读掉两路输出。** 只 WaitForExit 不读流，
+                    // 管道缓冲区写满后子进程会阻塞在写，于是 WaitForExit 永远等不到 ——
+                    // 表现为恢复流程卡死（比误删更难排查）。
+                    var stdoutTask = Task.Run(() => process.StandardOutput.ReadToEnd());
+                    var stderrTask = Task.Run(() => process.StandardError.ReadToEnd());
+
+                    // 有界等待：完整性判定是启动路径上的动作，不能让一次卡住拖住启动。
+                    const int IntactCheckBudgetMs = 60 * 1000;
+                    if (!process.WaitForExit(IntactCheckBudgetMs))
+                    {
+                        try { process.Kill(); } catch { /* 可能刚好自己退出 */ }
+                        try { process.WaitForExit(2000); } catch { /* 尽力而为 */ }
+                        return ArchiveIntegrity.Unknown;
+                    }
+
+                    if (process.ExitCode == 0) return ArchiveIntegrity.Intact;
+
+                    // **退出码非 0 要再分一层：是「归档真坏了」还是「读不到」。**
+                    //
+                    // 7-Zip 对「文件被占用 / 没有权限」返回的也是非 0，错误行是
+                    // `Cannot open the file as archive`（实测：另一个 7z 进程仍持有句柄时）。
+                    // 这两种情况的处置完全相反：
+                    //   · 真坏了  → 是残片，可以清理；
+                    //   · 读不到  → 无法判定，必须**保留**（可能是用户正在用的完整归档，
+                    //               只是此刻被占用），并留到下次启动再判。
+                    // 早先这里一律返回「不完整」，等于把「暂时读不到」当成「已损坏」，
+                    // 那会在用户恰好占用文件时删掉一份完整产物。
+                    string combined = string.Empty;
+                    try
+                    {
+                        if (stdoutTask.Wait(2000)) combined += stdoutTask.Result ?? string.Empty;
+                        if (stderrTask.Wait(2000)) combined += stderrTask.Result ?? string.Empty;
+                    }
+                    catch
+                    {
+                        // 读输出失败不影响判定：下面按「无法判定」处理。
+                    }
+
+                    if (IsAccessFailure(combined)) return ArchiveIntegrity.Unknown;
+
+                    // 走到这里：7-Zip 明确说这个归档打不开/已损坏（不是权限问题）。
+                    return ArchiveIntegrity.Incomplete;
+                }
+            }
+            catch
+            {
+                // 组件缺失、路径异常、权限不足 —— 一律「无法判定」，交由调用方保守保留。
+                return ArchiveIntegrity.Unknown;
+            }
+        }
+
+        #endregion
+        #region 访问失败判定与文件名净化
+        /// <summary>
+        /// 7-Zip 的输出是否表示「**读不到**」（被占用 / 拒绝访问），而不是「归档内容已损坏」。
+        ///
+        /// **这两者必须严格区分。** 实测（7-Zip ZS 26.05）：
+        ///
+        ///     # 归档内容无效（4 KB 垃圾数据），文件没有被任何进程占用
+        ///     Open ERROR: Cannot open the file as [7z] archive
+        ///
+        ///     # 另一个进程仍持有句柄
+        ///     ERROR: ... : Access is denied
+        ///     另一个程序正在使用此文件，进程无法访问。
+        ///
+        /// 判据只认**访问失败**那几类措辞（权限拒绝、共享冲突、被锁定）。
+        /// 像「打不开归档」这种是**内容问题**（不是 7z 格式 / 头部残缺 / 尾部缺失），
+        /// 必须归入「确认损坏」才允许清理 —— 否则真正损坏的残片会被当成
+        /// 「查不清」而永远留着。
+        ///
+        /// 注：7-Zip 在 `Cannot open the file as` 之后会插入格式名（`[7z]` / `[zip]`），
+        /// 所以那条措辞本来就不能作为字面量匹配；这里也不依赖它。
+        /// </summary>
+        /// <param name="output">7-Zip 的 stdout + stderr 合并文本。</param>
+        /// <returns>属于「读不到/被占用」时返回 true。</returns>
+        private static bool IsAccessFailure(string output)
+        {
+            if (string.IsNullOrEmpty(output)) return false;
+
+            string[] markers =
+            {
+                // 英文：权限与共享冲突
+                "Access is denied",
+                "being used by another process",
+                "The process cannot access the file",
+                "The file is locked",
+                // 中文（7-Zip / Windows 本地化输出）
+                "拒绝访问",
+                "另一个程序正在使用此文件",
+                "另一个程序正在使用",
+                "进程无法访问",
+                "文件被锁定"
+            };
+
+            foreach (string marker in markers)
+            {
+                if (output.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+
+            return false;
         }
 
         private static string SanitizeFileName(string name)

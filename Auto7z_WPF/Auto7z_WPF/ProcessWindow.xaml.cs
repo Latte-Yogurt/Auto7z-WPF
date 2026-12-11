@@ -72,10 +72,5 @@ namespace Auto7z_WPF
         {
             _cancelled = true;
         }
-
-        private void CloseButton_Click(object sender, MouseButtonEventArgs e)
-        {
-            _cancelled = true;
-        }
     }
 }

@@ -187,17 +187,6 @@ namespace Auto7z_WPF
             Cancel();
         }
 
-        // 右上角关闭按取消处理，不让窗口关掉却留下一个悬空的结论。
-        private void CloseButton_Click(object sender, MouseButtonEventArgs e)
-        {
-            Cancel();
-        }
-
-        // 最小化不改变结论，窗口还开着，用户可以再回来选。
-        private void MinimizeButton_Click(object sender, MouseButtonEventArgs e)
-        {
-            WindowState = WindowState.Minimized;
-        }
         #endregion
     }
 }

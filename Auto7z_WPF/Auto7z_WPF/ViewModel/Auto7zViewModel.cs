@@ -53,6 +53,15 @@ namespace Auto7z_WPF
 
         private int _lastConsolePercent = -1;
 
+        /// <summary>
+        /// 本次任务是否已经往控制台写过「准备中…」。
+        ///
+        /// 与 <see cref="_lastConsolePercent"/> 分开：准备阶段没有有意义的百分比
+        /// （恒为 0），塞进那套去重逻辑里会被后续真正的 0% 顶掉或顶掉它。
+        /// 每进入一次 7-Zip 进度就复位，使同一批里的下一项还能再报一次。
+        /// </summary>
+        private bool _consolePreparingWritten;
+
         private bool _awaitingPassword;
 
         private bool _isPortable;
@@ -698,7 +707,7 @@ namespace Auto7z_WPF
 
 
         #endregion
-        #region 控制台输出与进度文案
+        #region 控制台输出
         public RunMode CurrentRunMode { get; set; } = RunMode.Gui;
 
         public bool ConsoleProgressEnabled => CurrentRunMode == RunMode.Console;
@@ -743,8 +752,22 @@ namespace Auto7z_WPF
             }
         }
 
+        #endregion
+        #region 进度文案生成
         private void WriteConsoleProgress(ProgressInfo info)
         {
+            // 准备阶段是**一次性**提示，不走「百分比去重」那条路：
+            // 它没有百分比（恒为 0），去重逻辑会把它和真正的 0% 混为一谈。
+            if (info.Stage == ProgressStage.Preparing)
+            {
+                if (_awaitingPassword) return;
+                if (_consolePreparingWritten) return;
+
+                _consolePreparingWritten = true;
+                WriteConsoleLine(GetStageText(ProgressStage.Preparing));
+                return;
+            }
+
             if (info.Stage != ProgressStage.Compressing
                 && info.Stage != ProgressStage.Extracting
                 && info.Stage != ProgressStage.CalculatingSHA256)
@@ -753,6 +776,10 @@ namespace Auto7z_WPF
             }
 
             if (_awaitingPassword) return;
+
+            // 进入真正的 7-Zip 进度后，准备阶段的那句已经过时了；
+            // 这里清掉标志，让同一批里的**下一项**还能再报一次准备中。
+            _consolePreparingWritten = false;
 
             if (_lastConsolePercent == info.Percent) return;
             _lastConsolePercent = info.Percent;
@@ -795,6 +822,11 @@ namespace Auto7z_WPF
                 case ProgressStage.Failed:
                     return GetStageText(ProgressStage.Failed);
 
+                // 准备阶段：7-Zip 还没吐进度，但任务已经在干活了（扫体积/建目录/提取组件）。
+                // 必须单独给一句文案，否则界面停在上一轮的字符串上，看起来像没响应。
+                case ProgressStage.Preparing:
+                    return GetStageText(ProgressStage.Preparing);
+
                 default:
                     return GetStageText(stage);
             }
@@ -818,6 +850,11 @@ namespace Auto7z_WPF
 
                 case ProgressStage.Failed:
                     return EnumText.GetResourceText("ProcessStageFailed", "Failed");
+
+                // 准备中：与右键菜单进度窗的初始文案（ProcessWaiting）用同一个资源键，
+                // 三个入口因此显示的是同一句话 —— 早先只有会建 ProcessWindow 的入口才有它。
+                case ProgressStage.Preparing:
+                    return EnumText.GetResourceText("ProcessWaiting", "Preparing…");
 
                 default:
                     return EnumText.GetResourceText("ProcessWaiting", "Preparing…");
@@ -1044,11 +1081,6 @@ namespace Auto7z_WPF
         public void RunExtractAndWait(Action<ProgressInfo> externalReport)
         {
             RunTaskAndWait(StartExtractAll, externalReport);
-        }
-
-        public void RunAutoDispatchAndWait()
-        {
-            RunAutoDispatchAndWait(null);
         }
 
         public void RunAutoDispatchAndWait(Action<ProgressInfo> externalReport)
@@ -1374,6 +1406,13 @@ namespace Auto7z_WPF
                     MainText = GetDefaultModeText();
                     break;
 
+                // 准备中：7-Zip 还没开始吐进度（正在扫体积 / 建目录 / 提取组件）。
+                // 不写这句的话，界面停在「自动模式」这类模式名上 —— 大文件时要停几十秒，
+                // 用户看到的就是「点了没反应」。这是本工具最主要的负载形态，必须给反馈。
+                case ProgressStage.Preparing:
+                    MainText = GetStageText(ProgressStage.Preparing);
+                    break;
+
                 case ProgressStage.Failed:
                 case ProgressStage.Idle:
                 default:
@@ -1568,6 +1607,16 @@ namespace Auto7z_WPF
                 CompleteWithoutWork(report);
                 return;
             }
+
+            // **先报「准备中」再干活。**
+            //
+            // 从这里到 7-Zip 吐出第一行进度之间，有一串真实耗时的准备动作：
+            //   提取组件 → 校验输出路径 → 建产物目录 → 扫体积（目录要遍历整棵树）
+            // 大文件/大目录时这段可能几十秒，而这期间原本**一个进度事件都没有**，
+            // 界面停在模式名上、命令行一行不输出 —— 用户以为程序没反应。
+            //
+            // 必须放在 EnsureComponents 之前：那一步也可能很慢（首次运行要释放 7z）。
+            report(new ProgressInfo(0, ProgressStage.Preparing));
 
             if (!EnsureComponents(report)) return;
 
@@ -2104,6 +2153,11 @@ namespace Auto7z_WPF
         /// </summary>
         private void ExtractOne(Action<ProgressInfo> report, string archive)
         {
+            // 与压缩侧同理：从任务受理到 7-Zip 吐出第一行进度之间有真实耗时的准备动作
+            // （提取组件 → 校验归档 → 建目标目录）。不报这一句，界面与命令行在这段时间里
+            // 完全没有输出，大归档解压时尤其明显。
+            report(new ProgressInfo(0, ProgressStage.Preparing));
+
             if (!EnsureComponents(report)) return;
 
             ReportTaskStart("Console_ExtractStart", "开始解压：{0}", archive);

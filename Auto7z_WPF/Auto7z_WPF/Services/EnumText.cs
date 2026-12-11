@@ -182,12 +182,6 @@ namespace Auto7z_WPF.Services
 
         #endregion
         #region 格式与操作模式文案
-        // 存档格式的显示文本与命令行开关同源，界面显示不会和实际 -t 参数脱节。
-        public static string ToText(ArchiveFormat format)
-        {
-            return ArchiveFormatMap.ToSwitchValue(format);
-        }
-
         public static string GetOperationModeKey(OperationMode mode)
         {
             switch (mode)

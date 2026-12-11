@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!--
+    看门狗入口的 wrapper 工程 —— 与 Auto7z_WPF.Gui.csproj 完全同构。
+
+    ## 一个 sln，一份源码，三个产品
+
+      Auto7z_WPF.csproj              → Auto7z.exe        Console 子系统，命令行入口
+      Auto7z_WPF.Gui.csproj          → Auto7zGUI.exe     GUI 子系统，定义 GUI_ENTRY
+      Auto7z_WPF.Watchdog.csproj     → Auto7zWatchdog.exe GUI 子系统，定义 WATCHDOG_ENTRY
+
+    三个工程编的是**同一份源码**。两个 wrapper 各自只做几件事：定义编译常量、
+    换输出类型、改程序集名、改图标。所以 VS2022 打开 Auto7z_WPF.sln 按一次 F6
+    就得到三个 exe，不必单独构建、也没有第二份需要同步的代码。
+
+    ## 为什么是 WinExe（GUI 子系统）
+
+      Exe 是 Console 子系统：双击它会先由系统分配一块控制台，托管代码才开始跑。
+      看门狗在正常路径上几十毫秒就退出了，用户看到的就是「一个黑窗口闪一下」——
+      完全不知道发生了什么。GUI 子系统从进程创建那一刻就没有控制台，任何路径都不会闪。
+      代价是 Console.WriteLine 无处可去，所以它的全部输出都写日志文件。
+
+    ## 属性的位置是有讲究的
+
+      MSBuild 按求值顺序处理，**后写的赢**。主工程里那些
+      `<OutputType>` / `<AssemblyName>` / `<ApplicationIcon>` 都带
+      `Condition=" '$(X)' == '' "` 之类的守卫（或干脆写在无条件
+      PropertyGroup 里），所以：
+
+        · 带守卫的（OutputType / AssemblyName）写在 Import **之前**就够 ——
+          本工程已经赋了值，主工程的守卫不成立，不会覆盖；
+        · 无守卫的（ApplicationIcon）必须写在 Import **之后** ——
+          写在前面会被主工程无条件改回 Yoimiya.ico，
+          实测就是这样：三个 exe 出来全是主程序的图标。
+  -->
+  <PropertyGroup>
+    <WatchdogEntry>true</WatchdogEntry>
+    <ProjectGuid>{3C7A5B92-64D1-4E38-9F0A-2B8E5D6C1F47}</ProjectGuid>
+    <BaseIntermediateOutputPath>objwatchdog\</BaseIntermediateOutputPath>
+  </PropertyGroup>
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+  </PropertyGroup>
+  <PropertyGroup>
+    <StartupObject />
+  </PropertyGroup>
+  <PropertyGroup>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <Import Project="Auto7z_WPF.csproj" />
+  <!--
+    **以下三段都必须在 Import 之后**，理由见文件顶部「属性的位置」。
+  -->
+  <!--
+    独立的图标：与主程序（Yoimiya.ico）分开。
+
+    两个 exe 摆在同一目录里，图标一样会让人分不清点的是哪个；
+    而看门狗本来就不该被用户点。用不同图标不是装饰 ——
+    用户误双击时，至少能在资源管理器里看出这不是主程序。
+  -->
+  <PropertyGroup>
+    <ApplicationIcon>Arlecchino.ico</ApplicationIcon>
+  </PropertyGroup>
+  <!--
+    **把 App.xaml 从「应用程序定义」降级成「页面」。**
+
+    WPF 会自动为 ApplicationDefinition 生成一个 Main()（它 new App() 再跑消息循环），
+    那是给另外两个入口用的。看门狗这一个 exe 要的是 WatchdogRunner.Main，
+    两个 Main 同时存在就是 CS0017。
+
+    降级成 Page 之后，App 类照常生成（InitializeComponent 还在），
+    只是**不再生成 Main**，入口点于是只剩 WatchdogRunner 那一个。
+
+    这不影响另外两个工程：它们各自求值主工程时，App.xaml 仍是
+    ApplicationDefinition，Main 照常生成。
+
+    注意 Remove 也必须在 Import 之后：写在前面时 App.xaml 的
+    ApplicationDefinition 条目还不存在，Remove 等于什么也没删。
+  -->
+  <ItemGroup>
+    <ApplicationDefinition Remove="App.xaml" />
+    <Page Include="App.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+  </ItemGroup>
+  <ItemGroup>
+    <Resource Include="Arlecchino.ico" />
+  </ItemGroup>
+</Project>

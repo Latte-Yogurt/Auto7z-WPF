@@ -7,6 +7,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Auto7z_WPF", "Auto7z_WPF\Au
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Auto7z_WPF_Gui", "Auto7z_WPF\Auto7z_WPF.Gui.csproj", "{7E2F4C1A-9B3D-4A55-8C6E-1D2B3F4A5C60}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Auto7z_WPF_Watchdog", "Auto7z_WPF\Auto7z_WPF.Watchdog.csproj", "{3C7A5B92-64D1-4E38-9F0A-2B8E5D6C1F47}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -21,6 +23,10 @@ Global
 		{7E2F4C1A-9B3D-4A55-8C6E-1D2B3F4A5C60}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{7E2F4C1A-9B3D-4A55-8C6E-1D2B3F4A5C60}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{7E2F4C1A-9B3D-4A55-8C6E-1D2B3F4A5C60}.Release|Any CPU.Build.0 = Release|Any CPU
+		{3C7A5B92-64D1-4E38-9F0A-2B8E5D6C1F47}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{3C7A5B92-64D1-4E38-9F0A-2B8E5D6C1F47}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{3C7A5B92-64D1-4E38-9F0A-2B8E5D6C1F47}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{3C7A5B92-64D1-4E38-9F0A-2B8E5D6C1F47}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

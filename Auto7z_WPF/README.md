@@ -1,6 +1,6 @@
 # Auto7z
 
-v2.5.4
+v2.5.5
 
 Windows 图形化压缩工具，基于 7-Zip ZS 内核（7-Zip 26.05 ZS v1.5.7 R1，x64）。
 
@@ -85,10 +85,40 @@ Auto7z.exe
 Auto7z.exe.config
 Auto7zGUI.exe         ← 图形入口（GUI 子系统）
 Auto7zGUI.exe.config
+Auto7zWatchdog.exe    ← 看门狗（崩溃后自动重跑一次清理，见下）
 Auto7zShell.dll      ← 右键菜单组件
 ```
 
 组件跟主程序放同一个目录，它按同目录找主程序。
+
+三个 exe 由同一个解决方案里的三个工程产出，`/t:Rebuild` 或 VS2022 里按 F6 一次全出：
+
+| 工程 | 产出 | 编译常量 | 图标 |
+|---|---|---|---|
+| `Auto7z_WPF.csproj` | `Auto7z.exe`（Console 子系统） | — | `Yoimiya.ico` |
+| `Auto7z_WPF.Gui.csproj` | `Auto7zGUI.exe`（GUI 子系统） | `GUI_ENTRY` | `Escoffier.ico` |
+| `Auto7z_WPF.Watchdog.csproj` | `Auto7zWatchdog.exe`（GUI 子系统） | `WATCHDOG_ENTRY` | `Arlecchino.ico` |
+
+后两个是 **wrapper 工程**：它们分别只有十几行，`<Import Project="Auto7z_WPF.csproj" />`
+之后改几个属性（输出类型、程序集名、编译常量、图标、中间目录），
+编的是**同一份源码**。所以加一个入口不需要复制任何代码，
+也不会出现「两份实现慢慢分叉」。
+
+各自的中间目录互不干扰：`obj\` / `objgui\` / `objwatchdog\`。
+三个工程的 `OutputPath` 都指向同一个 `bin\<Configuration>\` ——
+看门狗要在同目录找到主程序，主程序也要在同目录找到它。
+
+**三个 exe 各有自己的图标，这不是装饰。**
+`Auto7z.exe`（双击只会打印用法）与 `Auto7zGUI.exe`（双击出窗口）是两个不同角色的
+程序，图标一样时用户从任务栏、快捷方式、「打开方式」列表里根本分不清点的是哪个 ——
+而点错命令行版的结果是「弹个黑窗口又立刻没了」，看起来就像程序坏了。
+看门狗另有自己的图标，理由相同，而且它本来就不该被用户点。
+
+图标那句话在 wrapper 里**必须写在 `<Import>` 之后**：MSBuild 按求值顺序处理、
+后写的赢，而主工程里 `<ApplicationIcon>` 是无条件赋值。写在 Import 之前会被
+原样覆盖 —— 表现是三个 exe 出来全用主程序的图标，构建不报任何错，
+只有真的把图标从 exe 里提取出来比对才看得见（本轮就是这么发现的，
+`behaviorcheck` 的 BC29/BC31/BC32 现在把三条声明钉住）。
 
 ## 部署
 
@@ -424,6 +454,7 @@ BLAKE2s-256、BLAKE2b-256/512、BLAKE3、CRC-32、CRC-64）。
 Auto7z_WPF/
 ├── Auto7z_WPF.csproj           Console 构建 → Auto7z.exe（命令行）
 ├── Auto7z_WPF.Gui.csproj       GUI 构建 → Auto7zGUI.exe（双击 / 开始菜单 / 右键 / 拖拽）
+├── Auto7z_WPF.Watchdog.csproj  看门狗构建 → Auto7zWatchdog.exe（崩溃后自动重跑清理）
 ├── App.xaml / App.xaml.cs      启动流程：运行方式分流、单实例
 ├── App.config                  .NET 运行时与程序集绑定重定向
 ├── app.manifest                清单（执行级别、兼容性）
@@ -445,23 +476,31 @@ Auto7z_WPF/
 │   ├── JsonConfig.cs           最小 JSON 读写（零 NuGet、零反射）
 │   ├── ConsoleAttach.cs        借用父进程(cmd)的控制台，并重建标准流绑定
 │   ├── ConsoleTaskRunner.cs    命令行模式的任务执行
+│   ├── DataDirectoryMover.cs   数据目录搬迁（复制 → 提交 → 删除源）
+│   ├── MigrationGate.cs        搬迁期间的读写隔离闸门（写入方取读锁，搬迁取写锁）
+│   ├── MigrationDirectoryLock.cs  搬迁的目标目录独占锁
 │   ├── EnumText.cs             枚举与界面文案的多语言文本
 │   ├── FileSystemHelper.cs     文件系统辅助
 │   ├── LanguageService.cs      语言切换
 │   ├── LaunchContext.cs        判定启动方式（拖拽 / 双击 / 命令行）
 │   ├── LogService.cs           日志
-
+│   ├── LostWakeupGuard.cs      等待兜底（worker 已结束而唤醒信号丢了时才放开等待）
 │   ├── MessageService.cs       弹窗
 │   ├── SevenZipService.cs      调 7z.exe 的核心逻辑
 │   ├── ShellCommandService.cs  命令行解析
 │   ├── ShellMenuTaskRunner.cs  右键菜单 / 拖拽模式的任务执行（无主窗口）
 │   ├── ShellRegistrationService.cs  右键菜单注册
 │   ├── SingleInstanceService.cs    单实例与任务交接
+│   ├── TaskStateService.cs     任务状态持久化与崩溃残留清理
 │   ├── TestHooks.cs            测试注入入口（仅 Debug 构建）
+│   ├── WatchdogLauncher.cs     启动外部看门狗
+│   ├── WatchdogRunner.cs       看门狗进程本体（整份包在 #if WATCHDOG_ENTRY 里）
+│   ├── DebugAutoDriver.cs      DEBUG 构建下自动驱动弹窗按钮（仅测试）
 │   └── WindowHelper.cs         窗口辅助
 ├── ViewModel/
 │   ├── Auto7zViewModel.cs      主视图模型
-│   └── ObservableObject.cs     INotifyPropertyChanged 基类 + ICommand 实现（RelayCommand&lt;T&gt;）
+│   ├── ObservableObject.cs     INotifyPropertyChanged 基类 + ICommand 实现（RelayCommand&lt;T&gt;）
+│   └── WindowChromeViewModel.cs  无边框窗口的标题栏（最小化 / 关闭）
 ├── Properties/
 │   ├── AssemblyInfo.cs         程序集信息
 │   ├── Resources.resx          资源
@@ -473,15 +512,27 @@ Auto7z_WPF/
     └── WindowDirectory/         窗口资源字典
 ```
 
+`Services/Hash/` 里另有 `HashAlgorithms.cs`（18 种摘要的登记表）、
+`HashingService.cs`（唯一的哈希实现入口）与 `Cores/`（每种算法一个
+`IHashCore` 实现，共 23 个文件）。**逐文件列出来没有信息量**，
+要紧的是那条约束：所有 SHA256 调用都走 `HashingService`，
+不要在调用方内联第二份哈希循环（见「几个关键设计」）。
+
 ### 几个关键设计
 
-**同一份源码编两个 exe（图形入口零控制台）**：
+**同一份源码编多个 exe（每个入口一个 PE 子系统）**：
 `Auto7z.exe` 是 Console 子系统，命令行专用 —— `cmd` 会等它跑完，
 `Y/N` 与密码输入才不会被提示符抢走。代价是双击它时 Windows 会先分配一个控制台窗口。
 `Auto7zGUI.exe` 是 GUI 子系统，双击 / 开始菜单 / 右键菜单 / 拖拽都用它，
 全程不创建控制台，连一帧闪烁都没有。
 PE 子系统这一个字段同时决定「cmd 等不等」与「启动时给不给控制台」，单文件无法兼得，
-所以编两份；两个工程共用同一份源码（`Auto7z_WPF.Gui.csproj` 只 import 主工程）。
+所以编两份。
+
+第三个入口 `Auto7zWatchdog.exe` 走的是**完全相同的办法**：
+`Auto7z_WPF.Watchdog.csproj` 同样只 import 主工程，改几个属性（GUI 子系统、
+程序集名、`WATCHDOG_ENTRY` 编译常量、图标），编的还是同一份源码。
+它是不是独立工程、有没有第二份代码，决定的是「崩溃后该怎么清」这套判据
+会不会分叉 —— 答案是不能分叉，所以它必须是同一份源码里的一个类。
 
 分工是硬性的，不是「看父进程猜」：
 
@@ -491,7 +542,7 @@ PE 子系统这一个字段同时决定「cmd 等不等」与「启动时给不�
   图形入口会先 `AttachConsole` 借到父进程的控制台再执行，因此 `-h` / `-r` / `-ur`
   以及拼错的开关在两边表现完全一致：输出落到用户的窗口里，退出码也一样。
 
-最后一条是刻意设计：两个 exe 共用同一份源码，命令行语义（用法文本、未知开关判定、
+最后一条是刻意设计：两个命令行入口共用同一份源码，命令行语义（用法文本、未知开关判定、
 退出码契约、密码问答）只有**一处实现**。若让图形入口自己再解释一遍命令行参数，
 两边迟早分叉 —— 实测就出现过「`Auto7zGUI.exe -X real.txt` 静默忽略并照常压缩」，
 而 `Auto7z.exe -X` 正确报错，同一套参数给出两种结论。
@@ -574,8 +625,75 @@ PE 子系统这一个字段同时决定「cmd 等不等」与「启动时给不�
 旧代码在这种情况下完全不管注册表，于是一条指向某个盘符路径的旧注册就一直活着 ——
 U 盘拔掉之后资源管理器仍会去加载那个不存在的 dll，这是实打实的越界调用。
 
-**测试钩子不进交付物**：产品里供测试用的开关一律包在 `#if DEBUG` 里，
-Release 构建把整段编掉。目前有两处：
+**崩溃之后谁来收尾：两层兜底，边界很干净**
+
+程序被强杀（任务管理器「结束进程」/ `taskkill /F`）时，盘上会留下
+`job.lock`、`TaskState.json` 与半截产物目录。清理这件事有两层，**互不重叠**：
+
+| 层 | 在哪 | 管哪一段 | 什么时候失效 |
+|---|---|---|---|
+| 进程内 | `LostWakeupGuard` | 进程还活着，但后台线程结束后**唤醒 UI 的信号丢了**，`PushFrame` 永远不返回 | 进程本身死了就无效（定时器随进程消失） |
+| 进程外 | `Auto7zWatchdog.exe` | 进程本身死了，而用户**再也没打开过程序** | 只在任务真有 `job.lock` 时才动手 |
+
+启动恢复（`TaskStateService.CleanupStaleTask`）仍然是主路径 —— 看门狗只是
+补上「崩溃之后没人再启动程序」这一个空洞，它自己不判断该删什么。
+
+**`LostWakeupGuard` 的唯一判据是「worker 是否还活着」，不是「过了多久」。**
+早先那版是一个从任务开始计时的 10 分钟一次性定时器，到点无条件放开等待，
+把「兜底」实现成了「超时就放弃」：等待返回后调用方立刻关窗口，而 worker 仍在压缩 ——
+进程在任务中途结束，`MarkTaskFinished` 又把状态写成 done、删掉锁与标记，
+于是半套分卷在恢复侧等于「无残留」，永远清不掉。
+10 分钟对 100 GB + mx=9 根本不够（实测吞吐约 2.5 MB/s，要 11 小时以上）。
+任务跑多久都是它的正常耗时，只有「worker 已结束而唤醒没到」才是故障。
+
+**看门狗是第三个入口，编法与前两个完全同构。**
+它不是一个独立工程、也不是第二份源码 —— 它是 `Services/WatchdogRunner.cs`
+里一个类，整份文件包在 `#if WATCHDOG_ENTRY` 里，所以它**不存在于**
+`Auto7z.exe` 与 `Auto7zGUI.exe` 中（与 `Services/TestHooks.cs` 是同一套规矩）。
+入口由 `Auto7z_WPF.Watchdog.csproj` 把 `App.xaml` 从 `ApplicationDefinition`
+降级成 `Page` 来实现：WPF 不再自动生成 `Main`，只剩 `WatchdogRunner.Main` 一个。
+
+这一段**不碰任何产品类型**（不用 `AppPaths` / `LogService` / `MigrationGate`，
+数据目录与日志目录都由命令行参数传进来）。编译期它们同属一个程序集，
+编译器不会拦这条约束，所以由 `behaviorcheck` 的 BC28 静态断言把守。
+理由不是洁癖：看门狗的**全部意义**是在「产品已经不正常」时仍然能跑。
+一旦它去读 `AppPaths`、或借 `LogService` 写日志，就顺带触发了那些类背后
+一整条初始化链（搬迁写入闸、单实例、注册表探测），其中任何一环被上次崩溃
+留在不确定状态，看门狗就跟着起不来 —— 而「起不来」恰恰是它唯一不该有的结局。
+
+**看门狗是独立 exe、独立进程。**
+它要能在「产品已经崩了」的状态下工作，就不能依赖产品进程里的任何东西
+（线程、定时器、Dispatcher 回调都随进程一起消失）。
+它与产品的全部契约只有命令行参数和磁盘上的 `job.lock`。
+
+分工是单向的：
+
+```
+主程序（MarkTaskStarted 建锁成功之后）
+    └─ Process.Start("Auto7zWatchdog.exe", --pid/--start/--data/--launcher)
+          ├─ 核对 PID + 进程启动时间（识破 PID 重用）
+          ├─ WaitForExit 阻塞等到主进程结束（无超时：11 小时的任务也要等）
+          └─ 结束之后看 job.lock：
+                ├─ 没有锁       → 正常收工，静默退出
+                └─ 有锁且 PID 对得上 → Process.Start("Auto7z.exe -recover")
+                                       然后自己也退出（不等待、不复活）
+```
+
+**无限递归断在三处，任何一处成立就够**：
+
+1. 看门狗只在 `TaskStateService.MarkTaskStarted` 里启动 —— 恢复实例（`-recover`）
+   跑完 `CleanupStaleTask` 就退出，永远走不到那里；
+2. 看门狗给恢复实例设 `AUTO7Z_NO_WATCHDOG=1`，`WatchdogLauncher.IsSuppressed` 见到它一律不启动；
+3. 看门狗拉起恢复实例之后自己退出，不为恢复实例再起一个看门狗。
+
+恢复实例是最末端的叶子节点：它崩了就崩了，残留仍在盘上，下次正常启动照常清理 ——
+与没有看门狗时完全一致，不会更差。
+
+`-recover` 不是给人用的开关（它不在 `-h` 用法里，属于内部开关）。
+用户自己双击 `Auto7zWatchdog.exe` 时，它会把同目录的 `Auto7zGUI.exe` 拉起来再退出 ——
+它是一个 GUI 子系统的 exe，没有控制台也没有窗口，直接闪退会让用户以为程序坏了。
+
+**仅 DEBUG 的测试便利代码（Release 构建里整段编掉）。** 目前有两处：
 
 | 位置 | Release 中的状态 |
 |---|---|
@@ -595,22 +713,35 @@ Release 构建把整段编掉。目前有两处：
 
 ```powershell
 cd ..\testtools
-python run_regress.py         # 一键回归（59 项：30 个检查器 / 355 条子断言）
+python run_all_tests.py       # 全量：构建 → 20 个顶层套件 → 统一清理（推荐）
+python run_regress.py         # 一键回归（59 项 / 355 条子断言）
 python run_system_test.py     # 一键系统测试（20 项）
 python run_bench.py           # 性能基准（不判失败）
 ```
+
+`run_all_tests.py` 是唯一该用来收尾的入口：它先把 Debug/Release 与外壳扩展
+一起构建，再串行跑完全部套件（互不抢单实例与配置），最后统一清理一次。
+几个崩溃相关的套件单独跑也行，但**跨套件必须串行** —— 它们共用同一把测试锁。
+
+上面 20 个是**顶层**套件。`crashrecover_test.py`、`ownership_check.py` 这类不在顶层清单里，
+而是由 `run_regress.py` 内部再调一层（它的检查器表共 30 个脚本、355 条子断言），
+所以它们同样属于全量范围，只是不单独占一个顶层条目。
 
 **用 Debug 构建跑**：`--config Debug` 是默认值。依赖测试钩子的项
 （便携模式的 T22、拖拽的 `ui_feed_test.ps1`）在 Release 里会明确跳过 ——
 那不是失败，Release 本来就不带测试开关。
 
-单跑主回归：
+单跑某一套件（调试时用，参数见各脚本的 `-h`）：
 
 ```powershell
-python regress.py --app "..\Auto7z_WPF\Auto7z_WPF\bin\Debug\Auto7z.exe"
+python watchdog_test.py           # 看门狗专项（28 项）
+python taskkill_crash_test.py     # 强杀崩溃恢复（24 项）
+python crashrecover_test.py       # 崩溃残留清理（14 项）
+python watchdog_test.py --quick   # 只跑不涉及崩溃的场景（快）
 ```
 
-`regress.py` 的默认被测程序路径已失效，必须显式用 `--app` 指定。
+每个脚本都按 `PROJECT / "bin" / "<config>" / "Auto7z.exe"` 定位被测程序，
+`--config Release` 换构建、`--app <路径>` 指到别处。
 
 本项目的 `Services/Hash/HashingService.cs` 有专门的运行时探针（`testtools\cs\hashprobe`，
 已接进一键回归）：反射直调这个类，**对 18 种算法逐一**比对独立算出的标准摘要
@@ -633,4 +764,9 @@ python regress.py --app "..\Auto7z_WPF\Auto7z_WPF\bin\Debug\Auto7z.exe"
   （磁盘上真实存在、名字恰好以 `-` 开头的路径仍会被当成路径处理）
 - 未知开关的判定是**白名单**：只有 `-a` / `-z` / `-uz` / `-r` / `-ur` / `-h` 会生效，
   其余形如开关的参数（含 `/x`、`--help`）一律按未知处理并一次性全部报出。
-  两个入口行为一致：`Auto7zGUI.exe -X file` 同样以退出码 2 拒绝，不再静默忽略。
+  两个命令行入口行为一致：`Auto7zGUI.exe -X file` 同样以退出码 2 拒绝，不再静默忽略。
+  `-recover` 也是白名单成员，但它是内部开关（见「崩溃之后谁来收尾」），
+  不出现在 `-h` 用法里，也不承诺跨版本兼容。
+- 看门狗只在**任务真的建立了 `job.lock`** 之后才会被启动。所以：
+  「程序开着但没在跑任务时被强杀」不会触发任何清理（本来也没有残留要清）；
+  `Auto7zWatchdog.exe` 不在程序目录里时功能照常，只是少了「崩溃后自动再启动」这一层。

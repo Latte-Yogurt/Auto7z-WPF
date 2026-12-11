@@ -46,7 +46,8 @@ namespace Auto7z_WPF
 
             ShellCommandService.Parse(e.Args, out List<string> paths, out string mode,
                 out bool register, out bool unregister, out bool help, out bool fromShell,
-                out List<string> unknownSwitches, out List<string> conflictingSwitches);
+                out List<string> unknownSwitches, out List<string> conflictingSwitches,
+                out bool recover);
 
             // 两个可执行体由同一份源码编译，所以「命令行管道」这段逻辑在两边都存在。
             // 差别只有一个：Auto7z.exe 是 Console 子系统，天然带控制台；
@@ -127,6 +128,31 @@ namespace Auto7z_WPF
             // 崩溃恢复：上次进程若被强杀，会留下 IsRunning=true 的残留状态与半截产物目录，
             // 在这里按状态文件清理残片（分卷残片/半截归档），再继续正常启动。
             TaskStateService.CleanupStaleTask();
+
+            // —— 看门狗拉起的那一趟 ——
+            //
+            // 主程序被强杀后，Auto7zWatchdog.exe 会用 `-recover` 把自己再拉起一次，
+            // 目的只有一件：让上面那句 CleanupStaleTask 真的执行一遍。
+            // 它到达这里时恢复已经做完了，剩下的只是"按命令行语义干净退出"。
+            //
+            // **这一句的位置就是无限递归被断开的地方。**
+            //
+            // 环路是「主程序 → 起看门狗 → 看门狗 → 起主程序 → 又起看门狗」。
+            // 它在两处同时被切断，任何一处成立就够：
+            //
+            //   1. 这个 return 在任何任务逻辑之前 —— 恢复实例永远走不到
+            //      MarkTaskStarted，而看门狗只在 MarkTaskStarted 建锁成功之后才启动
+            //      （见 WatchdogLauncher.Start 的调用点）；
+            //   2. 看门狗给恢复实例带上了 AUTO7Z_NO_WATCHDOG=1，
+            //      WatchdogLauncher.IsSuppressed 见到它一律不启动。
+            //
+            // 恢复实例因此是最末端的叶子：它崩了就崩了，残留仍在盘上，
+            // 下次用户正常打开程序时照常清理 —— 与今天的行为完全一致，不会更差。
+            if (recover)
+            {
+                RunRecoveryOnly();
+                return;
+            }
 
             // 命令行语义一律在这条分支上处理 —— 两个入口共用，不再各写一份。
             // 未知开关必须报错并以退出码 2 结束：静默忽略会让调用方把「参数写错」
@@ -359,6 +385,39 @@ namespace Auto7z_WPF
             _singleInstance.Dispose();
             Shutdown();
             return;
+        }
+
+        /// <summary>
+        /// 只做崩溃残留恢复，然后退出。看门狗拉起的那一趟（<c>-recover</c>）走这里。
+        ///
+        /// **这个方法是整条恢复链的终点**：它不建锁、不启动看门狗、不跑任何任务。
+        /// 上面那句 <c>CleanupStaleTask</c> 已经把活干完了，这里只剩收尾。
+        ///
+        /// 为什么最后还要 <c>Shutdown</c> 而不是直接让方法返回：
+        /// 这是一个 WPF Application，返回 Startup 之后框架会进入自己的消息循环，
+        /// 进程不会退出 —— 看门狗拉起的那"一次额外的进程"就会变成常驻。
+        /// 必须显式关掉它。
+        ///
+        /// 为什么单独 KillAllRunningProcesses：父进程被强杀后 7z.exe 会成为孤儿并继续
+        /// 往分卷里写。恢复流程里的 KillOrphanSevenZip 已经处理了那种情况，
+        /// 但它只认"组件目录下那个 7z.exe"；这里是同一件事的另一半兜底 ——
+        /// 被本恢复实例间接拉起来的子进程不该被留在世上。
+        /// </summary>
+        private void RunRecoveryOnly()
+        {
+            try
+            {
+                SevenZipService.KillAllRunningProcesses();
+            }
+            catch
+            {
+                // 收尾失败不影响退出：进程马上要结束了，系统会回收它自己那棵子树。
+            }
+
+            // 退出码固定 0：这一趟存在的意义是"恢复已经跑过了"，
+            // 而恢复成功与否由它自己的日志负责说明。给调用方一个非 0 会让
+            // 任务计划之类的上层误以为"启动失败"。
+            Shutdown(0);
         }
 
         private void StartNormalMode()

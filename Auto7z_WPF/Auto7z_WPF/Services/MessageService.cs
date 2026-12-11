@@ -2,6 +2,7 @@ using System;
 using System.Threading;
 using System.Windows;
 using System.Windows.Threading;
+using System.Media;
 
 namespace Auto7z_WPF.Services
 {
@@ -23,6 +24,7 @@ namespace Auto7z_WPF.Services
         /// <param name="logMessage">拼好的日志文案。</param>
         public void ShowError(string detail, out string logMessage)
         {
+            SystemSounds.Hand.Play();
             logMessage = Compose(ErrorHeadingKey, "Error: ", detail);
             Show(logMessage, ErrorTitleKey, "Error");
         }
@@ -38,6 +40,7 @@ namespace Auto7z_WPF.Services
         /// <param name="logMessage">拼好的日志文案。</param>
         public void ShowInfo(string detail, out string logMessage)
         {
+            SystemSounds.Beep.Play();
             logMessage = Compose(InfoHeadingKey, "Info: ", detail);
             Show(logMessage, InfoTitleKey, "Info");
         }
@@ -47,6 +50,7 @@ namespace Auto7z_WPF.Services
         /// <param name="logMessage">拼好的日志文案。</param>
         public void ShowWarning(string detail, out string logMessage)
         {
+            SystemSounds.Exclamation.Play();
             logMessage = Compose(WarningHeadingKey, "Warning: ", detail);
             Show(logMessage, WarningTitleKey, "Warning");
         }
@@ -57,6 +61,7 @@ namespace Auto7z_WPF.Services
         /// <returns>用户选了「是」返回 true。</returns>
         public bool AskYesNo(string detail, out string logMessage)
         {
+            SystemSounds.Asterisk.Play();
             logMessage = detail;
 
             var app = Application.Current;
