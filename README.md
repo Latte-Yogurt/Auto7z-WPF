@@ -26,9 +26,11 @@ Drag files onto the window, or right-click them in Explorer and pick **Compress 
 
 ### How to start it
 
-The program ships as two executables built from the same source, with the same
-compression engine and the same configuration. Which one you start decides
-whether a console is involved at all.
+The solution builds **three executables from the same source**, with the same
+compression engine and the same configuration. Two of them are for you to start,
+and which one you pick decides whether a console is involved at all. The third,
+`Auto7zWatchdog.exe`, is started by the program itself and is never meant to be
+launched by hand.
 
 | How you start it | Main window | Progress shown in | Asks you by |
 |---|---|---|---|
@@ -45,22 +47,26 @@ ask through small dialogs (`MessageWindow` / `PasswordWindow`).
 The command-line mode borrows the console it was started from, so its output
 and its questions land in the window you typed the command into.
 
-#### Two executables
+#### Three executables, one solution
 
-The program is built twice from the same source:
+One `Auto7z_WPF.sln`, three projects, three exes — all compiled from the same source:
 
 | Executable | Subsystem | Used for |
 |---|---|---|
 | `Auto7z.exe` | console | the command line only — `cmd` waits for it, so `Y/N` answers and passwords typed at the prompt reach the program. With no arguments it prints the usage and exits with code 2; it never opens the main window |
 | `Auto7zGUI.exe` | GUI | double-click, Start-menu / desktop shortcut, Explorer context menu, dropping files on it — never creates a console window, not even for a frame. When started **with switches** it attaches to the parent console first and then follows exactly the same command-line pipeline as `Auto7z.exe` |
+| `Auto7zWatchdog.exe` | GUI | started by the product itself right after a task takes its lock; waits for the main process to die and then relaunches it with `-recover`. Never launched by hand — double-clicking it redirects to `Auto7zGUI.exe` |
 
 A single executable cannot do both: the PE subsystem field decides whether
 `cmd` waits for the process *and* whether Windows allocates a console at
 launch. Use `Auto7z.exe` when typing commands, `Auto7zGUI.exe` for the
 graphical entries.
 
-Both share the same single-instance mutex and named pipe, so a second launch
-of either one hands its file list to the instance that is already running.
+`Auto7z.exe` and `Auto7zGUI.exe` share the same single-instance mutex and named
+pipe, so a second launch of either one hands its file list to the instance that is
+already running. The watchdog deliberately does **not** take that mutex: it is a
+child of the running product, and competing for the same name would make the two
+shut each other out.
 
 ### Requirements
 
@@ -78,6 +84,8 @@ Auto7z-WPF/
 │   └── Auto7z_WPF/
 │       ├── Auto7z_WPF.csproj      console build → Auto7z.exe (command line)
 │       ├── Auto7z_WPF.Gui.csproj  GUI build → Auto7zGUI.exe (all graphical entries)
+│       ├── Auto7z_WPF.Watchdog.csproj  watchdog build → Auto7zWatchdog.exe
+│       ├── Auto7z_Watchdog body: Services/WatchdogRunner.cs (#if WATCHDOG_ENTRY)
 │       ├── App.xaml.cs      startup, run-mode dispatch, single instance
 │       ├── MainWindow.xaml  main window
 │       ├── ProcessWindow.xaml  progress window (context-menu / drag mode)
@@ -106,8 +114,10 @@ The C# project:
 ```
 
 `msbuild` is usually not on `PATH` — use the full path above, or run from a Visual Studio developer prompt.
-The solution contains two projects, so this produces **both** `bin\<Configuration>\Auto7z.exe`
-(console, command line) and `bin\<Configuration>\Auto7zGUI.exe` (GUI, all graphical entries).
+The solution contains three projects, so this produces **all three**:
+`bin\<Configuration>\Auto7z.exe` (console, command line),
+`bin\<Configuration>\Auto7zGUI.exe` (GUI, all graphical entries) and
+`bin\<Configuration>\Auto7zWatchdog.exe` (the watchdog that triggers crash-residue cleanup).
 
 The shell extension, in two steps — the first builds the build tool itself, the second builds the component with it:
 
@@ -259,7 +269,9 @@ These are deliberate. Do not re-list them as follow-up items during review:
 
 ### 启动方式
 
-程序编成两个可执行体，共用同一套源码、压缩引擎与配置。启动哪一个，决定这次有没有控制台。
+一个解决方案编出**三个可执行体**，共用同一套源码、压缩引擎与配置。
+其中两个由你启动，启动哪一个决定这次有没有控制台；第三个 `Auto7zWatchdog.exe`
+由程序自己拉起，不供人手动启动。
 
 | 启动方式 | 主窗口 | 进度显示在 | 用什么方式问你 |
 |---|---|---|---|
@@ -274,21 +286,24 @@ These are deliberate. Do not re-list them as follow-up items during review:
 
 命令行模式会**借用启动它的那个控制台**，所以输出和提问都落在你敲命令的那个窗口里。
 
-#### 两个可执行体
+#### 三个可执行体，一个解决方案
 
-同一份源码编出两份：
+一个 `Auto7z_WPF.sln`、三个工程、三个 exe —— 编的是同一份源码：
 
 | 可执行体 | 子系统 | 用途 |
 |---|---|---|
 | `Auto7z.exe` | Console | 只做命令行 —— `cmd` 会等它跑完，所以 `Y/N` 与密码输入不会被提示符抢走。不带任何参数时打印用法并以退出码 2 结束，不再拉起主窗口 |
 | `Auto7zGUI.exe` | GUI | 双击、开始菜单 / 桌面快捷方式、资源管理器右键菜单、把文件拖到它上面 —— 全程不创建控制台窗口，一帧闪都没有。**带开关参数时**它会先附加到父控制台，再走与 `Auto7z.exe` 完全相同的命令行管道（见下） |
+| `Auto7zWatchdog.exe` | GUI | 任务建锁之后由主程序自己拉起，等到主进程结束、盘上还留着锁时用 `-recover` 再拉一次。**不供人手动启动** —— 双击它会被重定向到 `Auto7zGUI.exe` |
 
 单文件做不到两者兼得：PE 子系统这一个字段同时决定「`cmd` 等不等它跑完」
 和「启动时 Windows 给不给它分配控制台」。敲命令用 `Auto7z.exe`，
 图形入口用 `Auto7zGUI.exe`。
 
-两者的单实例互斥名与命名管道是同一套，所以再启动其中任何一个，
-都会把文件列表交给已经在跑的那个实例。
+`Auto7z.exe` 与 `Auto7zGUI.exe` 的单实例互斥名与命名管道是同一套，所以再启动
+其中任何一个，都会把文件列表交给已经在跑的那个实例。
+看门狗**刻意不参与**那把互斥：它是主程序的子进程，去抢同一个名字只会让两者
+互相顶掉。
 
 ### 环境
 
@@ -306,6 +321,8 @@ Auto7z-WPF/
 │   └── Auto7z_WPF/
 │       ├── Auto7z_WPF.csproj      Console 构建 → Auto7z.exe（命令行）
 │       ├── Auto7z_WPF.Gui.csproj  GUI 构建 → Auto7zGUI.exe（所有图形入口）
+│       ├── Auto7z_WPF.Watchdog.csproj  看门狗构建 → Auto7zWatchdog.exe
+│       ├── 看门狗本体：Services/WatchdogRunner.cs（整份包在 #if WATCHDOG_ENTRY 里）
 │       ├── App.xaml.cs      启动流程、运行方式分流、单实例
 │       ├── MainWindow.xaml  主窗口
 │       ├── ProcessWindow.xaml  进度窗口（右键菜单 / 拖拽模式）
@@ -333,8 +350,9 @@ C# 部分：
 ```
 
 `msbuild` 通常不在 `PATH` 上 —— 用上面的完整路径，或从 Visual Studio 开发者命令行里跑。
-解决方案里有两个工程，所以这一步会同时产出 `bin\<Configuration>\Auto7z.exe`（Console，命令行）
-与 `bin\<Configuration>\Auto7zGUI.exe`（GUI，所有图形入口）。
+解决方案里有三个工程，所以这一步会同时产出 `bin\<Configuration>\Auto7z.exe`（Console，命令行）、
+`bin\<Configuration>\Auto7zGUI.exe`（GUI，所有图形入口）与
+`bin\<Configuration>\Auto7zWatchdog.exe`（看门狗，崩溃后负责触发残留清理）。
 
 右键菜单组件，两步走 —— 第一步编译构建工具本身，第二步用它编译组件：
 
@@ -427,7 +445,7 @@ Auto7z.exe -ur
 
 便携模式由磁盘事实判定（程序旁是否存在 `.config` 目录），配置里没有这个开关。
 便携模式下右键菜单被**硬性禁用**：启动时撤掉陈旧注册、`-r` 直接拒绝、`SetLanguage` 短路返回——
-不只是"切换那一刻注销一次"。原因见「两个可执行体」一节：便携启动的进程根本不进切换分支，
+不只是"切换那一刻注销一次"。原因见「三个可执行体，一个解决方案」一节：便携启动的进程根本不进切换分支，
 只做切换期注销会留下一条指向移动盘上 dll 的注册，资源管理器随后就会去加载一个不存在的路径。
 
 ### 外部依赖
