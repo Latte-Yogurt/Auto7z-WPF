@@ -745,13 +745,56 @@ def case_checksum_cancel_keeps_archive(res, prod, src_root, src_file, size_bytes
 
 
 def case_crash_recovery(res, prod, src_root, src_file):
-    """中途强杀 + 重启：半截产物目录要被收掉，状态不卡在进行中。"""
+    """中途强杀 + 重启：半截产物目录要被收掉，状态不卡在进行中。
+
+    **断言必须盯「残留目录还在不在」，不能只看状态是否收敛。**
+
+    2.5.5 修的现场缺陷就是从这条用例漏出去的：旧版本只断言
+    `state` 不卡在 active/cleaning，而当时的实现会把状态写成 done、
+    删掉锁，却把目录（含一个 `.tmp` 孤儿）留在盘上 ——
+    状态收敛了、用例绿了，用户的磁盘上还躺着 10 GB 残片。
+
+    所以这里补三条，全部针对**磁盘事实**：
+      A 残留产物目录必须整体消失（连空壳都不留）
+      B 残留目录里不许剩 `.tmp` / 分卷 / `.auto7z-owner` 任何一项
+      C 清理动作必须留下带该目录路径的日志（没有日志就无法定位现场）
+
+    **强杀时机必须落在「正在写盘」的窗口里，否则本用例会假绿。**
+    早先用 `time.sleep(20)` 固定等待，在快盘上 3 GB 可能已经压完 ——
+    此时归档是完整的，产品按「已完成」保留产物是**正确行为**，
+    而用例却会把它当成「残留没删掉」报错（实测踩到过一次）。
+    现在改成**等到出现 `.tmp` 才杀**：7-Zip 写分卷时当前卷一定叫
+    `x.7z.NNN.tmp`，它的存在就是「还没写完」的确定信号。
+    """
     print("")
     print("=== 三、强杀后重启的状态收敛 ===")
 
     prod.write_config(GenerateSHA256=False)
     proc = prod.spawn(["-z", str(src_file)])
-    time.sleep(20)
+
+    # 等到产物目录里出现 `.tmp`（= 确实在写盘），而不是固定睡若干秒。
+    # 超时则说明样本太小、压缩太快，此时如实跳过而不是给出错误结论。
+    deadline = time.time() + 600
+    saw_tmp = False
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        d_now = newest_dir(src_root)
+        if d_now is not None and d_now.is_dir():
+            try:
+                if any(p.name.endswith(".tmp") for p in d_now.iterdir()):
+                    saw_tmp = True
+                    break
+            except OSError:
+                pass
+        time.sleep(0.2)
+
+    if proc.poll() is not None:
+        res.skip("强杀后重启的状态收敛", "压缩在观察窗口内自行完成，未命中写入中窗口")
+        return
+
+    if not saw_tmp:
+        log("!! 未观察到 .tmp（可能刚好在分卷切换点），仍继续强杀")
 
     d = newest_dir(src_root)
     before_dirs = len(product_dirs(src_root))
@@ -763,6 +806,10 @@ def case_crash_recovery(res, prod, src_root, src_file):
         time.sleep(0.5)
     log("强杀前产物目录 %d 个；强杀后残留目录 %s"
         % (before_dirs, d.name if d is not None else "无"))
+
+    # 记录残留目录里有哪些东西（用于后面的「一项都不许剩」断言）
+    residue_before = sorted(p.name for p in d.iterdir()) if d is not None and d.is_dir() else []
+    log("残留内容: %s" % residue_before)
 
     # 重启做一个小任务，触发启动时残留清理。
     small = src_root / "probe"
@@ -779,6 +826,42 @@ def case_crash_recovery(res, prod, src_root, src_file):
     res.add("强杀后重启能正常执行新任务", code == 0, "退出码=%s" % code)
     res.add("重启后任务状态未卡在 active/cleaning", not stale,
             ("状态仍为进行中：" + " ".join(state_text.split())) if stale else "已收敛")
+
+    # —— 以下是 2.5.5 补的磁盘事实断言 ——
+
+    # A 残留目录整体消失
+    if d is None:
+        res.skip("残留产物目录已整体删除", "本次未观察到残留目录")
+    else:
+        gone = not d.exists()
+        res.add("残留产物目录已整体删除", gone,
+                "目录%s" % ("已删" if gone else "**仍存在**"))
+
+        # B 一项都不许剩（空壳也算没清干净）
+        if gone:
+            res.add("残留目录内无任何遗留（含 .tmp）", True, "目录已不存在")
+        else:
+            left = sorted(p.name for p in d.iterdir()) if d.is_dir() else []
+            res.add("残留目录内无任何遗留（含 .tmp）", len(left) == 0,
+                    "剩余: %s" % left if left else "空壳仍在（内容已清空但目录未删）")
+
+    # C 清理必须留痕
+    issue_log = prod.cfg_dir / "Logs"
+    log_text = ""
+    if issue_log.is_dir():
+        for f in sorted(issue_log.glob("Auto7z_Issue_*.log")):
+            try:
+                log_text += f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+
+    if d is None:
+        res.skip("清理动作有日志且带目录路径", "本次未观察到残留目录")
+    else:
+        mentioned = str(d).lower() in log_text.lower()
+        res.add("清理动作有日志且带目录路径", mentioned,
+                "日志提到该目录" if mentioned else
+                ("**日志未提到该目录**（共 %d 字符）" % len(log_text)))
 
 
 def case_extract_roundtrip(res, prod, src_root, src_file, size_bytes, timeout_s):

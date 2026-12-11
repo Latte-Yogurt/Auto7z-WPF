@@ -186,11 +186,31 @@ GOOD_JOB = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
 # 契约词从产品源码解析，测试侧不再出现字面量，避免与产品悄悄失配。
 
 
+def make_real_archive(target_7z):
+    """用产品自带的 7z 造一个**真正完整**的归档。
+
+    为什么不再写 `"PAYLOAD"` 这种假内容：
+    2026-12-11 的策略调整之后，「产物是否完整」由 `7z t` 判定 ——
+    假内容会被判成「不完整」从而被清理掉，而 C1/D1/E1/G1 四个场景
+    要的恰恰是「一个完整但来历不明的归档必须保留」。
+    所以夹具必须是真的能被 7-Zip 打开的归档，否则测的就不是产品行为。
+    """
+    sevenz = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "Resources", "Modules", "7z.exe")
+    if not os.path.isfile(sevenz):
+        sevenz = "7z"
+    src = Path(SDK) / "_archive_src.txt"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_text("REAL_ARCHIVE_PAYLOAD", encoding="utf-8")
+    subprocess.run([sevenz, "a", "-t7z", "-y", str(target_7z), str(src)],
+                   capture_output=True, text=True, errors="replace")
+    return Path(target_7z).is_file()
+
+
 def mkdir_with_marker(parent, name, job_id, marker_name=MARKER):
     """建一个名字符合产品格式的目录，按需写入标记。"""
     d = Path(parent) / name
     d.mkdir(parents=True, exist_ok=True)
-    (d / "archive.7z").write_text("PAYLOAD", encoding="utf-8")
+    make_real_archive(d / "archive.7z")
     if job_id:
         content = (job_id + "\n2026-11-23T00:00:00.0000000Z\n")
         (d / marker_name).write_text(content, encoding="utf-8")
@@ -291,7 +311,7 @@ def main():
     name = product_dir_name("linkmarker")
     d = Path(work) / name
     d.mkdir(parents=True, exist_ok=True)
-    (d / "archive.7z").write_text("PAYLOAD", encoding="utf-8")
+    make_real_archive(d / "archive.7z")
 
     link = d / MARKER
     made = False

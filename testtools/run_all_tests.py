@@ -120,6 +120,22 @@ SUITES = [
     ("legacy_suites.py",     [], 2400, "历史脚本接入（9 脚本 × 双构建）"),
     ("run_system_test.py",   [], 2400, "系统端到端"),
     ("run_regress.py",       [], 3600, "主回归"),
+    # 强制终止（taskkill / 任务管理器「结束进程」）下的崩溃恢复。
+    #
+    # **为什么必须独立存在，不能靠 crashrecover_test 顶替**：
+    # 那个套件用 `proc.kill()`（Python 的 TerminateProcess），而现场是
+    # 任务管理器结束进程 —— 父进程被杀时 7z 子进程往往还在写盘，
+    # Windows 还要回收一批句柄，恢复流程面对的磁盘状态并不相同。
+    # 2.5.5 之前没有这个套件，crashrecover_test 全绿，而现场「崩溃后残留没被删掉」
+    # 与「已完成的归档被删掉」两件事都真实存在。测试绿了不等于功能对。
+    #
+    # 它同时守住两个方向：该清的清掉、**该留的留下**（算校验值时强杀，
+    # 归档已完整落地，绝不能被当残片删除）。只守一边会退化成
+    # 「永不清理」或「继续丢数据」。
+    #
+    # 放在主回归之后：它每个场景都要真压 1~3 GB，属于耗时档。
+    ("taskkill_crash_test.py", [], 3600, "强制终止崩溃恢复（taskkill 双向断言）"),
+    ("watchdog_test.py",     [], 2400, "看门狗：强杀后自动清理 / 破环 / 图标外行为"),
     # 组合矩阵：运行方式 × 等级 × 分卷 × 格式 × 时长 × 入口，
     # 并且**故意制造故障**（占用/强杀/缺卷）验证产品的异常反应。
     # 放在主回归之后：它是唯一按「矩阵 × 故障注入」成倍放大的套件，
@@ -295,7 +311,16 @@ def run_suites(only=None, extra_args=None):
 #: 对应目录就删不掉（WinError 32）—— 那是「清理器有时删不掉 bin/obj」的
 #: 实际主因。只杀这些**项目自己的**进程名，不碰 7z.exe（那是外部工具，
 #: 且产品可能正在用它；强杀会污染正在跑的任务）。
-STRAY_PROCESS_NAMES = ("Auto7z.exe", "Auto7zGUI.exe")
+#:
+#: `Auto7zWatchdog.exe` 必须在这里。
+#:
+#: 它不是"顺手加上"的：看门狗的存活时间**等于被测进程的整个生命周期**，
+#: 而任何一次 `taskkill /F` 崩溃用例结束之后，看门狗都会拉起一个恢复实例。
+#: 若测试在这一刻收尾，留下的看门狗就会一直等那个已经不存在的 PID ——
+#: 它是 `WaitForExit` 阻塞在句柄上，不会自己超时。下一次跑测试时
+#: 它仍然挂着，并且**继续持有 Auto7zWatchdog.exe 的映像**，于是 `bin\`
+#: 删不掉，收尾清理报 WinError 32。这正是本清单存在的理由。
+STRAY_PROCESS_NAMES = ("Auto7z.exe", "Auto7zGUI.exe", "Auto7zWatchdog.exe")
 
 
 def reap_stray_products(verbose=True):

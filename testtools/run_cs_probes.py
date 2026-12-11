@@ -370,6 +370,28 @@ def main():
         else:
             r.status, r.detail = judge_report_file(work / "verify.txt", code)
 
+    # 「准备中…」必须由**进度事件**产生，而不是靠窗口初始值。
+    #
+    # 2.5.5 修的真实缺陷：右键菜单入口有这句（ProcessWindow 的 XAML 默认文案），
+    # 而 GUI 主窗口与命令行两条路径从来没有 —— 大文件在真正开压前要扫体积、
+    # 建目录、提取组件，这期间界面停在模式名上、命令行一行不输出，用户以为程序没反应。
+    #
+    # 这条探针盯的是文案生成与分发逻辑（GetStageText / GetProgressDisplayText /
+    # UpdateProgress），三个入口共用它，所以一处成立即三处成立；
+    # 真实进程路径另由 taskkill_crash_test.py 与控制台探针覆盖。
+    #
+    # 三语都跑：文案是词典里的键，漏一种语言时那种语言的界面会退回硬编码兜底，
+    # 只有真的逐个跑才看得出来。
+    for lang in ("zh-CN", "zh-TW", "en-US"):
+        r = add("progprep", "准备阶段文案在三个入口都成立 (%s)" % lang)
+        if ensure_tool(r):
+            code, text = run(tool("progprep"), [work, app, lang])
+            r.raw, r.code = text, code
+            if is_release_skip(code, text):
+                r.status, r.detail = "跳过", "Release 构建无测试钩子"
+            else:
+                r.status, r.detail = judge_report_file(work / "progprep.txt", code)
+
     r = add("chromecheck", "无边框窗口标题栏命令绑定（关闭/最小化）")
     if ensure_tool(r):
         code, text = run(tool("chromecheck"), [work, app])

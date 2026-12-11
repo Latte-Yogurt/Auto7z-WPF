@@ -34,7 +34,7 @@
 
 ```powershell
 python lifecyclecheck.py "<项目根>"     # L1–L7 全部符合才合格
-python test_lifecycle.py                # 基础设施自检（10 项）
+python test_lifecycle.py                # 基础设施自检
 ```
 
 理由与细则见 `TEST_LIFECYCLE.md`。
@@ -53,7 +53,7 @@ python test_lifecycle.py                # 基础设施自检（10 项）
 | `run_cs_probes.py` | 四个探针的 `run()` 调用漏了，沿用上一个探针的变量 | **探针从未执行，却显示通过** |
 | `appearancecheck.py` K4 | 正则用 `\s`（含换行），两种风格互相重叠 | 40 个文件全被误报成风格混用 |
 | `run_system_test.py` | 新函数里的 `NameError` 被 `try/finally` 吞掉 | 新增项根本没跑，仍显示「18 项失败 0」 |
-| `run_cs_probes.py` | 清理阶段 `safe_rmtree` 未 import | 20 项全过，但退出码 1 |
+| `run_cs_probes.py` | 清理阶段 `safe_rmtree` 未 import | 全过但退出码 1 |
 | 19 个测试工具 | 零引用，从未被任何套件调用 | 其中 4 个一调用就 `NameError` 崩溃 |
 
 仓库里**没有** `mutation_suite.py`（截至 2026-11-29 全仓检索 0 命中），
@@ -207,7 +207,7 @@ python clean_test_artifacts.py --yes  # 真删（必须在全部测试结束后�
  menuprobe     [通过]     点击槽位分派：压缩/解压 × 两种调用形态
  ...
 --------------------------------------------------------------------------
- 合计 20 项：通过/完成 20，失败 0，跳过 0
+ 合计 24 项：通过/完成 24，失败 0，跳过 0
 ```
 
 ```powershell
@@ -292,7 +292,7 @@ subprocess.run([sys.executable, "splitvol_test.py", "--app", app],
 | 并行（同时两个） | 第二个被拒 | 退出码 2 + 明确提示 |
 
 
-- **回归**（`run_regress.py`）：主回归 T01–T22 + 静态检查 + 命名/region/行为/防护检查 + 词典一致性 + 注册契约 + 改名残留 + 删除守卫运行时验证 + 结果颜色契约运行时验证 + **本项目计算服务运行时验证** + 幽灵注册检查 + **死代码审查** + **崩溃残留清理**（共 16 项）
+- **回归**（`run_regress.py`）：主回归 T01–T22 + 静态检查 + 命名/region/行为/防护检查 + 词典一致性 + 注册契约 + 改名残留 + 删除守卫运行时验证 + 结果颜色契约运行时验证 + **本项目计算服务运行时验证** + 幽灵注册检查 + **死代码审查** + **崩溃残留清理** + **强制终止崩溃恢复**（共 59 项）
 - **系统**（`run_system_test.py`）：命令行模式、加密包密码交互、多文件 Y/N、分卷压缩/解压、外壳扩展、界面检查（共 20 项）
 
 跑完会自动清理临时目录，删除带白名单校验（见下面的「临时目录与删除边界」）。
@@ -303,13 +303,13 @@ subprocess.run([sys.executable, "splitvol_test.py", "--app", app],
 testtools/
 ├── README.md              本文件
 ├── run_all_tests.py       全量入口：构建 → 跑完全部套件 → 统一清理（推荐）
-├── run_cs_probes.py       一键跑完 cs\ 下全部 C# 探针（20 项，带结果表）
-├── run_regress.py         一键回归测试（58 项）
+├── run_cs_probes.py       一键跑完 cs\ 下全部 C# 探针（24 项，带结果表）
+├── run_regress.py         一键回归测试（59 项）
 ├── run_system_test.py     一键系统测试（20 项）
 ├── run_bench.py           一键性能基准（不判失败）
 ├── test_temp.py            测试临时文件位置管理：把 TEMP 统一指向
 │                          %LOCALAPPDATA%\Temp\Auto7z-WPF_Test_temp
-├── clean_test_artifacts.py 收尾清理：临时目录 + bin/obj/objgui/Auto7zShell\build
+├── clean_test_artifacts.py 收尾清理：临时目录 + bin/obj/objgui/objwatchdog/Auto7zShell\build
 │                          + __pycache__ / uifreeze 基线 / *_wpftmp.csproj
 ├── run_lock.py             一键入口的串行锁（测试与清理互斥）
 ├── safe_ops.py            临时目录与安全删除（白名单校验）
@@ -318,12 +318,15 @@ testtools/
 ├── test_env.py            数据目录隔离：把产品的 AUTO7Z_DATA_ROOT 指到 %TEMP%
 ├── config_guard.py        配置隔离：清空 / 还原真实配置、单实例闸门、便携配置检测
 ├── splitvol_test.py       分卷压缩 / 分卷解压专项（三种模式对分卷的处理，48 项）
-├── crashrecover_test.py    崩溃残留清理专项测试（5 场景 13 项：强杀进程后分卷残片清理）
+├── crashrecover_test.py    崩溃残留清理专项测试（5 场景 14 项：强杀进程后分卷残片清理）
+├── taskkill_crash_test.py  强制终止崩溃恢复（10 场景 24 项：taskkill 强杀 × 双向断言 × PID 重用 × 首次运行）
+├── watchdog_test.py       看门狗专项（28 项：强杀后不重启由看门狗自动清理 / 破环 /
+│                         静默退场 / 人工双击重定向 / /T 退化为下次启动清理）
 ├── heuristic_probe.py     启发式探测（找不符合文档契约的行为，24 项实测，不判失败只列可疑）
 ├── cs_check.py            静态检查：命名类型一致性、文档标签、路径边界、空 catch
 ├── namecheck.py           命名风格一致性：字段/属性/方法/局部变量各自风格
 ├── regioncheck.py         region 结构：配对、嵌套 ≤1、跨度 ≤150 行
-├── behaviorcheck.py       行为约束断言（BC1–BC18）
+├── behaviorcheck.py       行为约束断言（BC1–BC32）
 ├── guardcheck.py          破坏性操作防护检查（safe_ops 规则还在不在、拦不拦得住）
 ├── shellreg_check.py      外壳扩展注册/注销契约：Approved 两边必须指向同一个键
 ├── renamecheck.py         改名残留：旧名必须清零、新名定义与引用一致
@@ -774,11 +777,12 @@ cd "<项目根目录>\testtools"
 python regress.py --app "..\Auto7z_WPF\Auto7z_WPF\bin\Debug\Auto7z.exe"
 ```
 
-`regress.py` 的默认被测程序路径已失效（原因见文末「注意事项」），所以**必须**用 `--app` 指定：
+`regress.py` 默认按 `PROJECT / "bin" / "<config>" / "Auto7z.exe"` 定位被测程序，
+所以不带参数直接跑就行。要换构建或换位置：
 
 ```powershell
-python regress.py --app "C:\path\to\Auto7z.exe"   # 指定被测程序
-python regress.py --config Release                 # 配合同上使用
+python regress.py --config Release                 # 换构建
+python regress.py --app "C:\path\to\Auto7z.exe"    # 指到别处
 ```
 
 脚本会：
@@ -1095,7 +1099,7 @@ python check_reg.py
 | 命名风格一致 | `namecheck.py` | 字段/常量/属性/方法/局部变量各自的风格，**判失败** |
 | region 结构一致 | `regioncheck.py` | 配对、嵌套 ≤1、跨度 ≤150 行 |
 | 手工诊断工具均可执行 | `manual_tools_check.py` | 把 `check_reg` / `diff_reg` / `ack_negative_test` / `raw_pipe_test` / `mutation_runner` / `replay_session_edits` 这 6 个**只能手工敲**的工具串起来跑一遍，**只验「还跑得起来」**（退出码在允许集合内、无未处理异常），**不在回归里复制它们各自的业务判据**。加这一项的理由：这些工具从未进入任何自动化，历史上出现过「19 个工具零引用，其中 4 个一调用就 NameError 崩溃」，坏了没人知道 |
-| 行为约束成立 | `behaviorcheck.py` | BC1–BC18，18 条关键行为断言（BC14–BC18 是 2.5.4 产物丢失路径的守卫） |
+| 行为约束成立 | `behaviorcheck.py` | BC1–BC32，32 条关键行为断言。BC14–BC18 是 2.5.4 产物丢失路径的守卫；BC19 守「准备中」文案；BC20–BC22 守「崩溃恢复不许删完整归档 / 查不清不许当损坏 / 首次运行无组件也要能清理」；BC23–BC28 与 BC30 是**看门狗**的结构守卫（只在建锁后启动 / 破坏环变量双向一致 / 整份包在 `#if WATCHDOG_ENTRY` 里 / 不依赖产品类型 / 只写问题日志）；BC29、BC31、BC32 钉住三个 exe 各自的图标声明。**注意这一项只能证明「源码里写着这句话」**，运行时行为由 `watchdog_test.py` 覆盖 |
 | 破坏性操作防护完好 | `guardcheck.py` | `safe_ops.py` 的四条规则还在不在、拿真实危险输入实测拦不拦得住 |
 | 三语词典键集合一致 | `find_dead2.py` | 各语言键数相等且无「多出」的键 |
 | 残留目录归属校验 | `ownership_check.py` | 崩溃恢复的删除白名单：名字符合产物格式且带本次 `JobId` 标记的目录才允许清理；无标记、`JobId` 不匹配、标记是链接一律保留。夹具用的目录名必须符合 **`<源名>_<压缩文件\|解压文件>_<16 位 hash>`** —— 按「43 个字符」之类旧长度判据识别会在格式变更后静默匹配不到，从而报出一个并未赢得的通过 |
@@ -1174,9 +1178,16 @@ python check_reg.py
 
 ## 注意事项
 
-- **部分脚本里的路径是写死的**。`regress.py` 开头还写着一个**旧目录结构**的
-  `PROJECT` 常量（指向一个已经不存在的 `Auto7z_WPF\Auto7z_WPF`，注意没有 `\ Project` 段）：
-  - `regress.py` 用 `--app` 指定被测程序即可，词典目录会从被测程序位置反推；
+- **不要再写死绝对路径**。项目曾把所有检查脚本的默认路径钉在
+  `C:\Users\...\Desktop\VSProject\Auto7z Project\...` 上，换一台机器就
+  `SystemExit(2)`；更糟的是「路径不存在 → 扫到 0 个文件 → 什么都不报 →
+  退出码 0」，把「没检查」伪装成「通过」。现在统一走 `projectpaths.py`：
+
+  - 默认值由 `projectpaths.project_root()` 从脚本位置向上找（认
+    `Auto7z_WPF` 与 `testtools` 并列的那一层），可用 `AUTO7Z_PROJECT_ROOT`
+    或命令行第一个参数覆盖；
+  - `guard_scan()` 保证「扫到 0 个文件」以退出码 2 结束，而不是报成功；
+  - `regress.py` 按 `PROJECT / "bin" / "<config>" / "Auto7z.exe"` 定位被测程序；
   - `find_dead2.py`、`cs_check.py`、`namecheck.py`、`regioncheck.py`、`behaviorcheck.py`、`shellreg_check.py`、`renamecheck.py`、`tipcheck.py` 都可以传路径参数，默认指向当前工程。
     `tipcheck.py` 两种入参都收：传产品源码根（和其它工具一致），或传 `--dir <语言词典目录>`；
     阈值可用 `--max-width` 调整，`--json` 给机器可读输出。
@@ -1187,6 +1198,11 @@ python check_reg.py
 - **入口分成两个 exe**：`Auto7z.exe` 只做命令行（不带参数时打印用法并以退出码 2 结束），
   `Auto7zGUI.exe` 只做图形（双击 / 开始菜单 / 右键 / 拖拽）。
   `run_regress.py` 与 `shellproto` 已按入口选 exe：需要「启动一次让它重建配置」的用例走图形入口。
+
+  **第三个 exe 是 `Auto7zWatchdog.exe`**，它不该被测试当成「被测程序」——
+  它是被测对象，由 `watchdog_test.py` 专门覆盖。其它套件跑任务时它会自动出现，
+  所以凡是**不测看门狗**的场景都要设 `AUTO7Z_NO_WATCHDOG=1` 把它抑制掉，
+  否则「残留是谁清的」不可归因（恢复实例与测试自己的重启会抢同一把锁）。
 
   **但带开关参数时两个入口走同一条命令行管道**：图形入口会先 `AttachConsole` 借到父控制台，
   再执行与命令行入口完全相同的 `RunConsolePipeline`。所以测开关行为时两个 exe 可以直接互换——

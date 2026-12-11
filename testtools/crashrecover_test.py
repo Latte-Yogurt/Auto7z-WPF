@@ -66,6 +66,7 @@ class Result(object):
     def __init__(self):
         self.items = []
         self.failed = 0
+        self.skipped = 0
 
     def add(self, name, ok, detail=""):
         self.items.append((name, ok, detail))
@@ -73,10 +74,24 @@ class Result(object):
             self.failed += 1
         print("  [%s] %-34s %s" % ("通过" if ok else "失败", name, detail))
 
+    def skip(self, name, detail=""):
+        """**现场没构造出来**，不是通过也不是失败。
+
+        与 `watchdog_test.py` 里同名方法同一口径：只有「这一轮不具备断言条件」
+        才走这里（任务跑太快、强杀时进程已退出）。判成失败会让测试变得
+        又慢又随机；判成通过则是在骗自己。
+        """
+        self.skipped += 1
+        print("  [跳过] %-34s %s" % (name, detail))
+
     def summary(self):
         print("")
         print("=" * 70)
-        print("崩溃恢复测试汇总: %d 项, 失败 %d 项" % (len(self.items), self.failed))
+        if self.skipped:
+            print("崩溃恢复测试汇总: %d 项, 失败 %d 项, 跳过 %d 项"
+                  % (len(self.items), self.failed, self.skipped))
+        else:
+            print("崩溃恢复测试汇总: %d 项, 失败 %d 项" % (len(self.items), self.failed))
         print("=" * 70)
         for name, ok, detail in self.items:
             print("  [%s] %-34s %s" % ("通过" if ok else "失败", name, detail))
@@ -231,6 +246,25 @@ def scenario_b(res, app):
             proc.wait()
             cleanup_state_files()
             return
+
+        # **必须在进程还活着的时候动手，否则这一场景测的就不是崩溃。**
+        #
+        # 缺陷现场（实测踩到，间歇性）：上面那个 wait_for 的轮询间隔是 200 ms，
+        # 而 60 MB 在 Store 档下可能 200 ms 内就压完了 —— 等我们读到锁的时候，
+        # 进程早已正常退出、`MarkTaskFinished` 把锁删了。此时 `proc.kill()`
+        # 对已结束的进程是个无害的空操作，于是：
+        #
+        #   · 「强杀后残留目录存在」还能过（目录确实还在）；
+        #   · 但后续「状态落为 done、锁已删除」变成了对**正常完成**的断言，
+        #     而恢复流程根本没跑过 —— 一次间歇性的 4 项失败就是这么来的。
+        #
+        # 修法是先确认「进程仍在运行」，不在就如实跳过而不是给出错误结论。
+        if proc.poll() is not None:
+            res.skip("B: active 强杀后精确清理",
+                     "任务在读到锁之前就已完成（60 MB 太快），本轮不是崩溃场景")
+            cleanup_state_files()
+            return
+
         state = read_state()
         ok_active = state and state.get("JobState") == "active"
         res.add("B: 任务状态为 active", ok_active,
@@ -284,7 +318,13 @@ def scenario_c(res, app):
     # 造一个完整产物目录（名字符合产品格式）
     prod = work / product_dir_name("complete")
     prod.mkdir(parents=True, exist_ok=True)
-    (prod / "done.7z").write_bytes(b"complete archive bytes")
+    # **必须是真归档**：2026-12-11 起「产物是否完整」由 `7z t` 判定，
+    # 假内容会被判成不完整而清理掉 —— 而 C' 要的正是「完整产物必须保留」。
+    _sevenz = str(PROJECT / "Resources" / "Modules" / "7z.exe")
+    _src = work / "_c_src.txt"
+    _src.write_text("COMPLETE_ARCHIVE", encoding="utf-8")
+    subprocess.run([_sevenz, "a", "-t7z", "-y", str(prod / "done.7z"), str(_src)],
+                   capture_output=True, text=True, errors="replace")
 
     job_id = "donejobid1234567890"
     write_lock([job_id, "99999", "2026-11-15T00:00:00Z"])

@@ -130,7 +130,13 @@ from test_temp import (  # noqa: E402
 BUILD_DIRS = [
     "Auto7z_WPF/Auto7z_WPF/bin",
     "Auto7z_WPF/Auto7z_WPF/obj",
+    # 三个入口共用一份源码，各自用独立的中间目录：
+    #   obj      → Auto7z.exe        （主工程）
+    #   objgui   → Auto7zGUI.exe     （GUI wrapper）
+    #   objwatchdog → Auto7zWatchdog.exe（看门狗 wrapper）
+    # 漏一个就会残留 —— 而「清理器跑完 bin/obj 仍有东西」是最难解释的一种形态。
     "Auto7z_WPF/Auto7z_WPF/objgui",
+    "Auto7z_WPF/Auto7z_WPF/objwatchdog",
     "Auto7zShell/build",
 ]
 

@@ -1088,6 +1088,24 @@ def t_crashrecover(res, app):
     bad = int(m.group(2)) if m else -1
     ok = r.returncode == 0 and total > 0 and bad == 0
     detail = ("%d 项, 失败 %d 项" % (total, bad)) if total >= 0 else "输出未能正确解析"
+
+    # **失败时把子套件的失败行原样打出来。**
+    #
+    # 这一条是被一次真实经历换来的：曾经出现过「14 项, 失败 4 项」，
+    # 而父进程只留了汇总、没留任何一行细节，事后无法归因 —— 复跑又是全绿，
+    # 只能靠猜。间歇性问题的价值全在**第一次**失败的那份现场，
+    # 不把它打出来，那份现场就永远丢了。
+    #
+    # 只打失败行与跳过行，不打全部 14 行：正常时输出要保持干净。
+    if not ok:
+        for line in out.splitlines():
+            s = line.strip()
+            if s.startswith("[失败]") or s.startswith("[跳过]"):
+                print("    " + s)
+        tail = out.strip().splitlines()[-3:]
+        if tail and not any("[失败]" in t or "[跳过]" in t for t in tail):
+            print("    输出末尾: %s" % " / ".join(t.strip() for t in tail))
+
     res.add("崩溃残留清理回归保护", ok, detail)
 
 
