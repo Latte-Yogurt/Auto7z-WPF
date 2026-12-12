@@ -240,7 +240,7 @@ HKCU\Software\Auto7z
 
 ## 启动哪一份主程序
 
-同一个工程编出两个可执行体：`Auto7z.exe`（Console 子系统，命令行专用，`cmd` 会等它跑完）与 `Auto7zGUI.exe`（GUI 子系统，图形入口，全程不创建控制台）。`cmd` 只等 Console 子系统的程序，而 PE 子系统又决定启动时给不给控制台，单文件无法兼得。
+同一个解决方案编出三个可执行体：`Auto7z.exe`（Console 子系统，命令行专用，`cmd` 会等它跑完）、`Auto7zGUI.exe`（GUI 子系统，图形入口，全程不创建控制台）与 `Auto7zWatchdog.exe`（GUI 子系统，由主程序自己拉起的看门狗）。`cmd` 只等 Console 子系统的程序，而 PE 子系统又决定启动时给不给控制台，单文件无法兼得。
 
 组件启动主程序时**优先用同目录下的 `Auto7zGUI.exe`**，找不到才退回注册表里登记的 `Auto7z.exe`：右键菜单不需要控制台，用 GUI 那一份才不会为一次点击凭空开出一个黑窗。
 
