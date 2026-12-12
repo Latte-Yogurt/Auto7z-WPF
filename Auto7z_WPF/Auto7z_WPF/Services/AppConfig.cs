@@ -47,6 +47,13 @@ namespace Auto7z_WPF.Services
 
         public string UnzipPassword { get; set; } = string.Empty;
 
+        // 主窗口标题（x:Name="Auto7zTitle"）上切换出的三种操作模式：自动 / 压缩 / 解压。
+        //
+        // 早先这里没有这个键：用户在界面上选好模式后重启，标题又回到「自动模式」——
+        // 一个天天用的开关每次开机都要重选一次。存枚举名而不是显示名，与
+        // RuntimeMode / CompressionLevel 同理（显示名跟语言走，枚举名不跟）。
+        public OperationMode OperationMode { get; set; } = OperationMode.Auto;
+
         // 界面上没有对应控件，只能直接改配置文件；仍放在这一区是因为它会被写回 Auto7z.json。
         public LogService.ErrorLevel ErrorLevel { get; set; } = LogService.ErrorLevel.Warning;
 

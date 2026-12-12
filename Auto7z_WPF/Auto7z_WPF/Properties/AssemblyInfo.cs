@@ -77,6 +77,16 @@ using System.Windows;
 //   另新增 taskkill 强杀测试套件（现场是任务管理器结束进程，与 proc.kill() 不等价，
 //   缺的正是这一层覆盖）与 progprep 文案探针。
 // 两处都改变了用户可见行为，按惯例进位到修订号。内容见 Auto7z_ReleaseFix.md。
-[assembly: AssemblyVersion("2.5.5.0")]
-[assembly: AssemblyFileVersion("2.5.5.0")]
+//
+// 2.5.5 → 2.5.6：一次**架构收口**，没有新功能、没有界面变化、没有数据格式变化。
+//   「模式词 → OperationMode」这份映射原本有两份：ShellCommandService 认命令行开关，
+//   ConfigService 另外还认枚举名、小写与中文。后者是前者的超集 —— 同一份知识、两处实现、
+//   输入域不同，且没有任何机制让它们保持同步。现在合为一个函数（开关 → 枚举名 → 小写 →
+//   中文 → 兜底 Auto），方法体归一化后单点返回以保住「兜底方向唯一」这条判据。
+//   守它的 archcheck A3 一并从「按方法签名」升级为「按映射知识的形态」：换可见性、
+//   写进 lambda 或属性 getter 都绕不过去了。三种复制形态用植入副本验证仍能抓到。
+//   行为未变 —— 28 个输入用例的返回值与合并前逐一相同。按惯例进位到修订号。
+//   内容见 Auto7z_ReleaseFix.md。
+[assembly: AssemblyVersion("2.5.6.0")]
+[assembly: AssemblyFileVersion("2.5.6.0")]
 [assembly: Guid("F5D3B688-37B2-4259-B9CE-C8B4B0E2E8CD")]

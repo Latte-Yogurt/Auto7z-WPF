@@ -41,7 +41,8 @@ namespace Auto7z_WPF.Services
             new ConfigKey("IsEncFileName", true),
             new ConfigKey("CompressionLevel", false),
             new ConfigKey("UnzipPassword", false),
-            new ConfigKey("ErrorLevel", false)
+            new ConfigKey("ErrorLevel", false),
+            new ConfigKey("OperationMode", false)
         };
 
         private sealed class ConfigKey
@@ -120,6 +121,7 @@ namespace Auto7z_WPF.Services
                 Set(values, "CompressionLevel", config.CompressionLevel.ToString());
                 Set(values, "UnzipPassword", config.UnzipPassword);
                 Set(values, "ErrorLevel", config.ErrorLevel.ToString());
+                Set(values, "OperationMode", config.OperationMode.ToString());
 
                 return SaveDocument(BuildDocument(values));
             }
@@ -354,6 +356,9 @@ namespace Auto7z_WPF.Services
             config.CompressionLevel = ParseCompressionLevel(GetValue(values, "CompressionLevel", CompressionLevelPreset.Normal.ToString(), null));
             config.UnzipPassword = GetValue(values, "UnzipPassword", string.Empty, null);
             config.ErrorLevel = ParseErrorLevel(GetValue(values, "ErrorLevel", "Warning", null));
+            // 模式映射走全项目唯一入口，本类不再持有第二份实现（见上方说明）。
+            config.OperationMode = ShellCommandService.ParseOperationMode(
+                GetValue(values, "OperationMode", "Auto", null));
         }
 
         // 取值统一做空值与白名单校验，非法内容回落到默认值，调用方不必再判空。
@@ -422,6 +427,17 @@ namespace Auto7z_WPF.Services
 
             return LogService.ErrorLevel.Warning;
         }
+
+        // 操作模式（自动 / 压缩 / 解压）与运行模式、压缩等级不同：它**不在这里解析**。
+        //
+        // 这份映射本来在本类里另写过一份（认枚举名 + 小写 + 中文），而命令行侧
+        // `ShellCommandService.ParseOperationMode` 也有一份（只认开关）。两份的输入域
+        // 不同却表达同一份知识，加一种写法就得记得改两处 —— 典型的耦合回潮，
+        // 已由 archcheck 的 A3 规则钉住。
+        //
+        // 现在统一从 `ShellCommandService.ParseOperationMode` 取（它是超集，
+        // 同时认开关、枚举名、小写与中英文），本类不再持有第二份实现。
+        // 该方法的兜底方向是 Auto，与这里的默认值 "Auto" 一致。
 
         // 运行模式与压缩等级的文本先认枚举名（英文），再交给 EnumText 按当前语言反查，最后回落默认值。
         private static RuntimeModePreset ParseRuntimeMode(string text)
@@ -518,6 +534,7 @@ namespace Auto7z_WPF.Services
                 case "CompressionLevel": return CompressionLevelPreset.Normal.ToString();
                 case "UnzipPassword": return string.Empty;
                 case "ErrorLevel": return "Warning";
+                case "OperationMode": return OperationMode.Auto.ToString();
                 default: return string.Empty;
             }
         }

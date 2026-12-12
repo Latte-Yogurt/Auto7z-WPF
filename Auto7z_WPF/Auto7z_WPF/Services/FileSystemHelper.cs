@@ -874,7 +874,7 @@ namespace Auto7z_WPF.Services
         // 为什么识别必须接受**全集**：用户切一次语言，之后生成的目录就换了词。
         // 若识别只认当前语言，切换前建的那些目录会突然「认不出来」，
         // 本该清掉的残留永远清不掉，用户只能手工删。
-        // 所以 Generate 按当前语言取词，IsGenerated 对全部语言的词做匹配。
+        // 所以 GenerateTaskFolderName 按当前语言取词，IsGeneratedFolderName 对全部语言的词做匹配。
         private const string CompressTagKey = "FolderTag_Compress";
 
         private const string ExtractTagKey = "FolderTag_Extract";
@@ -984,7 +984,11 @@ namespace Auto7z_WPF.Services
                 language = _tagLanguages[_tagLanguages.Length - 1];
             }
 
-            return SafeTag(ReadTag(language, key), fallback);
+            // 规范化只做一次：ReadTag 内部还要用同一个值拼资源名，
+            // 而它的缓存键也基于这个值 —— 在这里统一归一化，
+            // 避免 "zh-CN" / " zh-cn " 这类写法各自占一份缓存。
+            string normalized = language.Trim();
+            return SafeTag(ReadTag(normalized, key), fallback);
         }
 
         #endregion
@@ -1005,7 +1009,40 @@ namespace Auto7z_WPF.Services
         // 语言词典被编进 `<程序集名>.g.resources`，键名是小写的
         // `resources/languages/<lang>.xaml`。控制台模式与反射探针里没有 WPF，
         // 用 ResourceDictionary 的相对 URI / pack:// 两级加载都拿不到，会静默返回 null。
+        // 已取到的词典词：键是 "<语言>|<资源键>"，值是取到的词（取不到则记为 null）。
+        //
+        // 为什么要缓存：ReadTag 每次调用都要
+        //   ① Assembly.GetExecutingAssembly()；
+        //   ② new ResourceSet() 打开整个 .g.resources 流；
+        //   ③ 逐条遍历资源条目找出目标 xaml；
+        //   ④ 把整份 xaml 读成字符串再用正则抓一个词。
+        // 实测单次约 0.1 ms（bench B7 foldername.gen，20000 次 2.08 s），
+        // 而它取的是**只随语言变化、不随任务变化**的内容 —— 同一进程内重复做几百次纯属浪费。
+        //
+        // 缓存是安全的：词典是编译进程序集的只读资源，运行期不会变；
+        // 语言切换时 `<语言>` 前缀不同，自然落到不同的键，不会读到旧语言的词。
+        // 取不到（null）也缓存 —— 否则缺某门语言的词典时每次都要重走一遍失败的 IO。
+        private static readonly Dictionary<string, string> _tagCache = new Dictionary<string, string>();
+        private static readonly object _tagCacheLock = new object();
+
         private static string ReadTag(string language, string key)
+        {
+            string cacheKey = language + "|" + key;
+            lock (_tagCacheLock)
+            {
+                if (_tagCache.TryGetValue(cacheKey, out string cached)) return cached;
+            }
+
+            string value = ReadTagCore(language, key);
+
+            lock (_tagCacheLock)
+            {
+                _tagCache[cacheKey] = value;
+            }
+            return value;
+        }
+
+        private static string ReadTagCore(string language, string key)
         {
             try
             {

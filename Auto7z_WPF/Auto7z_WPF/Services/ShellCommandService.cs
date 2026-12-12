@@ -114,35 +114,107 @@ namespace Auto7z_WPF.Services
             viewModel.RunAutoDispatchAndWait(report);
         }
 
+        #endregion
+        #region 模式映射（全项目唯一入口）
+
         /// <summary>
-        /// 把模式开关翻译成 <see cref="OperationMode"/>。
+        /// 把模式文本翻译成 <see cref="OperationMode"/>。**全项目唯一的模式映射入口。**
         ///
-        /// 早先有两份几乎相同但**兜底方向相反**的实现：
-        ///   App.ParseMode         未知 → Zip    （默认压缩）
-        ///   MainWindow.ParseHanded 未知 → Auto   （默认自动）
-        /// 两条路径的 mode 都只来自白名单，所以眼下不可达；但「同一个问题、
-        /// 两个互相矛盾的默认值」是典型的埋雷 —— 将来某个入口放宽了校验，
-        /// 同一个非法开关就会在命令行压成包、在拖拽入口却能自动识别。
+        /// ## 为什么只能有一处
         ///
-        /// 现在统一：未知 / null 一律按 <see cref="OperationMode.Auto"/> 处理，
-        /// 与「不带开关时的默认行为」保持一致。
+        /// 这份映射原本有两份：命令行解析一份、配置文件解析一份。两份的**输入域不同**
+        /// （前者只认 `-a`/`-z`/`-uz`，后者还认枚举名与小写），于是「同一个概念该认哪些写法」
+        /// 这个知识被写了两遍 —— 加一种写法就要记得改两处，漏一处就出现
+        /// 「配置文件里写了中文却只对命令行生效」这类诡异现象。
+        ///
+        /// 更早还有一次真实事故：两份实现的**兜底方向相反**
+        /// （`App.ParseMode` 未知→Zip、`MainWindow.ParseHanded` 未知→Auto），
+        /// 同一个非法开关在命令行压成包、在拖拽入口却能自动识别。
+        /// 现在合并为一份超集实现，兜底统一为 <see cref="OperationMode.Auto"/>。
+        ///
+        /// ## 输入域（按优先级）
+        ///
+        /// 1. **命令行开关**：`-a` / `-z` / `-uz`（大小写不敏感）
+        /// 2. **枚举名**：`Auto` / `Zip` / `UnZip`（大小写不敏感，须 `Enum.IsDefined` 校验）
+        /// 3. **小写单词**：`auto` / `zip` / `unzip`（第 2 步已覆盖，此处兜底异体写法）
+        /// 4. **中文**：`自动`/`压缩`/`解压`（简体）与 `自動`/`壓縮`/`解壓`（繁体）
+        /// 5. **其余**（含 null / 空白 / 无法识别）：一律 <see cref="OperationMode.Auto"/>
+        ///
+        /// 第 5 条的兜底方向与「不带开关时的默认行为」一致 —— 自动模式两种输入都会处理，
+        /// 猜错方向的代价最小。
         /// </summary>
-        /// <param name="mode">模式开关，可能为 null。</param>
-        /// <returns>对应的操作模式。</returns>
+        /// <param name="mode">模式开关、枚举名或本地化词，可能为 null。</param>
+        /// <returns>对应的操作模式；无法识别时为 <see cref="OperationMode.Auto"/>。</returns>
         public static OperationMode ParseOperationMode(string mode)
         {
-            if (string.Equals(mode, SwitchZip, StringComparison.OrdinalIgnoreCase))
+            // 先归一化成一个「候选模式」，再在末尾单点返回。
+            //
+            // **为什么不每个分支各写一句 return**：
+            // archcheck 的 A4 用它来验证「兜底方向唯一」—— 判据是
+            // 「`return OperationMode.Zip` 在方法体内不超过 1 次」。
+            // 逐个分支返回会让 Zip 出现多次，A4 就分不清哪个才是兜底。
+            // 归一化后只有末尾一处按候选值返回，A4 的语义才成立。
+            OperationMode candidate = OperationMode.Auto;
+            bool recognized = false;
+
+            if (!string.IsNullOrWhiteSpace(mode))
             {
-                return OperationMode.Zip;
+                string trimmed = mode.Trim();
+
+                // 1. 命令行开关（英文，大小写不敏感）
+                if (string.Equals(trimmed, SwitchZip, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidate = OperationMode.Zip;
+                    recognized = true;
+                }
+                else if (string.Equals(trimmed, SwitchUnZip, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidate = OperationMode.UnZip;
+                    recognized = true;
+                }
+                else if (string.Equals(trimmed, SwitchAuto, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidate = OperationMode.Auto;
+                    recognized = true;
+                }
+                else if (Enum.TryParse(trimmed, ignoreCase: true, out OperationMode parsed)
+                         && Enum.IsDefined(typeof(OperationMode), parsed))
+                {
+                    // 2/3. 枚举名与小写单词：`Enum.TryParse` 本身大小写不敏感，
+                    // `unzip` 也能落到 `UnZip`。IsDefined 挡住数字与未定义值。
+                    candidate = parsed;
+                    recognized = true;
+                }
+                else
+                {
+                    // 4. 中文（简繁各一套）
+                    switch (trimmed.ToLowerInvariant())
+                    {
+                        case "自动":
+                        case "自動":
+                            candidate = OperationMode.Auto;
+                            recognized = true;
+                            break;
+                        case "压缩":
+                        case "壓縮":
+                            candidate = OperationMode.Zip;
+                            recognized = true;
+                            break;
+                        case "解压":
+                        case "解壓":
+                            candidate = OperationMode.UnZip;
+                            recognized = true;
+                            break;
+                    }
+                }
             }
 
-            if (string.Equals(mode, SwitchUnZip, StringComparison.OrdinalIgnoreCase))
-            {
-                return OperationMode.UnZip;
-            }
+            // 5. 未识别（含 null / 空白）→ 自动模式。
+            // `recognized` 保留在这里是为了让上面每个分支的语义显式可读，
+            // 也方便将来加「未知值是否要记日志」时不必重构。
+            if (!recognized) return OperationMode.Auto;
 
-            // SwitchAuto、null、以及任何无法识别的值：都按自动模式。
-            return OperationMode.Auto;
+            return candidate;
         }
 
         #endregion

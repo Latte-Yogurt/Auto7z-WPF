@@ -193,5 +193,6 @@
     <!-- 产物目录名的中段词。这是**磁盘契约的一部分**，但可以按界面语言本地化：
          识别侧接受全部语言的词，所以换语言后旧目录仍认得出来。 -->
     <sys:String x:Key="FolderTag_Compress">压缩文件</sys:String>
+    <sys:String x:Key="Warn_WatchdogMissing">未找到崩溃保护组件（看门狗），程序被强制结束时残留的压缩残片不会自动清理，需要下次启动本程序时才会清理。请确认程序目录完整（应包含 Auto7zWatchdog.exe）。</sys:String>
     <sys:String x:Key="FolderTag_Extract">解压文件</sys:String>
 </ResourceDictionary>

@@ -32,7 +32,17 @@ namespace Auto7z_WPF.Services
     public static class WatchdogLauncher
     {
         /// <summary>看门狗的可执行文件名，与产品同目录。</summary>
-        private const string WatchdogFileName = "Auto7zWatchdog.exe";
+        /// <summary>
+        /// 看门狗的<b>程序集名</b>（不含扩展名），与产品同目录。
+        ///
+        /// 刻意<b>不是</b>文件名：文件名是约定，用户改名就失效
+        /// （<c>Auto7zWatchdog (1).exe</c>、杀软改名、绿色版解压工具改名）。
+        /// 程序集名由 <c>&lt;AssemblyName&gt;</c> 在编译期钉死在 PE 头里，改名改不掉。
+        ///
+        /// 实测：<c>InternalName = AssemblyName + ".exe"</c>，而三个 exe 的
+        /// <c>ProductName</c> 都是 <c>Auto7z_WPF</c> —— 所以只能靠 InternalName 区分。
+        /// </summary>
+        private const string WatchdogAssemblyName = "Auto7zWatchdog";
 
         /// <summary>
         /// 「本进程不要启动看门狗」的变量。
@@ -91,8 +101,25 @@ namespace Auto7z_WPF.Services
                 {
                     // 部署缺件（用户只拷了主程序）。降级运行是安全的：
                     // 崩溃残留仍会在下次启动时被清理，只是少了「自动再启动」这一层。
-                    Log("未找到 " + WatchdogFileName + "（应与主程序同目录），本次不启动看门狗；"
-                        + "崩溃残留仍会在下次启动时清理",
+                    //
+                    // **只写日志，不打扰用户。** 早先这里会记一个状态、让调用方弹
+                    // MessageWindow 提醒；实测那个提示会在**每次任务开始前**弹出，
+                    // 而看门狗缺失只是少了一层兜底（残留仍会在下次启动时清理）——
+                    // 为它打断用户很恼火，也容易让人误以为任务出了问题。
+                    // 静默降级才最不影响使用体验：需要排查的人去查问题日志即可。
+                    //
+                    // 写两条：
+                    //   · 第一条是给排查者看的技术细节（哪个程序集名、该在哪找）；
+                    //   · 第二条取 Warn_WatchdogMissing 语言键，说的是「用户能看懂的后果」
+                    //     —— 这个键留在三语词典里就是为这条日志准备的，不取用它就成了死键。
+                    Log("未找到程序集名为 " + WatchdogAssemblyName + " 的看门狗（应与主程序同目录），"
+                        + "本次不启动看门狗；崩溃残留仍会在下次启动时清理",
+                        LogService.ErrorLevel.Warning);
+
+                    Log(EnumText.GetResourceText(
+                            "Warn_WatchdogMissing",
+                            "未找到崩溃保护组件（看门狗），程序被强制结束时残留的压缩残片不会自动清理，"
+                            + "需要下次启动本程序时才会清理。请确认程序目录完整（应包含 Auto7zWatchdog.exe）。"),
                         LogService.ErrorLevel.Warning);
                     return;
                 }
@@ -103,6 +130,7 @@ namespace Auto7z_WPF.Services
                     _started = true;
                 }
 
+                if (!TryLaunch(watchdogPath))
                 if (!TryLaunch(watchdogPath))
                 {
                     // 允许下一次任务再试：一次资源紧张导致的启动失败不该永久关闭保护。
@@ -249,6 +277,13 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>看门狗的完整路径；同目录下没有这个文件时返回 null。</summary>
+        /// <summary>
+        /// 看门狗的完整路径；按<b>程序集名</b>在程序目录里找，找不到返回 null。
+        ///
+        /// 找不到有两种原因，处置相同（都不启动、日志各写一条）：
+        ///   · 看门狗被改名 → <see cref="ExecutableLocator"/> 读 PE 头能找到它；
+        ///   · 看门狗真的不在（只拷了主程序、被杀软隔离）→ 找不到，降级运行。
+        /// </summary>
         private static string GetWatchdogPath()
         {
             try
@@ -256,8 +291,7 @@ namespace Auto7z_WPF.Services
                 string directory = AppPaths.GetProgramDirectory();
                 if (string.IsNullOrEmpty(directory)) return null;
 
-                string path = Path.Combine(directory, WatchdogFileName);
-                return File.Exists(path) ? path : null;
+                return ExecutableLocator.Find(directory, WatchdogAssemblyName);
             }
             catch
             {

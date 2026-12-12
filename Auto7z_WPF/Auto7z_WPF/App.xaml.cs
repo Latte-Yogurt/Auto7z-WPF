@@ -125,7 +125,7 @@ namespace Auto7z_WPF
             // 便携模式下外壳扩展不该在系统里留痕迹，这里一并清掉可能存在的旧注册。
             ShellRegistrationService.UnregisterQuietlyIfPortable();
 
-            // 崩溃恢复：上次进程若被强杀，会留下 IsRunning=true 的残留状态与半截产物目录，
+            // 崩溃恢复：上次进程若被强杀，会留下 state=active 的残留状态与半截产物目录，
             // 在这里按状态文件清理残片（分卷残片/半截归档），再继续正常启动。
             TaskStateService.CleanupStaleTask();
 

@@ -194,5 +194,6 @@
     <!-- 产物目录名的中段词。这是**磁盘契约的一部分**，但可以按界面语言本地化：
          识别侧接受全部语言的词，所以换语言后旧目录仍认得出来。 -->
     <sys:String x:Key="FolderTag_Compress">compressed</sys:String>
+    <sys:String x:Key="Warn_WatchdogMissing">The crash-protection component (watchdog) was not found. If the program is force-killed, leftover fragments will not be cleaned up automatically; they are only removed the next time you start this program. Make sure the program folder is complete (it should contain Auto7zWatchdog.exe).</sys:String>
     <sys:String x:Key="FolderTag_Extract">extracted</sys:String>
 </ResourceDictionary>

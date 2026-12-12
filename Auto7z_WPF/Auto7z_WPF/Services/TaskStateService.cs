@@ -1301,7 +1301,7 @@ namespace Auto7z_WPF.Services
         /// 锁文件里记录的那个进程**是否仍是同一个进程**还活着（P2-02）。
         ///
         /// 只比 PID 不够：Windows 会重用 PID。程序崩溃重启后，旧 PID 若被分配给
-        /// 另一个无关进程，`IsProcessAlive` 会返回 true，于是：
+        /// 另一个无关进程，`IsSameProcessAlive` 会返回 true，于是：
         ///
         ///   · 启动恢复以为原任务还在跑，跳过清理；
         ///   · 旧 job.lock 一直留着，active 状态永远收敛不了；
@@ -1372,7 +1372,7 @@ namespace Auto7z_WPF.Services
                 // 进程不存在 / 已退出：视为「已死」。
                 //
                 // **无权读 StartTime 也会落到这里** —— 所以调用前必须先过
-                // ProbeLockOwnerLiveness 的「能否查询」判定，别让这里替它答三态的题。
+                // LockOwnerInspectionBlocked 的「能否查询」判定，别让这里替它答三态的题。
                 return false;
             }
         }
@@ -2102,6 +2102,8 @@ namespace Auto7z_WPF.Services
             return false;
         }
 
+        #endregion
+        #region 产物完整性与分卷判定
         /// <summary>
         /// 校验清单文件（<c>x.7z.sha256</c> / <c>x.7z.sha1</c> …）。
         ///

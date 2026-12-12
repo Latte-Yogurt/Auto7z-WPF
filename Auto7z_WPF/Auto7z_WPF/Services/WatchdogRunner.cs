@@ -94,6 +94,19 @@ namespace Auto7z_WPF.Services
         /// <summary>恢复实例的开关，由产品的 ShellCommandService 识别。</summary>
         private const string RecoverSwitch = "-recover";
 
+        /// <summary>
+        /// 图形入口的程序集名（不含扩展名），供人工启动时重定向。
+        ///
+        /// 刻意不用文件名：<c>Auto7zGUI (1).exe</c> 这类改名会让重定向静默失效。
+        /// 程序集名写在 PE 头里，由 <c>&lt;AssemblyName&gt;</c> 在编译期钉死。
+        /// <b>本文件不引用任何产品类型</b>（见 BC28），所以这里自己读 PE 头，
+        /// 不调用 <c>ExecutableLocator</c> —— 那是产品侧的类。
+        /// </summary>
+        private const string GuiAssemblyName = "Auto7zGUI";
+
+        /// <summary>命令行入口的程序集名（图形入口缺失时的退路）。</summary>
+        private const string ConsoleAssemblyName = "Auto7z";
+
         /// <summary>轮询兜底间隔（毫秒）。只在拿不到进程句柄、无法阻塞等待时使用。</summary>
         private const int PollIntervalMs = 500;
 
@@ -563,6 +576,72 @@ namespace Auto7z_WPF.Services
         /// 点错之后"什么都没有发生"是最差的反馈：用户会以为程序坏了、或者以为
         /// 自己点错了地方却不敢确定。所以宁可替他打开正常界面。
         /// </summary>
+        /// <summary>
+        /// 在目录里找程序集名为 <paramref name="assemblyName"/> 的 exe。
+        ///
+        /// 与产品侧的 <c>ExecutableLocator</c> 是同一套判据（读 PE 头的
+        /// <c>InternalName</c>），但这里**刻意重新实现一遍**：
+        /// 本文件不许引用任何产品类型（BC28），看门狗的全部意义是在
+        /// 「产品已经不正常」时仍然能跑。
+        /// </summary>
+        /// <param name="directory">搜索目录。</param>
+        /// <param name="assemblyName">目标程序集名，不含扩展名。</param>
+        /// <returns>找到时返回完整路径，否则 null。</returns>
+        private static string FindByAssemblyName(string directory, string assemblyName)
+        {
+            try
+            {
+                if (!Directory.Exists(directory)) return null;
+
+                // 精确名优先：正常部署下不产生任何额外 IO。
+                string exact = Path.Combine(directory, assemblyName + ".exe");
+                if (File.Exists(exact)) return exact;
+
+                foreach (string candidate in Directory.GetFiles(directory, "*.exe"))
+                {
+                    string actual = ReadAssemblyName(candidate);
+                    if (actual != null &&
+                        string.Equals(actual, assemblyName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+            catch
+            {
+                // 目录不可用/无权限：当作找不到。
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// 读 exe 的程序集名（PE 头里的 <c>InternalName</c>，去掉 <c>.exe</c> 后缀）。
+        ///
+        /// 实测：<c>InternalName = AssemblyName + ".exe"</c>，而三个 exe 的
+        /// <c>ProductName</c> 都是 <c>Auto7z_WPF</c> —— 只能靠 InternalName 区分。
+        /// 用 <c>FileVersionInfo</c> 而非 <c>Assembly.LoadFrom</c>：
+        /// 后者会把目标程序集加载进本进程并触发模块初始化，副作用不可控。
+        /// </summary>
+        private static string ReadAssemblyName(string path)
+        {
+            try
+            {
+                string name = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).InternalName;
+                if (string.IsNullOrWhiteSpace(name)) return null;
+                if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    name = name.Substring(0, name.Length - 4);
+                }
+                return name;
+            }
+            catch
+            {
+                // 读不到（非 PE、无权限、被占用、损坏）一律当作「不是它」。
+                return null;
+            }
+        }
+
         private static void RedirectToGui()
         {
             try
@@ -570,10 +649,9 @@ namespace Auto7z_WPF.Services
                 string directory = AppDomain.CurrentDomain.BaseDirectory;
 
                 // 优先图形入口：用户点的是"打开程序"，那就给他完整的界面。
-                string gui = Path.Combine(directory, "Auto7zGUI.exe");
-                string console = Path.Combine(directory, "Auto7z.exe");
-
-                string target = File.Exists(gui) ? gui : (File.Exists(console) ? console : null);
+                // 按**程序集名**找，不按文件名：用户改名后重定向仍然有效。
+                string target = FindByAssemblyName(directory, GuiAssemblyName)
+                              ?? FindByAssemblyName(directory, ConsoleAssemblyName);
 
                 // 同目录找不到主程序：说明这个 exe 被单独拷出来了。
                 // 此时无声退场 —— 没有可重定向的目标，弹一个错误框反而是打扰。

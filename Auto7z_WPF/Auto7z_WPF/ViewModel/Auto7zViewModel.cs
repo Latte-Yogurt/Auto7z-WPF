@@ -189,6 +189,7 @@ namespace Auto7z_WPF
             CompressionLevel = config.CompressionLevel;
             UnzipPassword = config.UnzipPassword;
             CurrentLanguage = config.Language;
+            CurrentOperationMode = config.OperationMode;
 
             ErrorLevel = config.ErrorLevel;
 
@@ -380,7 +381,8 @@ namespace Auto7z_WPF
                 IsEncFileName = IsEncFileName,
                 CompressionLevel = CompressionLevel,
                 UnzipPassword = UnzipPassword,
-                ErrorLevel = ErrorLevel
+                ErrorLevel = ErrorLevel,
+                OperationMode = CurrentOperationMode
             };
 
             return _configService.Save(config);
@@ -1058,7 +1060,7 @@ namespace Auto7z_WPF
                 _cancellation = null;
                 IsBusy = false;
                 // 任务无论成功、失败还是取消，这里都要清掉进行中状态：
-                // 只有进程被强杀才会让 IsRunning=true 残留到下次启动。
+                // 只有进程被强杀才会让 state=active 残留到下次启动。
                 TaskStateService.MarkTaskFinished();
             }
         }
@@ -1360,7 +1362,7 @@ namespace Auto7z_WPF
                 _cancellation = null;
                 IsBusy = false;
                 // 任务无论成功、失败还是取消，这里都要清掉进行中状态：
-                // 只有进程被强杀才会让 IsRunning=true 残留到下次启动。
+                // 只有进程被强杀才会让 state=active 残留到下次启动。
                 TaskStateService.MarkTaskFinished();
             }
         }
@@ -1554,7 +1556,7 @@ namespace Auto7z_WPF
         ///                      硬报 Warning 会让用户以为配置写坏了。
         ///   - Invalid        ：值非法。不阻断任务（按不分卷继续），但必须让用户看到配置错了。
         ///
-        /// 留痕放在任务入口而不是 CanSplitVolume，是因为后者被界面反复调用，
+        /// 留痕放在任务入口而不是 ShouldNormalizeSplitVolume，是因为后者被界面反复调用，
         /// 每次判定都写日志会把问题日志刷满，用户真正失败的场景反而找不到。
         /// </summary>
         /// <param name="batch">本批待压缩项（Valid 时会就地补齐体积）。</param>
@@ -1638,7 +1640,7 @@ namespace Auto7z_WPF
             string baseName = BuildArchiveBaseName(batch);
 
             // 分卷大小只解析一次：既决定要不要扫体积，也决定要不要留痕。
-            // 留痕放在任务入口而不是 CanSplitVolume，是因为后者被界面反复调用，
+            // 留痕放在任务入口而不是 ShouldNormalizeSplitVolume，是因为后者被界面反复调用，
             // 每次判定都写日志会把问题日志刷满，而用户真正失败的场景反而找不到。
             SevenZipService.VolumeSpecState volumeState =
                 SevenZipService.ResolveVolumeSpec(Format, Volume, out long volumeBytes);

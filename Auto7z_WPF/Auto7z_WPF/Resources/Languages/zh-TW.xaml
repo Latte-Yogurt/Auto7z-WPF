@@ -193,5 +193,6 @@
     <!-- 产物目录名的中段词。这是**磁盘契约的一部分**，但可以按界面语言本地化：
          识别侧接受全部语言的词，所以换语言后旧目录仍认得出来。 -->
     <sys:String x:Key="FolderTag_Compress">壓縮檔</sys:String>
+    <sys:String x:Key="Warn_WatchdogMissing">找不到崩潰保護元件（看門狗），程式被強制結束時殘留的壓縮殘片不會自動清理，需要下次啟動本程式時才會清理。請確認程式目錄完整（應包含 Auto7zWatchdog.exe）。</sys:String>
     <sys:String x:Key="FolderTag_Extract">解壓縮檔</sys:String>
 </ResourceDictionary>
