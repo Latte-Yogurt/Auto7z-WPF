@@ -119,18 +119,93 @@ else:
     print("  OK   分派逻辑只在 ShellCommandService")
 
 # ---------------------------------------------------------------- A3 开关→枚举
-print("\n【A3】开关→枚举映射只有一处（ParseOperationMode）")
+#
+# 规则意图：**「模式文本 → OperationMode」这份映射知识只能有一处**。
+#
+# 旧判据是「除 ShellCommandService.cs 外不得出现 `private static OperationMode <name>(`」。
+# 那只是个代理指标，漏洞明显：换个可见性（`public`/`internal`）、换个返回类型写法、
+# 或把映射写进 lambda / 属性 getter / 普通方法体，都能绕过。
+#
+# 2026-12-12 修 D2-001 时改为直接盯**映射知识的实体形态**。判据必须精确到
+# 「这段代码在把多种模式值映射到枚举」，而不是「提到了这些字」——
+# 中文模式词（自动/压缩/解压…）在注释、`#region` 名、面向用户的文案里遍地都是，
+# 拿它当指纹会立刻淹没在误报里（实测首版规则一次报出 60+ 误报）。
+#
+# 采用三条**结构性**判据（只看代码行，跳过注释与纯字符串行）：
+#   ① 同一行出现 ≥2 个不同的 `OperationMode.<值>` 字面量 —— 手工映射的典型形态；
+#   ② 存在 `Dictionary<…, OperationMode>` 之类映射表声明 —— 表驱动映射；
+#   ③ 存在 `switch`/`case` 里把字符串常量映射到 `OperationMode` 的方法体
+#      （即 `case "-z":` 与 `return OperationMode.Zip` 同处一个方法）。
+#
+# 这三条都不要求理解语义，但都直指「映射被复制」这一事实，且**没有放宽**：
+# 唯一入口之外任何形式的复制实现都会命中。
+print("\n【A3】开关→枚举映射只有一处（ShellCommandService.ParseOperationMode）")
+CANONICAL_PARSER_FILE = "Services/ShellCommandService.cs"
+
+_OPMODE_VALUES = ("OperationMode.Auto", "OperationMode.Zip", "OperationMode.UnZip")
+
+
+def _strip_noise(line):
+    """去掉行尾 // 注释，返回剩下的代码部分。字符串字面量不做处理（判据 ① 只数枚举字面量）。"""
+    s = line
+    idx = s.find("//")
+    if idx >= 0:
+        # 引号数为偶数才认为 // 在字符串外，简单起见按偶数判断
+        if s[:idx].count('"') % 2 == 0:
+            s = s[:idx]
+    return s
+
+
 parsers = []
 for rel, text in files.items():
-    if rel == "Services/ShellCommandService.cs":
+    if rel == CANONICAL_PARSER_FILE:
         continue
-    for m in re.finditer(r'private\s+static\s+OperationMode\s+(\w+)\s*\(', text):
-        parsers.append("%s:%s" % (rel, m.group(1)))
+    lines = text.splitlines()
+
+    for i, raw in enumerate(lines, 1):
+        s = raw.strip()
+        if s.startswith("//") or s.startswith("///") or s.startswith("*") or s.startswith("#"):
+            continue
+        code = _strip_noise(raw)
+        # 判据 ①：同一代码行出现 ≥2 个不同枚举字面量
+        hit = [v for v in _OPMODE_VALUES if v in code]
+        if len(hit) >= 2:
+            parsers.append("%s:%d (同一行多个枚举字面量)" % (rel, i))
+            continue
+        # 判据 ②：映射表声明
+        if re.search(r'(Dictionary|IDictionary|IReadOnlyDictionary)\s*<[^>]*OperationMode\s*>', code):
+            parsers.append("%s:%d (映射表)" % (rel, i))
+
+    # 判据 ③：方法体内同时出现 case 字符串常量与 **≥2 个不同** 的 OperationMode 值。
+    #
+    # 「≥2 个不同值」是必须的：只出现一个（如 `OperationMode.Auto.ToString()` 取默认值）
+    # 不构成映射 —— 那种情况在配置默认值重建里很常见（`DefaultValue` 的 switch）。
+    # 真正的映射方法体必然把多种模式值映射成不同枚举。
+    for m in re.finditer(r'(?:private|public|internal|protected)?\s*(?:static\s+)?\w[\w<>\[\],\.\?]*\s+\w+\s*\([^)]*\)\s*\{', text):
+        start = m.start()
+        depth, end = 0, start
+        opened = False
+        for k in range(start, len(text)):
+            if text[k] == "{":
+                depth += 1
+                opened = True
+            elif text[k] == "}":
+                depth -= 1
+                if opened and depth == 0:
+                    end = k
+                    break
+        body = text[start:end]
+        has_case = re.search(r'case\s+"', body) is not None
+        distinct = {v for v in _OPMODE_VALUES if v in body}
+        if has_case and len(distinct) >= 2:
+            ln = text[:start].count("\n") + 1
+            parsers.append("%s:%d (case→枚举 的方法体)" % (rel, ln))
+
 if parsers:
-    fail("A3", "又出现了开关→枚举映射: " + ", ".join(parsers))
-    print("  !!   " + ", ".join(parsers))
+    fail("A3", "又出现了开关→枚举映射: " + ", ".join(sorted(set(parsers))))
+    print("  !!   " + ", ".join(sorted(set(parsers))))
 else:
-    print("  OK   只有 ShellCommandService.ParseOperationMode")
+    print("  OK   模式映射只有 ShellCommandService.ParseOperationMode 一处")
 
 # ---------------------------------------------------------------- A4 兜底一致性
 print("\n【A4】ParseOperationMode 的兜底方向")

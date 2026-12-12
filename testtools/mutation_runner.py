@@ -47,6 +47,19 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent
 
+#: 副本模式：设置 `MUTATION_COPY_ROOT` 时，全部改动、构建、检查器都在**副本**里进行，
+#: 项目源码一个字节都不碰（§1.7「禁止在源码目录内做变异测试」）。
+#:
+#: 为什么必须有这个模式：原实现直接在项目源码上 `write_bytes` 再写回。
+#: 中途被杀、断电、或者某个检查器把进程弄崩，源码就停在**已变异**状态 ——
+#: 而它看起来仍然像正常源码（改的是 `==` 改成 `!=` 这种），极难发现。
+#: 副本模式下，最坏结果只是丢一份临时副本。
+_COPY_ROOT = os.environ.get("MUTATION_COPY_ROOT")
+if _COPY_ROOT:
+    PROJECT = Path(_COPY_ROOT)
+    # 副本里也要能找到 testtools（检查器脚本来自原项目，但被测程序来自副本）。
+    _TT_SRC = HERE
+
 MSBUILD = r"C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe"
 CSPROJ = PROJECT / "Auto7z_WPF" / "Auto7z_WPF" / "Auto7z_WPF.csproj"
 GUIPROJ = PROJECT / "Auto7z_WPF" / "Auto7z_WPF" / "Auto7z_WPF.Gui.csproj"
@@ -220,7 +233,17 @@ def main():
                 # 而任何一项单独重跑都 PASS。
                 kill_stale_processes()
 
-                r = subprocess.run([sys.executable] + cmd, cwd=str(HERE),
+                # 副本模式下必须把被测项目根告诉检查器，否则它们读的还是**原项目**
+                # （那些脚本大多把 PROJECT 写成 `testtools` 的上一级）。
+                # 检查器支持的改道手段：环境变量 MUTATION_PROJECT_ROOT 优先，
+                # 其次是它们自己的 projectpaths 解析（指向原项目）。
+                checker_env = dict(os.environ)
+                if _COPY_ROOT:
+                    checker_env["MUTATION_PROJECT_ROOT"] = str(PROJECT)
+                    checker_env["AUTOA7Z_PROJECT_ROOT"] = str(PROJECT)
+                    checker_env["AUTO7Z_PROJECT_ROOT"] = str(PROJECT)
+
+                r = subprocess.run([sys.executable] + cmd, cwd=str(HERE), env=checker_env,
                                    capture_output=True, text=True,
                                    encoding="utf-8", errors="replace")
                 out = (r.stdout or "") + (r.stderr or "")

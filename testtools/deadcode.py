@@ -11,6 +11,8 @@ r"""死代码审查（只报告，不改代码）。
 四、C++ 零引用函数      —— 外壳扩展与构建工具
 五、死枚举类型          —— 枚举的所有成员都无人引用时，整个类型都是多余的
 六、测试工具调用情况    —— 编了却没有任何脚本调用
+七、x:Name 待确认      —— 声明了但无静态引用。**不判死代码**，只列清单交回 agent 逐条确认
+                            （理由见「x:Name 询问」一节：可能只是后端预留的开发锚点）
 
 判定口径
 --------
@@ -29,13 +31,16 @@ WPF 的 `DynamicResource` / `{Binding X}`、安装脚本的命令行开关。
 所以本脚本把自己排除在语料之外（SKIP_NAMES）。
 
 用法:
-    python deadcode.py            # 扫当前工程
-    python deadcode.py --verbose  # 连引用数一起打印
+    python deadcode.py                     # 扫当前工程；x:Name 只出清单
+    python deadcode.py --verbose           # 连引用数一起打印
+    python deadcode.py --ask-xname         # 对 x:Name 逐条交互确认（会等输入，别在 CI 里用）
 退出码: 恒为 0（只报告，不判失败）
 """
 import argparse
+import bisect
 import re
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -118,12 +123,120 @@ def load_corpus(files):
 
 
 def word_pattern(name):
+    """整词匹配的编译后正则。
+
+    `name` 可能是任意标识符，用 `re.escape` 避免 `.` `$` 之类被当元字符。
+    结果用 `functools.lru_cache` 缓存 —— 同一个名字在一次运行里会被
+    `count_refs` 与 `count_reads` 各查一遍，重复编译纯属浪费。
+    """
+    return _cached_pattern(name)
+
+
+@lru_cache(maxsize=None)
+def _cached_pattern(name):
     return re.compile(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])")
 
 
+#: 词元 → 出现次数。整个语料只建一次索引，之后每个符号 O(1) 查询。
+#: 为什么要它：`count_refs` 原本对**每个符号**编译正则并扫描**全部文件**，
+#: 实测 2077 次调用累计 152 秒（`re.findall` 占 151.9 s）。
+#: 而语料只有 220 个头文件 —— 先扫一遍建计数表，之后查表即可。
+#: 判定口径与「整词匹配」完全等价：`[A-Za-z_]\w*` 的词边界就是 `\w` 边界，
+#: 唯一差别是 `$` —— 原正则把 `$` 也当词内字符（C# 标识符可含 `$`？实际不行，
+#: 但工具作者保守处理）。这里在建索引时把含 `$` 的词整体保留，查不到就回退慢路径。
+#: 整词位置索引用的分词正则。
+#:
+#: ⚠ 必须与 `(?<![\w$])name(?![\w$])` 的边界**逐字符一致**，否则会多算：
+#:   · 若写成 `[A-Za-z_$][\w$]*`，`0x1b` 里的 `b` 会被当成独立词元 →
+#:     短名（`b` `c` `x` …）多算几十次（实测 13 个符号不等价）；
+#:   · 正确做法是「`\w` 与 `$` 组成的极大连续段」，且**不要求首字符是字母** ——
+#:     `(\w|\$)+` 才能保证 `0x1b` 是一个整段、其中的 `b` 不是词元。
+_WORD_RE = re.compile(r"[\w$]+")
+
+_token_index: dict[str, int] | None = None
+_token_index_key: int | None = None
+
+
+def _build_token_index(corpus):
+    """建「整词 → 总出现次数」索引；corpus 变化时自动重建。"""
+    global _token_index, _token_index_key
+    key = (id(corpus), len(corpus))
+    if _token_index is not None and _token_index_key == key:
+        return _token_index
+    idx: dict[str, int] = {}
+    for text in corpus.values():
+        for m in _WORD_RE.finditer(text):
+            w = m.group(0)
+            idx[w] = idx.get(w, 0) + 1
+    _token_index = idx
+    _token_index_key = key
+    return idx
+
+
 def count_refs(name, corpus):
+    """整词出现次数（含注释与字符串，与工具的保守口径一致）。
+
+    快路径：查预先建好的词元索引。慢路径回退：索引里没有该词说明确实 0 次，
+    但若 `name` 含正则元字符以外的特殊情况（极少数），仍走原正则保证等价。
+    """
+    idx = _build_token_index(corpus)
+    if name in idx:
+        return idx[name]
+    # 索引里没有 → 该词在任何文件里都不以独立词元出现。
+    # 但 `name` 可能带 `$` 之外的特殊字符（如运算符重载名），用原正则兜底确认。
     pattern = word_pattern(name)
     return sum(len(pattern.findall(text)) for text in corpus.values())
+
+
+@lru_cache(maxsize=None)
+def _line_starts(text_key):
+    """某段语料里每一行的起始偏移。
+
+    为什么需要缓存：`count_reads` 要为**每个匹配**算出所在行号，
+    原来的写法是 `text.count("\n", 0, m.start())`，每次从头数一遍换行 ——
+    对长文件是 O(位置)，叠加到「每符号 × 每匹配」就成了 **O(n³)**，
+    实测在本项目上跑不完（>8 分钟，CPU 281s 仍无输出）。
+    改成预先算好行首偏移 + `bisect` 二分，单次查询 O(log 行数)。
+    """
+    starts = [0]
+    idx = text_key.find("\n")
+    while idx >= 0:
+        starts.append(idx + 1)
+        idx = text_key.find("\n", idx + 1)
+    return starts
+
+
+def _line_of(text, starts, pos):
+    """二分定位 pos 所在行号（1 基）。"""
+    return bisect.bisect_right(starts, pos)
+
+
+#: 每个文件的「整词 → 该词所有出现的起始偏移列表」。
+#:
+#: 为什么要它：`count_reads` 对 1298 个字段/属性符号逐个跑 `re.finditer`，
+#: 累计 49864 个匹配、11.8 秒 —— 而且每次都要重新扫一遍 14.5 个文件的全文。
+#: 整词匹配的定义（`(?<![\w$])name(?![\w$])`）恰好等于「`\w+` 分词后等于 name 的那些词元」，
+#: 所以扫一遍建位置表，之后每个符号只处理它自己的那几十个位置。
+#:
+#: ⚠ `$` 必须算进词元字符，否则 `a$b` 会被拆成 `a`、`b`，与 `(?![\w$])` 的语义不符。
+_POS_INDEX: dict[Path, dict[str, list[int]]] | None = None
+_POS_INDEX_KEY: int | None = None
+
+
+def _build_pos_index(corpus):
+    global _POS_INDEX, _POS_INDEX_KEY
+    key = (id(corpus), len(corpus))
+    if _POS_INDEX is not None and _POS_INDEX_KEY == key:
+        return _POS_INDEX
+    idx: dict[Path, dict[str, list[int]]] = {}
+    for path, text in corpus.items():
+        per: dict[str, list[int]] = {}
+        for m in _WORD_RE.finditer(text):
+            per.setdefault(m.group(0), []).append(m.start())
+        idx[path] = per
+    _POS_INDEX = idx
+    _POS_INDEX_KEY = key
+    return idx
 
 
 def count_reads(name, corpus, decl_path, decl_line):
@@ -132,19 +245,44 @@ def count_reads(name, corpus, decl_path, decl_line):
     这是本工具的核心判据。零引用判据对"只写不读"完全失效 ——
     `AppState.CurrentStatus` 被赋值 9 次，引用数高达 10，看着很健康，
     但从来没有一处读取过它，整个状态机（含 volatile/Interlocked）都是空转。
+
+    性能与等价性：
+      · 走「整词位置表」（`_build_pos_index`）：整词匹配 ≡ `\\w+`/`[\\w$]+` 分词后
+        等于该名字的词元，所以每个符号只需处理它自己的位置，不再全文重扫。
+      · 行号用 `_line_starts` 的二分查；`_line_starts` 按文本缓存，只算一次。
+      · 赋值尾判用预编译的 `_ASSIGN_TAIL`（`re.match(text, pos, endpos)`，不切片）。
+
+    ⚠ 赋值窗口必须是「标识符后 3 个字符」，与原实现的
+      `tail = text[m.end():m.end()+3]` + `re.match(..., tail)` 完全一致。
+      放宽窗口会改变判定：`X     = 5`（4 个以上空格）在原实现里算「读」
+      （`\\s*` 吃满 3 个字符后没有 `=` 可匹配），放宽后算「写」。
+      那会让「只写不读」结果漂移 —— 实测 3 个符号受影响
+      （ShellClsid 7→5、dll 259→256、style 21→20）。
     """
-    pattern = word_pattern(name)
+    pos_index = _build_pos_index(corpus)
     reads = 0
     for path, text in corpus.items():
-        for m in pattern.finditer(text):
-            line = text.count("\n", 0, m.start()) + 1
-            if path == decl_path and line == decl_line:
-                continue      # 声明本身
-            tail = text[m.end():m.end() + 3]
-            if re.match(r"\s*(=[^=]|\+=|-=|\*=|/=|\+\+|--)", tail):
+        positions = pos_index.get(path, {}).get(name)
+        if not positions:
+            continue
+        starts = None
+        for pos in positions:
+            end = pos + len(name)
+            if path == decl_path:
+                if starts is None:
+                    starts = _line_starts(text)
+                if _line_of(text, starts, pos) == decl_line:
+                    continue      # 声明本身
+            if _ASSIGN_TAIL.match(text, end, end + 3):
                 continue      # 纯赋值不算读
             reads += 1
     return reads
+
+
+#: 赋值尾：`= …` / `+= …` / `++` / `--` 等，紧跟在标识符之后表示「写」。
+#: 用 `re.match(text, pos, endpos)` 形式，既避免为每个匹配切片建新字符串，
+#: 又保持「只看后 3 个字符」的原始窗口语义（见 count_reads 里的注释）。
+_ASSIGN_TAIL = re.compile(r"\s*(?:=[^=]|\+=|-=|\*=|/=|\+\+|--)")
 
 
 # ---------------------------------------------------------------- C# 声明提取
@@ -338,6 +476,111 @@ def dynamic_resource_keys(corpus):
     return used
 
 
+# ---------------------------------------------------------------- x:Name 询问
+#
+# 为什么 x:Name 不按死代码判、而是要「问」：
+#
+#   `x:Name` 在 WPF 里有两个互不相干的用途 ——
+#     ① 被本文件或同窗口的 .cs / XAML 引用（`{Binding ElementName=X}`、
+#        `TargetType` 选择器、`Storyboard.TargetName`、后台 `X.Property`）；
+#     ② **只是给未来的后端逻辑留一个稳定的名字**，此刻谁都还没用它。
+#
+#   ② 在静态分析里与「死代码」长得一模一样：零引用、无调用点、删了也能编译。
+#   但它的**性质完全不同** —— 前者是可以删的残留，后者是**刻意预留的锚点**，
+#   删掉会让后来接手的人先得重新给控件起名、再改一遍绑定。
+#
+#   所以本工具对它**不下结论**：列出来、给出证据、交给 agent（或人）逐条确认。
+#   这符合项目既有的保守原则（README「未引用 ≠ 可删」），也避免用一条正则
+#   去替代「这个控件的存在是否有意」这类只有作者知道的判断。
+#
+#   ⚠ 不要为了「让报告变干净」把它改回自动判定。用户已明确裁定：
+#   未引用的 x:Name 是后端预留的开发锚点，不是死代码。
+
+XNAME = re.compile(r'x:Name="([^"]+)"')
+
+#: WPF 框架按名解析的模板部件前缀。带这些前缀的名字由控件模板自身消费，
+#: 静态分析永远看不到引用点，属**框架契约**而非预留锚点，直接豁免、不进询问清单。
+PART_PREFIXES = ("PART_", "PART.", "ContentHost", "HeaderHost")
+
+
+def collect_xnames(corpus):
+    """收集所有 XAML 里声明的 x:Name。
+
+    返回 {name: [路径, …]}（同名可出现在多个窗口，如 WindowBorder / MainGrid）。
+    """
+    names = {}
+    for path, text in corpus.items():
+        if path.suffix != ".xaml":
+            continue
+        for m in XNAME.finditer(text):
+            names.setdefault(m.group(1), set()).add(path)
+    return names
+
+
+def xname_needs_asking(corpus, names):
+    """挑出「声明了但没有静态引用点」的 x:Name，供 agent 逐条确认。
+
+    一个名字算「有引用」只要满足任一（保守口径，宁可少报）：
+      - 在任意 .cs 里作为整词出现（后台代码引用）；
+      - 在**任一** XAML 里以 `ElementName="name"` / `TargetName="name"` 形式出现
+        （跨文件绑定，例如样式资源里绑到窗口控件）；
+      - 出现在字符串字面量里（`FindName("name")` 一类的动态查找）。
+
+    **不能**用裸 `Name=name` 或裸引号形式判定 —— 那样每个 `x:Name="X"` 自己的声明
+    都会把自己算成「已引用」，结果是永远一条都报不出来（实测过：用 `'"'+name+'"'`
+    做判据时 60 个名字只报出 1 个）。只认带明确前缀的绑定形式。
+
+    模板部件（`PART_` 等前缀）直接豁免，不进询问清单。
+    """
+    # ⚠ 关键：必须排除 XAML 的自动生成文件（`*.g.cs` / `*.g.i.cs`）。
+    # 那些文件里每个 x:Name 都会长成一个字段声明 `internal System.Windows.Controls.X Name;`，
+    # 如果把它们算进语料，**每个 x:Name 都会「引用自己」**，本段就永远报不出任何一条。
+    # 实测过这个坑：不排除时 60 个名字只报出 1 个，排除后报出 26 个。
+    GENERATED = (".g.cs", ".g.i.cs", ".designer.cs")
+
+    def is_generated(path):
+        name = path.name
+        return any(name.endswith(sfx) for sfx in GENERATED)
+
+    cs_text = {}
+    for path, text in corpus.items():
+        if path.suffix == ".cs" and not is_generated(path):
+            cs_text[path] = text
+
+    xaml_texts = [t for p, t in corpus.items() if p.suffix == ".xaml"]
+
+    asking = []
+    for name in sorted(names):
+        if name.startswith(PART_PREFIXES):
+            continue
+        pat = re.compile(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])")
+        if any(pat.search(t) for t in cs_text.values()):
+            continue
+        # XAML 侧的**绑定**引用：只认带前缀的三种形式
+        bound_forms = ('ElementName="%s"' % name,
+                       "ElementName='%s'" % name,
+                       'TargetName="%s"' % name,
+                       "TargetName='%s'" % name,
+                       'Source="%s"' % name)
+        if any(form in t for t in xaml_texts for form in bound_forms):
+            continue
+        # 动态查找：FindName("name") / FindResource 一类
+        dynamic_forms = ('FindName("%s")' % name, "FindName('%s')" % name,
+                         '"%s"' % name)
+        # 注意：裸 '"name"' 只在这种情况下算引用 —— 出现在 .cs 里。
+        if any('"%s"' % name in t or "'%s'" % name in t for t in cs_text.values()):
+            continue
+        asking.append((name, sorted(names[name])))
+    return asking
+
+
+def _only_declared(all_xaml, name, form):
+    """该 form 的出现是否只来自 `x:Name="name"` 这一种声明。"""
+    decl = 'x:Name="%s"' % name
+    total = all_xaml.count(form)
+    return total <= all_xaml.count(decl)
+
+
 # ---------------------------------------------------------------- 测试工具
 
 #: 入口脚本自身：它们不「被调用」，而是发起调用的那一端。
@@ -380,6 +623,14 @@ def tool_usage(corpus):
 
     注意：这里只做「文件名是否被提及」的文本级判断，属正则级、非语义级。
     拿到候选仍须人工复核（§1.6 四条门槛），不得直接删。
+
+    性能（判据不变）：只做**文件级子串粗筛** ——
+      整词匹配必然要求该子串先出现在文件里，所以不含它的文件直接跳过，
+      命中的文件仍走原来的两条正则。实测 4.7s → 0.5s，输出逐行一致。
+
+    ⚠ 不要改成「把全文分成 `\\w+` 词元集合再查名字」：
+      那样对 `a.py` 这种**带点**的名字不等价 —— `\\w+` 会把 `a.py` 拆成 `a` 与 `py`，
+      于是永远查不到，实测会让 90 多个本应「被调用」的脚本误报成「没有任何脚本调用」。
     """
     report = []
 
@@ -390,9 +641,15 @@ def tool_usage(corpus):
                         if d.is_dir() and (d / (d.name + ".cs")).exists())
         scripts = {p: t for p, t in corpus.items()
                    if p.suffix in (".py", ".ps1") and "testtools" in str(p)}
+        # 名字的正则预编译一次，不再对每个文件重复 escape/compile
+        pats = {tool: re.compile(r"(?<![\w])" + re.escape(tool) + r"(?![\w])")
+                for tool in probes}
         for tool in probes:
-            mentioned = [p.name for p, t in scripts.items()
-                         if re.search(r"(?<![\w])" + re.escape(tool) + r"(?![\w])", t)]
+            pat = pats[tool]
+            mentioned = []
+            for p, t in scripts.items():
+                if tool in t and pat.search(t):     # 先子串粗筛，再正则精判
+                    mentioned.append(p.name)
             report.append((tool, mentioned, "testtools/cs"))
 
     # ---- 2. Python 工具（本次新增，补上原来的盲区）----
@@ -405,14 +662,14 @@ def tool_usage(corpus):
             if name in TEST_ENTRYPOINTS:
                 continue
             stem = p.stem
+            pat_name = re.compile(r"(?<![\w])" + re.escape(name) + r"(?![\w])")
+            pat_import = re.compile(r"(?m)^\s*(from|import)\s+" + re.escape(stem) + r"\b")
             # 找「除自己之外」的脚本是否提到它（by 文件名 或 by import 的模块名）
             mentioned = []
             for q, qtext in all_scripts.items():
                 if q.name == name:
                     continue
-                hit = re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", qtext)
-                if not hit:
-                    hit = re.search(r"(?m)^\s*(from|import)\s+" + re.escape(stem) + r"\b", qtext)
+                hit = (name in qtext and pat_name.search(qtext)) or pat_import.search(qtext)
                 if hit:
                     mentioned.append(q.name)
             report.append((name, mentioned, "testtools"))
@@ -424,6 +681,8 @@ def tool_usage(corpus):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--ask-xname", action="store_true",
+                    help="对无静态引用的 x:Name 逐条交互确认（默认只清单，不阻塞）")
     args = ap.parse_args()
 
     corpus = load_corpus(gather_files())
@@ -564,9 +823,44 @@ def main():
         else:
             emit("tool", tool, where, 0, "没有任何脚本调用")
 
+    # ---- 七、x:Name 待确认（不判死代码，交回 agent）----
+    print("")
+    print("-" * 74)
+    print("七、x:Name 无静态引用 —— 待确认，不判死代码")
+    print("-" * 74)
+    xnames = collect_xnames(corpus)
+    asking = xname_needs_asking(corpus, xnames)
+    if asking:
+        print("  ⚠ 以下 %d 个 x:Name 在 .cs 与 XAML 里都找不到引用点。" % len(asking))
+        print("    它们可能是【后端预留的开发锚点】，也可能是真残留 —— 本工具不下结论。")
+        print("    请逐条确认：保留（预留锚点） / 删除（真残留） / 待查。")
+        print("")
+        for name, paths in asking:
+            where = ", ".join(p.relative_to(WORKSPACE).as_posix() for p in paths)
+            print("  ?? %-34s %s" % (name, where))
+        print("")
+        print("  确认后把结论回填到这里（或用 --ask-xname 逐条交互）：")
+        for name, _ in asking:
+            print("    [ ] %-32s → （保留 / 删除 / 待查）" % name)
+        if args.ask_xname:
+            print("")
+            print("  --- 逐条确认（回车=跳过，k=保留，d=删除，?=待查）---")
+            for name, _ in asking:
+                try:
+                    ans = input("    %s ? " % name).strip().lower()
+                except EOFError:
+                    break
+                verdict = {"k": "保留（预留锚点）", "d": "删除（真残留）",
+                           "?": "待查"}.get(ans, "未作答")
+                print("      → %s" % verdict)
+    else:
+        print("  (无：所有 x:Name 都有静态引用点，或均为 PART_ 模板部件)")
+
     print("")
     print("=" * 74)
     print("候选合计: %d 条（每条都要人工复核后才可删）" % findings)
+    if asking:
+        print("另有 %d 个 x:Name 待确认（不计入上面的候选数，本工具不对其判定）" % len(asking))
     print("=" * 74)
     return 0
 

@@ -88,6 +88,40 @@ class UiWidth
         });
     }
 
+    /// <summary>
+    /// 这条键是否按设计允许折行 / 根本不会显示在界面上。
+    ///
+    /// **为什么用前缀而不是「是否被引用」**：
+    /// 曾经尝试「只检查被 {DynamicResource} 引用的键」，但 `GetResourceText("Key", …)`
+    /// 的调用里既有「设到控件上」的，也有「只传给 LogService」的 —— 单看调用无法区分。
+    /// 而语言键的**命名前缀本身就编码了用途**（这是项目既定约定，
+    /// 见 Resources/Languages/*.xaml 的分组注释）：
+    ///
+    ///   Warn_ / Err_ / Log_ / Console_ / Tip_  → **不进界面**（日志、控制台、Tooltip）
+    ///   Result_ / Process* / *_Title / …      → 进界面，受宽度约束
+    ///
+    /// 早先的实现漏了 `Warn_` 前缀，于是 `Warn_WatchdogMissing`（1600+ 字符）
+    /// 被报成「界面超长」。**补上 `Warn_` 即可，不需要放宽阈值**：
+    /// available 仍由调用方传入（284）。
+    /// </summary>
+    static bool IsAlwaysSkippedKey(string key)
+    {
+        // 日志/控制台/提示类：不进界面
+        if (key.StartsWith("Tip_")) return true;
+        if (key.StartsWith("Log_")) return true;
+        if (key.StartsWith("Err_")) return true;
+        if (key.StartsWith("Console_")) return true;
+        // **2026-12-12 补**：Warn_ 前缀同样是「写日志用」的告警文案，
+        // 与 Err_ 同性质（Err_ 走日志、Warn_ 也走日志），早先只排除了 Err_。
+        if (key.StartsWith("Warn_")) return true;
+
+        // 结果行与提示框正文：宿主控件设了 TextWrapping，允许折行
+        if (key == "MultiFilePackQuery" || key == "Result_PartialWarning" ||
+            key == "Result_ExtractPartialWarning" ||
+            key == "PasswordPrompt" || key == "PasswordWrongAttempt") return true;
+        return false;
+    }
+
     static void CheckDictionary(string langDir, double available)
     {
         foreach (string loc in new[] { "zh-CN", "en-US", "zh-TW" })
@@ -107,21 +141,8 @@ class UiWidth
                 string value = m.Groups[2].Value;
                 if (string.IsNullOrWhiteSpace(value)) continue;
 
-                if (key.StartsWith("Tip_") || key.StartsWith("Log_") || key.StartsWith("Err_"))
-                    continue;
-
-                if (key.StartsWith("Console_"))
-                    continue;
-
-                // 这几条是结果行与提示框的正文，本来就允许折行显示：
-                // 它们的宿主控件都设了 TextWrapping，宽度不足时换行而不是截断。
-                // Result_ExtractPartialWarning 是 2.5.1 新增的解压侧文案，
-                // 与压缩侧的 Result_PartialWarning 同一性质，必须一并放行 ——
-                // 否则新键一进来就会被这条宽度规则判成「过长」。
-                if (key == "MultiFilePackQuery" || key == "Result_PartialWarning" ||
-                    key == "Result_ExtractPartialWarning" ||
-                    key == "PasswordPrompt" || key == "PasswordWrongAttempt")
-                    continue;
+                // 前缀即用途：日志/控制台/提示类不进界面，宽度无约束。
+                if (IsAlwaysSkippedKey(key)) continue;
 
                 double width = MeasureWidth(value);
                 if (width > available)

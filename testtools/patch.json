@@ -1,0 +1,106 @@
+[
+  {
+    "name": "m1-as-cast-去掉判空",
+    "file": "Auto7z_WPF/Auto7z_WPF/Services/EnumText.cs",
+    "find": "var value = dictionary[name] as string;",
+    "replace": "var value = (string)dictionary[name];",
+    "config": "Debug",
+    "checkers": [
+      [
+        "nullscan_check.py"
+      ]
+    ],
+    "expect": "pass",
+    "_note": "① 命名/类型不匹配。把 as string 改成 (string)：非字符串值会抛 InvalidCastException。当前 nullscan_check 只查 3 类高置信度模式，不含 as 强转，因此预期为 pass（SURVIVED）——这条变异的价值正是暴露该测试缺口，不作为通过依据。"
+  },
+  {
+    "name": "m2-空catch-去掉原因说明",
+    "file": "Auto7z_WPF/Auto7z_WPF/Services/Hash/HashingService.cs",
+    "find": "catch\n                {\n                    // 改不动属性就照样尝试写入，真正的失败会在下面写文件时暴露。\n                }",
+    "replace": "catch\n                {\n                }",
+    "config": "Debug",
+    "checkers": [
+      [
+        "cs_check.py",
+        "C:\\Users\\Mocha\\Desktop\\VSProject\\Auto7z-WPF\\Auto7z_WPF\\Auto7z_WPF"
+      ]
+    ],
+    "expect": "fail",
+    "_note": "② 死分支/空 catch。把「已写明原因」的空 catch 注释删掉，使其变成未说明原因的空 catch。cs_check 的第二类规则专查这个，应当 FAIL。"
+  },
+  {
+    "name": "m3-未闭合summary",
+    "file": "Auto7z_WPF/Auto7z_WPF/Models/Enums.cs",
+    "find": "    /// 意味着「认不出的严重度按成功处理」，而不是把它误报成失败。\n    /// </summary>\n    public enum ResultSeverity",
+    "replace": "    /// 意味着「认不出的严重度按成功处理」，而不是把它误报成失败。\n    public enum ResultSeverity",
+    "config": "Debug",
+    "checkers": [
+      [
+        "cs_check.py",
+        "C:\\Users\\Mocha\\Desktop\\VSProject\\Auto7z-WPF\\Auto7z_WPF\\Auto7z_WPF"
+      ]
+    ],
+    "expect": "fail",
+    "_note": "③ 未闭合的文档标签。删掉 ResultSeverity 枚举前的 </summary>，制造 +1 配对差。cs_check 的文档标签规则应当 FAIL。"
+  },
+  {
+    "name": "m4-删掉zh-TW的Title",
+    "file": "Auto7z_WPF/Auto7z_WPF/Resources/Languages/zh-TW.xaml",
+    "find": "    <sys:String x:Key=\"Title\">Auto7z</sys:String>\n",
+    "replace": "",
+    "config": "Debug",
+    "checkers": [
+      [
+        "reskeycheck.py",
+        "C:\\Users\\Mocha\\Desktop\\VSProject\\Auto7z-WPF\\Auto7z_WPF\\Auto7z_WPF"
+      ]
+    ],
+    "expect": "fail",
+    "_note": "④ 资源键缺失。删除 zh-TW 的 Title 键，三语键集合出现差集。reskeycheck 的【A】三语键集合一致性应当 FAIL。"
+  },
+  {
+    "name": "m5-递归删除-去掉守卫",
+    "file": "Auto7z_WPF/Auto7z_WPF/Services/FileSystemHelper.cs",
+    "find": "if (!Path.IsPathRooted(safePath) || !IsSafeToDeleteRecursively(safePath))",
+    "replace": "if (false)",
+    "config": "Debug",
+    "checkers": [
+      [
+        "cs_check.py",
+        "C:\\Users\\Mocha\\Desktop\\VSProject\\Auto7z-WPF\\Auto7z_WPF\\Auto7z_WPF"
+      ]
+    ],
+    "expect": "fail",
+    "_note": "⑤ 路径/目录缺边界检查。把递归删除的前置守卫改成恒假，使 Directory.Delete(safePath, true) 失去边界检查。cs_check 的路径边界规则应当 FAIL。"
+  },
+  {
+    "name": "m5-单层删除-去掉空目录判定",
+    "file": "Auto7z_WPF/Auto7z_WPF/Services/DataDirectoryMover.cs",
+    "find": "if (Directory.EnumerateFileSystemEntries(path).Any()) return;",
+    "replace": "if (false) return;",
+    "config": "Debug",
+    "checkers": [
+      [
+        "cs_check.py",
+        "C:\\Users\\Mocha\\Desktop\\VSProject\\Auto7z-WPF\\Auto7z_WPF\\Auto7z_WPF"
+      ]
+    ],
+    "expect": "fail",
+    "_note": "⑤ 的另一种形态：单层删除前不判空目录。cs_check 的路径边界规则应当 FAIL。"
+  },
+  {
+    "name": "m6-crc32-截断字节",
+    "file": "Auto7z_WPF/Auto7z_WPF/Services/Hash/Cores/Crc32Core.cs",
+    "find": "(uint)_crc ^ 0xFFFFFFFFu",
+    "replace": "(uint)_crc ^ 0xFFFFu",
+    "config": "Debug",
+    "checkers": [
+      [
+        "hashcore_check.py",
+        "C:\\Users\\Mocha\\Desktop\\VSProject\\Auto7z-WPF\\Auto7z_WPF\\Auto7z_WPF"
+      ]
+    ],
+    "expect": "pass",
+    "_note": "项目专属·数值截断。把 CRC32 输出前的 32 位异或掩码截成 16 位。hashcore_check 只验结构（sealed/注册/命名/输出长度），不验算法正确性，因此预期 pass（SURVIVED）——这条同样暴露测试缺口。"
+  }
+]

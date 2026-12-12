@@ -38,6 +38,29 @@ for p in PROJECT.rglob("*"):
     sources.append((p, io.open(p, encoding="utf-8").read()))
 all_text = "\n".join(t for _, t in sources)
 
+#: 整词 → 出现次数。给第四节「没人调用的 public 方法」用。
+#:
+#: 为什么要有它：那一节原本对**每个方法名**执行一次
+#: `re.findall(r'\b%s\b' % name, all_text)` —— 而 `all_text` 是全部
+#: .cs + .xaml 拼起来的一整块（本项目约 122 万字符）。方法名有一百多个，
+#: 于是整体是 O(方法数 × 全文字符数)，实测 5.15 秒。
+#:
+#: ⚠ 分词必须与 `\b` 的语义**逐字符一致**：Python 的 `\b` 是「`\w` 与非 `\w` 之间」，
+#: 而 `\w` 在 str 模式下含 Unicode 字母（**中文也算 `\w`**）。
+#: 所以不能用 `[A-Za-z0-9_]+` 分词 —— 那样 `名称s` 会被切成 `s`，
+#: 与 `\bs\b` 的结果不同（实测 400 个词里有 2 处不等价：`s` 60≠58、`Auto7z` 108≠103）。
+#: 这里直接复用 `\w+` 作为词元，保证 `\b` 语义完全一致。
+_WORD_RE = re.compile(r"\w+")
+_TOKEN_COUNT = {}
+for _m in _WORD_RE.finditer(all_text):
+    _w = _m.group(0)
+    _TOKEN_COUNT[_w] = _TOKEN_COUNT.get(_w, 0) + 1
+
+
+def _count_word(name):
+    """整词出现次数（与 `re.findall(r'\\b%s\\b' % name, all_text)` 等价）。"""
+    return _TOKEN_COUNT.get(name, 0)
+
 print("=" * 66)
 print("一、语言词典里的废键")
 print("=" * 66)
@@ -102,6 +125,65 @@ print("=" * 66)
 print("四、没人调用的 public 方法")
 print("=" * 66)
 
+# ---------------------------------------------------------------------------
+# 「没人调用」的两类已知假阳性来源 —— 静态字符串计数看不到它们：
+#
+#   ① **接口成员**。`ICommand.Execute` / `INotifyPropertyChanged.PropertyChanged`
+#      这类成员由框架在运行时按接口调用，实现方永远「没有代码写它的名字」。
+#      把它们报成死代码是纯噪声。
+#
+#   ② **反射目标**。测试探针大量用
+#      `type.GetMethod("ProbeClearResult")` / `GetProperty("Aliases")` /
+#      `GetType("Auto7z_WPF.Services.TestHooks")` 按名字取成员，
+#      名字只以**字符串字面量**出现。若不把这些名字收进来，
+#      `SetBeforePipeCreate`、`ProbeClearResult` 这些「只被测试反射用」的成员
+#      会被误判成零引用 —— 2026-12-11 那轮就因此差点删掉一个测试正在用的观察点。
+#
+# 下面把这两类先算出来，再从候选里剔除。
+# ---------------------------------------------------------------------------
+
+# ① 接口成员白名单：成员名 → 所属接口（仅收录本项目实际实现的）
+INTERFACE_MEMBERS = {
+    "CanExecuteChanged": "ICommand",
+    "CanExecute": "ICommand",
+    "Execute": "ICommand",
+    "PropertyChanged": "INotifyPropertyChanged",
+}
+
+# ② 反射目标名：扫测试工具里的 GetMethod/GetProperty/GetType/GetField 字面量
+REFL_PAT = re.compile(
+    r'\.(?:GetMethod|GetProperty|GetField|GetEvent|GetType)\s*\(\s*"([A-Za-z_][\w\.\+]*)"')
+refl_names = set()
+refl_files = 0
+
+# 反射只可能发生在「测试工具」与「产品代码」两处，两处都要扫。
+# 从源码目录反推项目根：<root>/Auto7z_WPF/Auto7z_WPF → <root>
+_project_root = PROJECT.parent.parent if PROJECT.name == "Auto7z_WPF" else PROJECT
+_scan_dirs = [_project_root / "testtools", PROJECT]
+for _d in _scan_dirs:
+    if not _d or not _d.exists():
+        continue
+    for f in _d.rglob("*"):
+        if f.suffix.lower() not in (".cs", ".py", ".ps1"):
+            continue
+        low = str(f).lower()
+        if "__pycache__" in low or "\\bin\\" in low or "\\obj" in low:
+            continue
+        try:
+            ftext = io.open(f, encoding="utf-8", errors="replace").read()
+        except Exception:
+            continue
+        got = REFL_PAT.findall(ftext)
+        if got:
+            refl_files += 1
+            for g in got:
+                # GetType("A.B.C") 取末段；成员名原样
+                refl_names.add(g)
+                refl_names.add(g.split(".")[-1])
+
+if refl_names:
+    print("  （已识别 %d 个反射目标名，来自 %d 个测试文件）" % (len(refl_names), refl_files))
+
 method_names = {}
 for p, txt in sources:
     if p.suffix != ".cs":
@@ -115,7 +197,13 @@ found = False
 for name, files in sorted(method_names.items()):
     if name in ("Main", "get", "set", "Dispose", "Equals", "GetHashCode", "ToString"):
         continue
-    count = len(re.findall(r'\b%s\b' % re.escape(name), all_text))
+    # ① 接口成员：框架按接口调用，不算死代码
+    if name in INTERFACE_MEMBERS:
+        continue
+    # ② 反射目标：按名字被取用，不算死代码
+    if name in refl_names:
+        continue
+    count = _count_word(name)
     decl = len(files)
     if count <= decl:
         print("  !! %-32s 声明 %d 处, 全项目出现 %d 次" % (name, decl, count))

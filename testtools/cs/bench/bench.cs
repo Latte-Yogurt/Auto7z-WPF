@@ -209,11 +209,12 @@ class Bench
 
     static void BenchSha256(Type sha256Type, string file)
     {
-        Console.WriteLine("[B1] HashingService.Calculate —— 单文件 256MB");
+        Console.WriteLine("[B1] HashingService.CalculateDetailed —— 单文件 256MB");
         if (sha256Type == null) { Console.WriteLine("  !! 找不到 HashingService"); return; }
 
         var svc = NewInstance(sha256Type);
-        var method = sha256Type.GetMethod("Calculate");
+        var method = sha256Type.GetMethod("CalculateDetailed");
+        if (method == null) { Console.WriteLine("  !! 找不到 HashingService.CalculateDetailed（产品 API 已改名？）"); return; }
         object algorithm = DefaultAlgorithm();
 
         for (int i = 0; i < 3; i++)
@@ -268,11 +269,12 @@ class Bench
 
     static void BenchSha256Text(Type sha256Type, string file)
     {
-        Console.WriteLine("[B3] HashingService.Calculate —— 可压缩文本（接近真实压缩包场景）");
+        Console.WriteLine("[B3] HashingService.CalculateDetailed —— 可压缩文本（接近真实压缩包场景）");
         if (sha256Type == null) return;
 
         var svc = NewInstance(sha256Type);
-        var method = sha256Type.GetMethod("Calculate");
+        var method = sha256Type.GetMethod("CalculateDetailed");
+        if (method == null) { Console.WriteLine("  !! 找不到 HashingService.CalculateDetailed（产品 API 已改名？）"); return; }
         object algorithm = DefaultAlgorithm();
 
         for (int i = 0; i < 3; i++)

@@ -322,7 +322,7 @@ testtools/
 ├── taskkill_crash_test.py  强制终止崩溃恢复（10 场景 24 项：taskkill 强杀 × 双向断言 × PID 重用 × 首次运行）
 ├── watchdog_test.py       看门狗专项（28 项：强杀后不重启由看门狗自动清理 / 破环 /
 │                         静默退场 / 人工双击重定向 / /T 退化为下次启动清理）
-├── heuristic_probe.py     启发式探测（找不符合文档契约的行为，24 项实测，不判失败只列可疑）
+├── heuristic_probe.py     启发式探测（找不符合文档契约的行为，当前 31 项实测，不判失败只列可疑）
 ├── cs_check.py            静态检查：命名类型一致性、文档标签、路径边界、空 catch
 ├── namecheck.py           命名风格一致性：字段/属性/方法/局部变量各自风格
 ├── regioncheck.py         region 结构：配对、嵌套 ≤1、跨度 ≤150 行
@@ -333,6 +333,15 @@ testtools/
 ├── regress.py             主回归脚本（T01–T22，22 项）
 ├── cmdline_test.py        命令行测试（T1–T7）
 ├── cmd_real_test.py       真实 cmd 语义测试（C1–C4）
+├── cmdcontract_check.py   命令行参数契约：开关识别、退出码、互斥与未知开关
+├── cmd_escape_test.py     参数转义与格式矩阵（含密码特殊字符往返，14 项）
+├── roundtrip_test.py      压缩 → 解压 → SHA256 内容一致性（3 轮随机样本）
+├── fsedge_check.py        文件系统异常场景（路径不存在 / 被占用 / 只读 / 超长等，6 项）
+├── nullscan_check.py      空引用高置信度扫描（First/Single/Last、索引、链式解引用）
+├── p1_concurrency_check.py P1 并发与失败恢复（22 项）
+├── stress_check.py        高频短任务 / 巨量输出压力（6 项）
+├── combo_matrix_test.py   细粒度全组合矩阵 + 故障/崩溃注入
+├── huge_file_test.py      超大文件（可到 50 GB 档）压缩与解压
 ├── check_reg.py           右键菜单注册状态检查（手工诊断，只打印）
 ├── diff_reg.py            7-Zip 与 Auto7z 注册表结构对比（手工诊断，只打印）
 ├── ack_negative_test.py   负向验证：接收方不回 ACK 时必须判失败
@@ -343,9 +352,44 @@ testtools/
 ├── find_dead2.py          更全面的废键审查（含 C++ 导出函数）
 ├── tipcheck.py            提示文案质量：过长 / 空文案 / 真实换行 / 手工折行 / 标点风格
 ├── deadcode.py            死代码审查（零引用成员 / 只写不读状态 / 废词典键 / 死枚举 / 无人调用的工具）
+├── archcheck.py           架构约束 A1–A6：防止「同一份知识写多遍」的耦合回潮
+│                          开关→枚举映射 / 兜底方向 / 全静态类 / 刻意解耦不误伤）
+├── cleanlinesscheck.py    代码清洁度守卫：空行 / 空白 / Tab / 大括号风格
+├── cleanliness2_check.py  清洁度第二批（4 项卫生规则）
+├── langkeycheck.py        语言键一致性：代码取用的每个键都必须存在于三语词典
+├── reskeycheck.py         资源键三语差集（缺失 / 冗余）
+├── shellconst_check.py    C# 与 C++ 的 CLSID / Handler 名必须完全一致
+├── orphan_check.py        孤儿符号
+├── coupling_check.py      耦合度（3 项阈值）
+├── conout.py              控制台输出编码回归（含自检）
+├── fsboundary_check.py    路径边界校验的**文件系统**语义验证（BUG-01，25 项）
+├── toctou_check.py        搬迁的 TOCTOU 缓解（BUG-06，16 项）
+├── dirlock_check.py       目录被占用时的删除行为（22 项）
+├── copyshare_check.py     迁移复制的源文件独占、删源窗口与临时文件名长度（28 项）
+├── reparse_guard_check.py 重解析点防护（4 项）
+├── reparse_root_check.py  重解析点三形态（7 项）
+├── reparse_real_guard_check.py 真实重解析点上的守卫分支
+├── parent_junction_check.py 父目录 Junction 守卫（5 项）
+├── archive_security_test.py 压缩包安全（含 2 个跳过项）
+├── password_adopt_test.py 解压密码回写（新设计：不依赖关窗，8 项）
+├── overwrite_resource_test.py 覆盖行为与资源保护（8 项）
+├── cancel_residue_test.py 取消与异常退出的残留检查（5 项）
+├── shutdown_check.py      单实例关闭时序（4 项）
+├── ui_cancel_check.py     界面取消路径的收尾
+├── migration_gate_check.py 搬迁期间的写入隔离：先后关系是否真的建立（37 项）
+├── migrate_guard_check.py 数据目录搬迁的目标侧前置校验与互斥/包含关系（12 项）
+├── mover_atomicity_check.py 复现并验证「数据目录迁移非原子」缺陷（2 项）
+├── txn_check.py           模式切换事务：闸门必须罩住「搬文件 + 提交模式」（BUG-03）
+├── b06_deterministic_check.py BUG-06 的确定性验证（替代无法触发的概率性压力测试，5 项）
+├── behavioral_check.py    行为级组合验证（8 项）
+├── outcome_check.py       CommandOutcome 的多态语义（Success / Partial / Failed /
+│                          Cancelled / TimedOut 必须彼此可分，5 项）
+├── funcmatrix_check.py    功能矩阵：三入口 × 核心能力（15 项）
+├── g8_check.py            RC 门禁 G8：2 个 P1 + 3 个 P2 的专项验证
+├── gpt6b_check.py         GPT6 第二批 BUG（BUG-01 ~ BUG-05）的专项验证，9 项
 ├── ui_probe.ps1           UI 自动化：主窗口进度、右键模式进度与取消
 ├── ui_feed_test.ps1       拖拽入窗（接口级，走 Debug 版 --feed）
-└── cs/                    需要进程内跑的 C# 检查工具
+└── cs/                    需要进程内跑的 C# 检查工具（共 27 个探针）
     ├── build_all.py       编译下面所有工具（二进制放在各自目录里）
     ├── verify/            对话框按钮文字、居中、提示切换
     ├── uiwidth/           UI 文本自检：三语言下查溢出与遮挡
@@ -361,12 +405,30 @@ testtools/
     ├── dataprobe/         完整链路：Initialize → InvokeCommand → 真的产出压缩包
     ├── menuprobe/         点击槽位分派：ansi / unicode-null 两种调用形态下的模式开关
     ├── iconprobe/         菜单图标：位图在不在、有没有内容
-    └── langcheck/         系统语言 → 界面语言的映射
+    ├── langcheck/         系统语言 → 界面语言的映射
+    ├── chromecheck/       无边框窗口的标题栏命令绑定（关闭 / 最小化）
+    ├── colorprobe/        结果前景色的运行时取值：MainWindow 的 ProbeResultAppearance /
+    │                      ProbeClearResult / ProbeResultForegroundIsLocal 三个探针挂点
+    ├── jsonrt/            配置 JSON 往返：写入 / 解析 / 类型保持 / 边界校验
+    ├── nullhard/          HashAlgorithmInfo 的 Aliases/Extensions 设 null 后仍可安全遍历
+    ├── volumetmp/         分卷产物清单是否包含 7-Zip 的写入中间名 <卷号>.tmp
+    ├── batchprog/         批量进度不跨任务残留（GUI 与命令行两条入口一致）
+    ├── crosspollute/      跨任务状态不污染：压缩 ↔ 解压的 LastTaskFailed 必须隔离
+    ├── progprep/          准备阶段文案在三个入口都成立（三语各 6 条）
+    ├── resultedge/        SetResult 三态重载的边界行为（枚举越界值走哪个分支、
+    │                      同文本不同 severity 时标志是否更新、离开 Warning 后黄标是否残留）
+    ├── ltfprobe/          任务结果三态契约 + LastTaskFailed 跨任务泄漏（人工诊断工具）
+    ├── killwait/          验证 KillAllRunningProcesses 是否真的「等待 7z 退出」及其耗时是否有界（人工诊断工具）
+    └── releaseaudit/      发布审计：隐蔽入口（DebugAutoDriver / TestHooks）不得出现在交付物里
 ```
 
-这 16 个 exe 都遵守同一条约定：**不带参数时打印用法并返回退出码 2**，不会抛
+这 27 个 exe 都遵守同一条约定：**不带参数时打印用法并返回退出码 2**，不会抛
 `IndexOutOfRangeException`。想一次性跑完并看到汇总表，用 `python run_cs_probes.py`；
 想单独跑某一个，直接执行它的 exe 就会看到该填哪些参数。
+
+> `run_cs_probes.py` 当前串起 **24 项**（其中有几个探针对多种语言 / 多种调用形态各跑一遍，
+> 所以项数多于探针目录里的「一个目录一项」）。`ltfprobe` 与 `killwait` 是**人工诊断工具**，
+> 按设计不进自动化套件，需要时手工执行并看它打印的结论。
 
 ## 不要写死路径：用 `projectpaths.py`
 
@@ -1186,7 +1248,25 @@ python check_reg.py
   - 默认值由 `projectpaths.project_root()` 从脚本位置向上找（认
     `Auto7z_WPF` 与 `testtools` 并列的那一层），可用 `AUTO7Z_PROJECT_ROOT`
     或命令行第一个参数覆盖；
-  - `guard_scan()` 保证「扫到 0 个文件」以退出码 2 结束，而不是报成功；
+  - **空扫描防护：`guard_scan()` 已经写好，但还没接满。**
+    `projectpaths.guard_scan()` 的语义是「扫描结果为空 → 以退出码 2 结束」，
+    注释里也点明了理由（扫到 0 个文件不等于检查通过）。但它目前**只在
+    `projectpaths.__all__` 里出现，没有任何脚本调用它**，所以实际效果分两档：
+
+    | 行为 | 脚本 | 扫到 0 个文件时 |
+    |---|---|---|
+    | **已正确拒绝** | `deadcode.py` `tipcheck.py` `shellreg_check.py` `guardcheck.py` | **exit 2**（自己实现了目录/文件存在性校验） |
+    | **仍会报通过** | `cs_check.py` `namecheck.py` `regioncheck.py` `find_dead2.py` `nullscan_check.py` `behaviorcheck.py`* `cleanlinesscheck.py` `cleanliness2_check.py` `orphan_check.py` `coupling_check.py` | **exit 0**，输出「PASS」/「全部一致 ✓」/「TOTAL PROBLEMS: 0」 |
+
+    > \* `behaviorcheck.py` 传空目录时返回 exit 1（它的字面量断言查不到目标，反而报了「被破坏」），
+    > 也算**没有**把空扫当通过，但报的是「失败」而非「路径错误」，归因不准。
+
+    **这意味着**：只要路径配错（例如把 `PROJECT_ROOT` 指向一个空目录），
+    上表第二档的 10 个检查器会一路绿灯。它们目前**依赖调用方传对路径**，
+    而不是自己保证「扫到东西了」。要彻底堵住这个口子，需要给这 10 个脚本
+    在 `main()` 拿到 `sources` 之后加一行 `projectpaths.guard_scan(sources)`。
+    这条按「现状如实记录」处理，**未改动任何测试脚本**；
+    想收口时按上表逐个接入即可。
   - `regress.py` 按 `PROJECT / "bin" / "<config>" / "Auto7z.exe"` 定位被测程序；
   - `find_dead2.py`、`cs_check.py`、`namecheck.py`、`regioncheck.py`、`behaviorcheck.py`、`shellreg_check.py`、`renamecheck.py`、`tipcheck.py` 都可以传路径参数，默认指向当前工程。
     `tipcheck.py` 两种入参都收：传产品源码根（和其它工具一致），或传 `--dir <语言词典目录>`；
