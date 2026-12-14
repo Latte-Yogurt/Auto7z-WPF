@@ -12,3 +12,34 @@
 # 这条规则是防御性的：万一将来再引入批处理，git 不会把它 LF 化。
 *.bat text eol=crlf
 *.cmd text eol=crlf
+
+# ---------------------------------------------------------------------------
+# 行尾契约：仓库统一 LF。
+#
+# 为什么需要这一段：
+#   本机系统级 git 配置是 core.autocrlf=true（见 C:/Program Files/Git/etc/gitconfig）。
+#   在该配置下，git 把「工作树里的 LF 文本」入库时一律按 CRLF 归一，并逐个文件打印
+#   「warning: in the working copy of 'X', LF will be replaced by CRLF the next time
+#   Git touches it」。本仓库 222 个文本文件全部命中，git add / git commit 的 stderr
+#   被警告刷满，真错误被淹没。
+#
+# `* text=auto eol=lf` 显式声明「入库用 LF、出库也用 LF」，把行尾策略从
+# core.autocrlf 手里收归仓库自己管，警告随之归零。
+#
+# 为什么不用 core.autocrlf=false：
+#   那是机器级配置，换一台机器、换一个 CI 容器就失效；仓库自带的属性文件才是
+#   可随仓库分发的口径。
+#
+# 工作树约定：新增/修改的文本文件一律用 LF 结尾的行。
+# ---------------------------------------------------------------------------
+* text=auto eol=lf
+
+# 二进制：显式声明不做任何行尾转换（text=auto 本可自动识别，
+# 这里写明是为了让「哪些文件绝不能被转换」在仓库里一眼可见）。
+*.exe -text
+*.dll -text
+*.ico -text
+*.png -text
+
+# LICENSE 是第三方许可证原文，保留它入库时的原始字节，不做任何行尾转换。
+LICENSE -text
