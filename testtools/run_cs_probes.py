@@ -411,6 +411,15 @@ def main():
         else:
             r.status, r.detail = judge_report_file(work / "taborder.txt", code)
 
+    r = add("dragprobe", "首击不被窗口拖动吞掉（点击一次就有反馈）")
+    if ensure_tool(r):
+        code, text = run(tool("dragprobe"), [work, app])
+        r.raw, r.code = text, code
+        if is_release_skip(code, text):
+            r.status, r.detail = "跳过", "Release 构建无测试钩子"
+        else:
+            r.status, r.detail = judge_report_file(work / "dragprobe.txt", code)
+
     r = add("uiwidth", "三语文案在界面上的溢出与遮挡")
     if ensure_tool(r):
         lang_dir = WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF" / "Resources" / "Languages"

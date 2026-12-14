@@ -67,6 +67,11 @@ class TabOrder
             new[] { "Auto7z_WPF.MainWindow", "MainWindow" },
             new[] { "Auto7z_WPF.MessageWindow", "MessageWindow" },
             new[] { "Auto7z_WPF.PasswordWindow", "PasswordWindow" },
+            // 关于窗口也带自绘的标题/最小化/关闭，并且静态扫描里一直有它；
+            // 缺了运行时这一项，它一旦 XAML 写坏或构造抛异常，回归里没人会发现。
+            new[] { "Auto7z_WPF.AboutWindow", "AboutWindow" },
+            // 进度窗的最小化/关闭走的是代码事件而不是命令绑定，同样要确认它进得了 Tab 链。
+            new[] { "Auto7z_WPF.ProcessWindow", "ProcessWindow" },
         })
         {
             CheckRuntime(asm, pair[0], pair[1], app);
@@ -80,6 +85,7 @@ class TabOrder
             new[] { "MessageWindow.xaml", "MessageWindow" },
             new[] { "PasswordWindow.xaml", "PasswordWindow" },
             new[] { "AboutWindow.xaml", "AboutWindow" },
+            new[] { "ProcessWindow.xaml", "ProcessWindow" },
         })
         {
             CheckStatic(Path.Combine(xamlDir, pair[0]), pair[1]);
@@ -295,13 +301,35 @@ class TabOrder
             "<(CheckBox|ComboBox|TextBox|Button|RadioButton|PasswordBox|TabItem)\\s[^>]*?x:Name=\"([^\"]+)\"[^>]*>",
             RegexOptions.Singleline);
 
-        int order = 0;
+        // 自绘站点（标题、最小化、关闭）是 Grid / TextBlock 而不是控件，
+        // TabIndex 只能写成附加属性 KeyboardNavigation.TabIndex。
+        // 它们只有显式带了编号才纳入报告，否则满屏布局用的 Grid 都会混进来。
+        var customPattern = new Regex(
+            "<(Grid|TextBlock)\\s[^>]*?x:Name=\"([^\"]+)\"[^>]*>",
+            RegexOptions.Singleline);
+
+        var tabIndexPattern = new Regex("(?:KeyboardNavigation\\.)?TabIndex=\"(\\d+)\"");
+
+        var named = new List<KeyValuePair<string, string>>();
         foreach (Match m in pattern.Matches(text))
         {
-            string tag = m.Value;
-            string name = m.Groups[2].Value;
+            named.Add(new KeyValuePair<string, string>(m.Groups[2].Value, m.Value));
+        }
+        foreach (Match m in customPattern.Matches(text))
+        {
+            if (tabIndexPattern.IsMatch(m.Value))
+            {
+                named.Add(new KeyValuePair<string, string>(m.Groups[2].Value, m.Value));
+            }
+        }
+
+        int order = 0;
+        foreach (KeyValuePair<string, string> entry in named)
+        {
+            string name = entry.Key;
+            string tag = entry.Value;
             int tabIndex = -1;
-            var ti = Regex.Match(tag, "TabIndex=\"(\\d+)\"");
+            var ti = tabIndexPattern.Match(tag);
             if (ti.Success) tabIndex = int.Parse(ti.Groups[1].Value);
             items.Add(new KeyValuePair<int, string>(
                 tabIndex * 1000 + order,
@@ -317,13 +345,13 @@ class TabOrder
         // 同一页里出现重复编号：WPF 会按可视化树先后决定同号控件的顺序，
         // 那个顺序与 TabIndex 无关、也与视觉顺序无关 —— 是典型的「Tab 跳着走」来源。
         var dup = new Dictionary<int, List<string>>();
-        foreach (Match m in pattern.Matches(text))
+        foreach (KeyValuePair<string, string> entry in named)
         {
-            var ti = Regex.Match(m.Value, "TabIndex=\"(\\d+)\"");
+            var ti = tabIndexPattern.Match(entry.Value);
             if (!ti.Success) continue;
             int idx = int.Parse(ti.Groups[1].Value);
             if (!dup.ContainsKey(idx)) dup[idx] = new List<string>();
-            dup[idx].Add(m.Groups[2].Value);
+            dup[idx].Add(entry.Key);
         }
 
         foreach (var kv in dup.OrderBy(x => x.Key))
@@ -375,7 +403,8 @@ class TabOrder
         // 页签的可见文案在 Header 上，不看它的话三个 TabItem 在报告里长得一模一样。
         var tab = e as TabItem; if (tab != null) text = tab.Header as string ?? "";
         var ctl = e as Control;
-        int tabIndex = ctl != null ? ctl.TabIndex : -1;
+        // 自绘站点不是控件，TabIndex 只能读附加属性。
+        int tabIndex = ctl != null ? ctl.TabIndex : KeyboardNavigation.GetTabIndex(e);
         return name.PadRight(24) + " tab=" + tabIndex.ToString().PadRight(5) + " '" + text + "'";
     }
 
