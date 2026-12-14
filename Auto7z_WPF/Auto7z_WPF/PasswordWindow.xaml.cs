@@ -44,6 +44,9 @@ namespace Auto7z_WPF
             // 无边框窗口自行处理拖动；左右方向键在确认与取消之间挪焦点。
             WindowHelper.EnableWindowDragging(this);
             WindowHelper.EnableArrowNavigation(this, ConfirmButton, CancelButton);
+
+            // 最小化/关闭是 Grid 而不是 Button：Tab 能停在它们上面，但回车与空格默认没有动作。
+            WindowHelper.EnableKeyboardActivation(this, MinimizeButton, CloseButton);
         }
 
         // 密码只在窗口关闭后由调用方取一次，因此用只读属性暴露。

@@ -36,7 +36,8 @@
                 <Grid x:Name="MinimizeButton"
                           Background="Transparent"
                           Width="15" Height="15"
-                          Cursor="Hand" >
+                          Cursor="Hand"
+                          KeyboardNavigation.TabIndex="1" Focusable="True" >
 
                     <!-- 最小化/关闭的动作由 ProcessWindow.xaml.cs 的鼠标事件处理，
                          不再绑 {Binding MinimizeCommand} —— 那要求一个只为绑定而存在的
@@ -49,7 +50,8 @@
                 <Grid x:Name="CloseButton"
                           Background="Transparent"
                           Width="15" Height="15"
-                          Cursor="Hand">
+                          Cursor="Hand"
+                          KeyboardNavigation.TabIndex="2" Focusable="True">
 
                     <Path Data="M0,0 L9,9 M0,9 L9,0" StrokeThickness="2" Style="{DynamicResource RedPathStyle}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Grid>

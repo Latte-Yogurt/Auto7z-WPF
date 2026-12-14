@@ -1,6 +1,6 @@
 # Auto7z
 
-v2.5.6
+v2.5.7
 
 Windows 图形化压缩工具，基于 7-Zip ZS 内核（7-Zip 26.05 ZS v1.5.7 R1，x64）。
 
@@ -25,6 +25,8 @@ Windows 图形化压缩工具，基于 7-Zip ZS 内核（7-Zip 26.05 ZS v1.5.7 R
 「是不是压缩包」是看**文件头魔数**判断的，认得 7z、zip、tar、rar、gz、bz2、xz、zst、cab、wim 这几种，扩展名对不上也没关系。
 
 多个文件会问要不要合并成一个压缩包。
+
+键盘也能用：`Tab` / `Shift+Tab` 走一遍全部控件，顺序是「标题 → 模式三选一 → 关于 → 设置 → 最小化 → 关闭 → 侧栏页签 → 该页内容」。其中**模式三选一只有在模式面板展开时才在 Tab 链里** —— 面板收起时那三个按钮不在可视化树里，`Tab` 会从标题直接跳到「关于」。标题、最小化、关闭这三个是画出来的（不是 `Button`），但同样能停焦点，`Enter` 与 `空格` 触发的就是鼠标点它们时的那条命令。
 
 ### 右键菜单
 
@@ -503,7 +505,7 @@ Auto7z_WPF/
 │   ├── WatchdogLauncher.cs     启动外部看门狗
 │   ├── WatchdogRunner.cs       看门狗进程本体（整份包在 #if WATCHDOG_ENTRY 里）
 │   ├── DebugAutoDriver.cs      DEBUG 构建下自动驱动弹窗按钮（仅测试）
-│   └── WindowHelper.cs         窗口辅助
+│   └── WindowHelper.cs         窗口辅助：拖动、自绘按钮的键盘激活、方向键导航
 ├── ViewModel/
 │   ├── Auto7zViewModel.cs      主视图模型
 │   ├── ObservableObject.cs     INotifyPropertyChanged 基类 + ICommand 实现（RelayCommand&lt;T&gt;）

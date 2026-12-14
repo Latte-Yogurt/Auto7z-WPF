@@ -38,7 +38,8 @@
                 <StackPanel HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0">
                     <TextBlock x:Name="Auto7zTitle" Text="{Binding FullTitle}"
                                FontFamily="Microsoft YaHei Bold, DengXian Light" FontSize="13"
-                               Style="{DynamicResource Black2BlueTextBlockStyle}" Cursor="Hand">
+                               Style="{DynamicResource Black2BlueTextBlockStyle}" Cursor="Hand"
+                               KeyboardNavigation.TabIndex="1" Focusable="True">
                         <TextBlock.InputBindings>
                             <MouseBinding MouseAction="LeftClick" Command="{Binding EggClickCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
                             <MouseBinding MouseAction="LeftDoubleClick" Command="{Binding EggClickCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
@@ -50,7 +51,8 @@
                     <Grid x:Name="MinimizeButton"
                           Background="Transparent"
                           Width="15" Height="15"
-                          Cursor="Hand" >
+                          Cursor="Hand"
+                          KeyboardNavigation.TabIndex="2" Focusable="True" >
 
                         <Grid.InputBindings>
                             <MouseBinding MouseAction="LeftClick" Command="{Binding MinimizeCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
@@ -63,7 +65,8 @@
                     <Grid x:Name="CloseButton"
                           Background="Transparent"
                           Width="15" Height="15"
-                          Cursor="Hand">
+                          Cursor="Hand"
+                          KeyboardNavigation.TabIndex="3" Focusable="True">
 
                         <Grid.InputBindings>
                             <MouseBinding MouseAction="LeftClick" Command="{Binding CloseCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>

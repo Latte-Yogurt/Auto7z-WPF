@@ -55,6 +55,10 @@ namespace Auto7z_WPF
 
             // 无边框窗口没有标题栏，拖动交给 WindowHelper。
             WindowHelper.EnableWindowDragging(this);
+
+            // 标题与最小化/关闭是 Grid/TextBlock 而不是 Button：Tab 能停在它们上面，
+            // 但回车与空格默认没有动作。
+            WindowHelper.EnableKeyboardActivation(this, Auto7zTitle, MinimizeButton, CloseButton);
         }
 
         #endregion

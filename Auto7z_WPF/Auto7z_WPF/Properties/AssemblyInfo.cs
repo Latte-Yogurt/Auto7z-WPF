@@ -87,6 +87,27 @@ using System.Windows;
 //   写进 lambda 或属性 getter 都绕不过去了。三种复制形态用植入副本验证仍能抓到。
 //   行为未变 —— 28 个输入用例的返回值与合并前逐一相同。按惯例进位到修订号。
 //   内容见 Auto7z_ReleaseFix.md。
-[assembly: AssemblyVersion("2.5.6.0")]
-[assembly: AssemblyFileVersion("2.5.6.0")]
+//
+// 2.5.6 → 2.5.7：两条**交互缺陷**修复，用户可见（都能复现），但都没有界面外观变化。
+//   ① **点一次没反应，要点两下。** 无边框窗口把整窗当作标题栏，拖动挂在
+//      MouseLeftButtonDown 里直接调 DragMove()。DragMove 是模态移动循环，
+//      按下之后的抬起事件不会交给控件 —— 控件收不到完整的一次点击。
+//      用户看到的就是「点一次没反应、再点一次（双击）才有反馈」，而且是否触发
+//      取决于这一下按在控件的哪个像素上，于是表现为概率性。
+//      叠加一个判定缺陷：判断「按在控件上」时只看命中的那一个元素，而按在按钮上
+//      命中的是模板里的 Border / TextBlock，不是按钮本身 —— 于是按在按钮上也被
+//      当成空白处，照样进拖动。现在改成「移动超过系统拖动阈值才启动拖动」，
+//      静止点击永远不会被吞；判定改为沿祖先链向上找。
+//   ② **Tab 到不了标题与最小化/关闭，三选一模式按钮也不在 Tab 链里。**
+//      这几个「按钮」是 Grid / TextBlock 加一条 MouseBinding，不是 Button：
+//      它们没有默认的 Tab 停靠，也没有回车/空格的默认动作。现在补上
+//      KeyboardNavigation.TabIndex 与 Focusable，整窗按视觉顺序统一重排编号；
+//      回车与空格的触发由 WindowHelper.EnableKeyboardActivation 接上，
+//      与鼠标走同一条命令（没有命令绑定的窗口回退为补发按下/抬起事件）。
+//      五个窗口（主窗口 / 关于 / 消息 / 密码 / 进度）一并覆盖。
+//   外观未变：XAML 只加了导航元数据（TabIndex / Focusable），
+//   没有改任何尺寸、颜色、模板或布局。按惯例进位到修订号。
+//   内容见 Auto7z_ReleaseFix.md。
+[assembly: AssemblyVersion("2.5.7.0")]
+[assembly: AssemblyFileVersion("2.5.7.0")]
 [assembly: Guid("F5D3B688-37B2-4259-B9CE-C8B4B0E2E8CD")]

@@ -42,6 +42,10 @@ namespace Auto7z_WPF
                 _cancelled = true;
                 e.Handled = true;
             };
+
+            // 进度窗没有调用 WindowHelper.EnableWindowDragging，也就没有拖动抢点击的问题；
+            // 这里只补键盘激活：Tab 能停在最小化/关闭上，回车与空格默认却没有动作。
+            WindowHelper.EnableKeyboardActivation(this, MinimizeButton, CloseButton);
         }
 
         public bool Cancelled => _cancelled;

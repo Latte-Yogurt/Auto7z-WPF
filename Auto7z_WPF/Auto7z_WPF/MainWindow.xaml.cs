@@ -170,6 +170,10 @@ namespace Auto7z_WPF
             // 窗口去掉了系统标题栏（WindowChrome 把整窗当作标题栏），拖动、最小化、关闭都只能自己接。
             WindowHelper.EnableWindowDragging(this);
 
+            // 标题与最小化/关闭是 Grid/TextBlock 而不是 Button：Tab 能停在它们上面
+            // （XAML 里 Focusable="True"），但回车与空格默认什么也不做，键盘激活在这里补上。
+            WindowHelper.EnableKeyboardActivation(this, Auto7zTitle, MinimizeButton, CloseButton);
+
             // 首屏的提示文案同样来自语言资源，构造末尾补一次。
             AttachSettingToolTips();
             UpdateCloseButtonToolTip();

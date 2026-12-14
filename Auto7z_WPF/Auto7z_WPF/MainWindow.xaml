@@ -49,7 +49,8 @@
                 <StackPanel HorizontalAlignment="Left" VerticalAlignment="Top" Margin="0">
                     <TextBlock x:Name="Auto7zTitle" Text="{DynamicResource Title}"
                                FontFamily="Microsoft YaHei Bold, DengXian Light" FontSize="13"
-                               Style="{DynamicResource Black2BlueTextBlockStyle}" Cursor="Hand">
+                               Style="{DynamicResource Black2BlueTextBlockStyle}" Cursor="Hand"
+                               KeyboardNavigation.TabIndex="0" Focusable="True">
                         <TextBlock.InputBindings>
                             <MouseBinding MouseAction="LeftClick" Command="{Binding ToggleModePanelCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
                             <MouseBinding MouseAction="LeftDoubleClick" Command="{Binding ToggleModePanelCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
@@ -58,10 +59,14 @@
                 </StackPanel>
 
                 <StackPanel HorizontalAlignment="Right" VerticalAlignment="Top" Orientation="Horizontal" Margin="0">
+                    <!-- 最小化/关闭排在内容控件之后：它们只是窗口外观的一部分，
+                         键盘用户先走完功能控件才轮到窗口操作。回车与空格由
+                         WindowHelper.EnableKeyboardActivation 统一接。 -->
                     <Grid x:Name="MinimizeButton"
                           Background="Transparent"
                           Width="15" Height="15"
-                          Cursor="Hand" >
+                          Cursor="Hand"
+                          KeyboardNavigation.TabIndex="6" Focusable="True" >
 
                         <Grid.InputBindings>
                             <MouseBinding MouseAction="LeftClick" Command="{Binding MinimizeCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
@@ -74,7 +79,8 @@
                     <Grid x:Name="CloseButton"
                           Background="Transparent"
                           Width="15" Height="15"
-                          Cursor="Hand">
+                          Cursor="Hand"
+                          KeyboardNavigation.TabIndex="7" Focusable="True">
 
                         <Grid.InputBindings>
                             <MouseBinding MouseAction="LeftClick" Command="{Binding CloseCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
@@ -93,25 +99,29 @@
                     <!-- Tab 顺序按「视觉顺序」整窗统一编号，而且必须「页签 → 该页内容」交替：
                          焦点落到某个 TabItem 会顺带选中那一页，未选中页的内容根本不在可视化树里，
                          所以三页的控件不会同时参与排序。编号规则：
-                           0–9    左侧操作区（模式三选一 → 关于 → 设置）
-                           10–19  基础设置页
+                           0–7    左侧操作区（标题 → 模式三选一 → 关于 → 设置 → 最小化 → 关闭）
+                           8–19   基础设置页（页签取 8，页内控件从 10 起，与页签不重号）
                            20–29  压缩页
                            30–39  解压页
-                         TabItem 的编号取每段的段首（5 / 20 / 40），页内控件接在它后面。
-                         实测（见 testtools）：这样走查是线性一遍过的，没有跳过与重复。 -->
-                    <RadioButton x:Name="RadioButton_Auto" TabIndex="0" Content="{DynamicResource AutoModeButton}"
+                         页签的编号必须小于本页内容、大于上一段内容，页内控件接在它后面。
+                         实测（见 testtools）：这样走查是线性一遍过的，没有跳过与重复。
+
+                         标题与最小化/关闭是 Grid/TextBlock 而不是控件，TabIndex 只能走附加属性；
+                         它们能进 Tab 链靠 Focusable="True"，而回车/空格的触发在
+                         WindowHelper.EnableKeyboardActivation 里接（外观不受影响）。 -->
+                    <RadioButton x:Name="RadioButton_Auto" TabIndex="1" Content="{DynamicResource AutoModeButton}"
                                  Style="{StaticResource OperationMenuButtonStyle}"
                                  IsChecked="{Binding IsAutoModeSelected, Mode=OneWay}"
                                  Command="{Binding SelectOperationModeCommand}"
                                  CommandParameter="Auto"/>
                     <Grid Height="10"/>
-                    <RadioButton x:Name="RadioButton_Zip" TabIndex="1" Content="{DynamicResource ZipModeButton}"
+                    <RadioButton x:Name="RadioButton_Zip" TabIndex="2" Content="{DynamicResource ZipModeButton}"
                                  Style="{StaticResource OperationMenuButtonStyle}"
                                  IsChecked="{Binding IsZipModeSelected, Mode=OneWay}"
                                  Command="{Binding SelectOperationModeCommand}"
                                  CommandParameter="Zip"/>
                     <Grid Height="10"/>
-                    <RadioButton x:Name="RadioButton_UnZip" TabIndex="2" Content="{DynamicResource UnZipModeButton}"
+                    <RadioButton x:Name="RadioButton_UnZip" TabIndex="3" Content="{DynamicResource UnZipModeButton}"
                                  Style="{StaticResource OperationMenuButtonStyle}"
                                  IsChecked="{Binding IsUnZipModeSelected, Mode=OneWay}"
                                  Command="{Binding SelectOperationModeCommand}"
@@ -125,12 +135,12 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
-                    <Button x:Name="AboutButton" TabIndex="3" Grid.Column="0" Content="{DynamicResource AboutButton}"
+                    <Button x:Name="AboutButton" TabIndex="4" Grid.Column="0" Content="{DynamicResource AboutButton}"
                             Height="24" MinWidth="90" Background="Transparent"
                             Command="{Binding AboutCommand}"
                             CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
 
-                    <Button x:Name="SettingButton" TabIndex="4" Grid.Column="2" Style="{DynamicResource SettingBtnContentStyle}"
+                    <Button x:Name="SettingButton" TabIndex="5" Grid.Column="2" Style="{DynamicResource SettingBtnContentStyle}"
                             Height="24" MinWidth="90" Background="Transparent"
                             Click="SettingBtn_Click"/>                </Grid>
             </Grid>
@@ -169,7 +179,7 @@
                             </ItemsPanelTemplate>
                         </TabControl.ItemsPanel>
 
-                        <TabItem x:Name="TabGR_SidePanel" TabIndex="5" Header="{DynamicResource GeneralTab}">                            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                        <TabItem x:Name="TabGR_SidePanel" TabIndex="8" Header="{DynamicResource GeneralTab}">                            <ScrollViewer VerticalScrollBarVisibility="Auto">
                                 <StackPanel Margin="10,5">
 
                                     <CheckBox x:Name="CheckBox_TopMost" TabIndex="10" Content="{DynamicResource TopmostCheckBox}" HorizontalAlignment="Left"/>
@@ -279,13 +289,13 @@
                             </ScrollViewer>
                         </TabItem>
 
-                        <TabItem x:Name="TabUZ_SidePanel" TabIndex="40" Header="{DynamicResource UnZipTab}">
+                        <TabItem x:Name="TabUZ_SidePanel" TabIndex="30" Header="{DynamicResource UnZipTab}">
                             <ScrollViewer>
                                 <StackPanel Margin="5,5">
                                     <StackPanel Orientation="Horizontal" Margin="10,10">
                                         <TextBlock Text="{DynamicResource UnzipPasswordLabel}" MinWidth="70"/>
                                         <!-- 与压缩密码框同因：这里的 TextBox 也是为了让中文密码能输入。 -->
-                                        <TextBox x:Name="UnZipPasswordInput" TabIndex="41" Width="100"/>
+                                        <TextBox x:Name="UnZipPasswordInput" TabIndex="31" Width="100"/>
                                     </StackPanel>
                                 </StackPanel>
                             </ScrollViewer>
