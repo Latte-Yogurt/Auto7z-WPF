@@ -45,6 +45,8 @@ namespace Auto7z_WPF.Services
         private const string JobStateKey = "JobState";
         private const string JobOutputDirKey = "JobOutputDir";
         private const string JobStartedAtKey = "JobStartedAt";
+        private const string JobArchiveFormatKey = "JobArchiveFormat";
+        private const string JobOperationKey = "JobOperation";
 
         private const string StateActive = "active";
         private const string StateCleaning = "cleaning";
@@ -129,95 +131,209 @@ namespace Auto7z_WPF.Services
         /// <param name="outputDirectory">本任务的产物目录（随机安全目录），异常退出后要清理的就是它。</param>
         public static void MarkTaskStarted(string outputDirectory)
         {
-            if (string.IsNullOrWhiteSpace(outputDirectory)) return;
+            MarkTaskStartedWithFormat(outputDirectory, string.Empty, string.Empty);
+        }
 
-            // **先取写入闸，并把整段操作一起罩住**（BUG-01 / BUG-03）。
-            //
-            // 必须在这里拦，不能只拦 WriteStateAtomic —— 那个更靠下的位置会得到
-            // 「锁建出来了、状态文件没写」的半截结果：下次启动时锁 + 缺失的 state
-            // 会被当成「上次崩溃」，进而按空产物路径走一遍清理逻辑。
-            // 与其制造一个假的崩溃现场，不如整个跳过：搬迁期间本来就不该有任务在跑。
-            //
-            // 早先这里是 `if (IsClosed) return;` 的布尔判断，判完到建锁之间搬迁可能
-            // 已经开始 —— 于是同一个「锁建了、状态没写」的坏结果还是会出现。
-            // 现在改成持锁：搬迁方要动数据目录，必须等这一整段做完。
-            //
-            // 取不到（搬迁正在独占）就整体放弃。
-            if (!MigrationGate.TryEnterWrite()) return;
+        public static void MarkTaskStartedWithFormat(string outputDirectory, string archiveFormat, string operation)
+        {
+            // 保留原入口供既有调用方/反射探针兼容；产品处理路径使用 Try 版本并检查结果。
+            TryMarkTaskStartedWithFormat(outputDirectory, archiveFormat, operation);
+        }
+
+        /// <summary>
+        /// 为一个产物目录建立崩溃保护。返回 false 时调用方必须拒绝开始处理。
+        /// </summary>
+        public static bool TryMarkTaskStartedWithFormat(string outputDirectory, string archiveFormat, string operation)
+        {
+            if (string.IsNullOrWhiteSpace(outputDirectory)) return false;
+
+            // 先取写入闸，并把恢复、锁、状态与 owner 标记建立整体罩住。
+            if (!MigrationGate.TryEnterWrite())
+            {
+                LogService_Write(
+                    "数据目录搬迁期间无法建立任务崩溃保护，已拒绝启动任务：" + outputDirectory,
+                    LogService.ErrorLevel.Warning);
+                return false;
+            }
+
+            string pendingJobId = null;
 
             try
             {
                 using (var mutex = AcquireMutex())
                 {
-                    // 拿不到互斥体：放弃记录，残留清理降级为不可用，但不阻断任务。
-                    // **必须留痕**：这意味着本次任务的崩溃保护根本没建立起来，
-                    // 一旦此刻崩溃，那个产物目录永远不会被自动清理。早先这里是静默 return。
                     if (mutex == null)
                     {
                         LogService_Write(
-                            "未能取得状态互斥体，本次任务未建立崩溃保护：产物目录 " + outputDirectory
-                            + " 若发生崩溃残留，将不会被自动清理（需人工确认）",
+                            "未能取得状态互斥体，已拒绝启动任务（未建立崩溃保护）：" + outputDirectory,
                             LogService.ErrorLevel.Warning);
-                        return;
+                        return false;
                     }
 
-                    // 先清掉上次崩溃残留的旧锁，再建新锁。
                     RecoverUnderLock();
-
-                    // 锁建不起来（旧锁还在且删不掉）：同样意味着本次没有崩溃保护。
                     if (!TryCreateLock(out string jobId, out string startedAt))
                     {
                         LogService_Write(
-                            "未能建立 job.lock（可能被上一次任务的锁占用且无法清除），"
-                            + "本次任务未建立崩溃保护：产物目录 " + outputDirectory,
+                            "未能建立 job.lock，已拒绝启动任务（锁可能仍被活动或待清理任务占用）："
+                            + outputDirectory,
                             LogService.ErrorLevel.Warning);
-                        return;
+                        return false;
                     }
 
-                    // 记下「本进程当前任务」的 jobId：收尾要靠它确认状态文件里的
-                    // active 记录确实是自己的，再去改（见 _currentJobId 的说明）。
+                    pendingJobId = jobId;
                     _currentJobId = jobId;
 
-                    // **在产物目录里写下所有权标记**（BUG-04）。
-                    //
-                    // 必须与锁同时建好：没有标记的目录，将来崩溃恢复时不允许删除。
-                    // 写入失败不阻断任务（标记是清理用的兜底，不是主流程），
-                    // 但那样该目录就不会被自动清理 —— 由 DeleteOutputDirectory 拒绝。
-                    WriteOwnerMarker(outputDirectory, jobId);
+                    // 先写 active 状态，再由 WriteOwnerMarker 创建目录并写归属标记。
+                    WriteState(StateActive, jobId, outputDirectory, startedAt, archiveFormat, operation);
+                    if (!IsPersistedJob(jobId, StateActive, outputDirectory))
+                    {
+                        LogService_Write(
+                            "任务状态未能持久化，已拒绝启动任务：" + outputDirectory,
+                            LogService.ErrorLevel.Warning);
+                        TryRollbackLockForJob(jobId);
+                        _currentJobId = null;
+                        return false;
+                    }
 
-                    // 本线程已在隔离区内，WriteState 内部再取闸只会加深度，不会自锁。
-                    WriteState(StateActive, jobId, outputDirectory, startedAt);
+                    if (!WriteOwnerMarker(outputDirectory, jobId))
+                    {
+                        LogService_Write(
+                            "所有权标记未能持久化，已拒绝启动任务：" + outputDirectory,
+                            LogService.ErrorLevel.Warning);
+                        // 只在 done 状态确实落盘后撤锁；失败时保留 active+lock，
+                        // 让外层 finally/下次启动依照同一 JobId 收敛，不留下无锁假状态。
+                        WriteState(StateDone, jobId: string.Empty, outputDirectory: string.Empty, startedAt: string.Empty);
+                        if (IsPersistedJob(string.Empty, StateDone, string.Empty))
+                        {
+                            TryRollbackLockForJob(jobId);
+                            _currentJobId = null;
+                            TryDeleteEmptyGeneratedDirectory(outputDirectory);
+                        }
+                        return false;
+                    }
+                    if (!HasOwnerMarker(outputDirectory, jobId))
+                    {
+                        LogService_Write(
+                            "所有权标记写入后复核失败，已拒绝启动任务：" + outputDirectory,
+                            LogService.ErrorLevel.Warning);
+                        return false;
+                    }
                 }
 
-                // **看门狗在这里启动，而不是在程序启动时启动。**
-                //
-                // 这个位置就是「主程序 → 看门狗 → 主程序 → 看门狗」那条环路被断开的
-                // 第一个、也是最关键的一个点：
-                //
-                //   只有**真的开始干活、并且已经在磁盘上留下 job.lock** 的进程才需要被监视。
-                //   看门狗拉起恢复实例（-recover）后，恢复实例跑完 CleanupStaleTask 就退出，
-                //   它从不走到这里，因此从不启动看门狗 —— 链条在恢复实例处终止。
-                //
-                // 反过来，如果放在 Application_Startup 一类的启动路径上，
-                // 恢复实例自己也会启动一个看门狗、那个看门狗发现恢复实例没有留下锁而退出；
-                // 更糟的是若恢复实例也崩了（残留目录大到删不动、权限异常），
-                // 它的看门狗会再拉起一个恢复实例 —— 那才是真正的无限跃迁。
-                //
-                // 放在互斥体之外是有意的：起进程可能要几十毫秒（杀软扫描 exe），
-                // 不该占着那把跨进程互斥体，把另一个实例的收尾堵在外面。
+                // 只有 active 状态与 owner 标记都已经落盘才启动看门狗。
                 WatchdogLauncher.Start();
+                return true;
             }
             catch (Exception ex)
             {
-                // 状态记录失败不影响任务本身：残留清理是尽力而为的兜底，不是主流程的一部分。
-                // **但不能静默**：这正是「崩溃了却没人知道为什么没清理」的来源。
+                // 登记阶段已创建的锁只在仍能证明属于本次 JobId 时回滚。
+                if (!string.IsNullOrEmpty(pendingJobId))
+                {
+                    try
+                    {
+                        using (var mutex = AcquireMutex())
+                        {
+                            if (mutex == null)
+                            {
+                                LogService_Write(
+                                    "登记失败后无法取得状态互斥体，保留本次锁与状态供收尾/恢复重试：" + outputDirectory,
+                                    LogService.ErrorLevel.Warning);
+                            }
+                            else if (IsPersistedJob(pendingJobId, StateActive, outputDirectory))
+                            {
+                                WriteState(StateDone, jobId: string.Empty, outputDirectory: string.Empty, startedAt: string.Empty);
+                                if (IsPersistedJob(string.Empty, StateDone, string.Empty))
+                                {
+                                    RemoveOwnerMarker(outputDirectory);
+                                    TryRollbackLockForJob(pendingJobId);
+                                    _currentJobId = null;
+                                    TryDeleteEmptyGeneratedDirectory(outputDirectory);
+                                }
+                            }
+                            else
+                            {
+                                TryRollbackLockForJob(pendingJobId);
+                                _currentJobId = null;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // 回滚条件无法确认时保留磁盘证据，拒绝继续处理。
+                    }
+                }
+
                 LogService_Write(
-                    "任务状态记录失败（崩溃保护未建立）：" + outputDirectory + "；" + ex.Message,
+                    "任务崩溃保护建立失败，已拒绝启动任务：" + outputDirectory + "；" + ex.Message,
                     LogService.ErrorLevel.Warning);
+                return false;
             }
             finally
             {
                 MigrationGate.ExitWrite();
+            }
+        }
+
+        private static bool IsPersistedJob(string jobId, string stateName, string outputDirectory)
+        {
+            Dictionary<string, string> state = LoadState();
+            return state != null
+                && string.Equals(GetValue(state, JobIdKey) ?? string.Empty, jobId ?? string.Empty, StringComparison.Ordinal)
+                && string.Equals(GetValue(state, JobStateKey) ?? string.Empty, stateName ?? string.Empty, StringComparison.Ordinal)
+                && string.Equals(GetValue(state, JobOutputDirKey) ?? string.Empty, outputDirectory ?? string.Empty,
+                    StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool TryMarkRecoveredJobDoneAndReleaseLock(string outputDirectory, string jobId,
+            bool removeOwnerMarker = false)
+        {
+            WriteState(StateDone, jobId: string.Empty, outputDirectory: string.Empty, startedAt: string.Empty);
+            if (!IsPersistedJob(string.Empty, StateDone, string.Empty))
+            {
+                LogService_Write(
+                    "崩溃恢复：无法持久化 done 状态，保留 job.lock 供下次恢复；目录：" + outputDirectory,
+                    LogService.ErrorLevel.Warning);
+                return false;
+            }
+
+            // 状态收敛不等于自动取得目录所有权。完整归档/安全保留都只能删除与原任务 JobId 一致的标记。
+            if (removeOwnerMarker && HasOwnerMarker(outputDirectory, jobId))
+                RemoveOwnerMarker(outputDirectory);
+            TryDeleteLock();
+            return true;
+        }
+
+        private static void TryRollbackLockForJob(string jobId)
+        {
+            try
+            {
+                if (string.Equals(ReadLockJobId(), jobId, StringComparison.Ordinal))
+                    TryDeleteLock();
+            }
+            catch
+            {
+                // 只回滚可证明由本次建立的锁。
+            }
+        }
+
+        private static void TryDeleteEmptyGeneratedDirectory(string outputDirectory)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(outputDirectory)) return;
+                string name = Path.GetFileName(outputDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (!FileSystemHelper.IsGeneratedFolderName(name)) return;
+                if (FileSystemHelper.ExistsAsReparsePoint(outputDirectory)
+                    || FileSystemHelper.HasReparsePointAncestor(outputDirectory)) return;
+
+                // 只删空壳；标记创建失败时不能假定现存同名文件属于本任务。
+                if (Directory.Exists(outputDirectory)
+                    && Directory.GetFileSystemEntries(outputDirectory).Length == 0)
+                    Directory.Delete(outputDirectory, false);
+            }
+            catch
+            {
+                // 登记失败时不会启动任务；不能安全删除的目录留待人工确认。
             }
         }
 
@@ -590,7 +706,8 @@ namespace Auto7z_WPF.Services
                 if (!string.IsNullOrWhiteSpace(outputDir))
                 {
                     // 先标记进入清理阶段：清理中途再崩溃，下次仍能重扫（幂等）。
-                    WriteState(StateCleaning, jobId, outputDir, GetValue(state, JobStartedAtKey));
+                    WriteState(StateCleaning, jobId, outputDir, GetValue(state, JobStartedAtKey),
+                        GetValue(state, JobArchiveFormatKey), GetValue(state, JobOperationKey));
 
                     // **把 jobId 一起传下去**：删除前要靠它核对目录里的所有权标记。
                     // 只传路径的话，删除侧就只剩「名字格式」这一条判据 —— 那正是 BUG-04。
@@ -628,7 +745,7 @@ namespace Auto7z_WPF.Services
                     // 先把孤儿杀掉，句柄释放，判定才有意义。
                     KillOrphanSevenZip();
 
-                    ProductSetVerdict verdict = JudgeProductSet(outputDir);
+                    ProductSetVerdict verdict = JudgeProductSet(outputDir, GetValue(state, JobArchiveFormatKey), GetValue(state, JobOperationKey));
 
                     if (verdict == ProductSetVerdict.Complete)
                     {
@@ -637,26 +754,18 @@ namespace Auto7z_WPF.Services
                             + "只清状态与锁、保留产物（状态=" + jobState + "）：" + outputDir,
                             LogService.ErrorLevel.Warning);
 
-                        WriteState(StateDone, jobId: string.Empty, outputDirectory: string.Empty, startedAt: string.Empty);
-                        TryDeleteLock();
+                        TryMarkRecoveredJobDoneAndReleaseLock(outputDir, jobId, removeOwnerMarker: true);
                         return;
                     }
 
                     if (verdict == ProductSetVerdict.Unknown)
                     {
-                        // **查不清就不删。** 到这里孤儿 7z 已经被杀过，仍查不清通常意味着
-                        // 权限不足或文件被本机其它程序占用（不是本程序能处理的情形）。
-                        //
-                        // 保留 cleaning 状态与锁（下次启动会重新判定），
-                        // 但**不写 done** —— 写 done 等于宣告「已收敛」，残留就再也没人管了。
-                        //
-                        // 代价要说清楚：这条路径会让残留多留一段时间，而不是立刻消失。
-                        // 这是刻意选的方向 —— 把「读不到」当「已损坏」删掉，删的可能是
-                        // 用户正在用的完整归档；留一份残片，用户至少还能自己判断。
+                        // 不能删未知内容，但已确认旧进程退出：持久化 done 后解除旧锁，避免永久阻塞新任务。
                         LogService_Write(
                             "崩溃恢复：无法判定产物是否完整（文件可能被其它程序占用或无权限），"
-                            + "本次保留产物目录、不删除，下次启动会再判定：" + outputDir,
+                            + "保留产物目录并解除过期任务锁；请人工检查该目录：" + outputDir,
                             LogService.ErrorLevel.Warning);
+                        TryMarkRecoveredJobDoneAndReleaseLock(outputDir, jobId, removeOwnerMarker: true);
                         return;
                     }
 
@@ -664,7 +773,8 @@ namespace Auto7z_WPF.Services
                     // 背着「锁/状态/PID 三态」的判断，再塞进「完整性判定 + 三种结论」
                     // 就超过了单方法行数硬线（实测 270 行，CLEAN-3 报错），
                     // 读的人也很难在一屏里看完整条恢复路径。
-                    CleanupConfirmedResidue(outputDir, jobId, jobState);
+                    CleanupConfirmedResidue(outputDir, jobId, jobState, verdict,
+                        GetValue(state, JobArchiveFormatKey), GetValue(state, JobOperationKey));
                     return;
                 }
 
@@ -689,21 +799,32 @@ namespace Auto7z_WPF.Services
         /// <param name="outputDir">产物目录。</param>
         /// <param name="jobId">本次任务的 JobId。</param>
         /// <param name="jobState">清理前的状态（仅用于日志）。</param>
-        private static void CleanupConfirmedResidue(string outputDir, string jobId, string jobState)
+        private static void CleanupConfirmedResidue(string outputDir, string jobId, string jobState,
+            ProductSetVerdict verdict, string archiveFormat, string operation)
         {
-            // **判定之前必须先回收孤儿 7z 进程。**
+            // **判定已在本方法的调用方（RecoverUnderLock）完成**：孤儿 7z 已经回收、
+            // `7z t` 已经跑过，这里直接采用那个结论。
             //
-            // 父进程被强杀后，7z.exe 会成为孤儿并继续往分卷里写 —— 它还持有句柄。
-            // 此时跑 `7z t` 只会得到 `Access is denied`（被占用），
-            // 于是判定落到「查不清」。而「查不清」的处置是**保留且不写 done**，
-            // 结果就是残留永远收敛不了：每次启动都重判、每次都查不清。
+            // 早先本方法里又完整跑了一遍 KillOrphanSevenZip + JudgeProductSet：同一轮恢复
+            // 两次杀孤儿、两次 7z t（大分卷上多花数分钟），而且两次判定之间磁盘状态可能
+            // 变化（句柄已释放、进程已死）—— 第一次判「残片该删」、第二次可能变成
+            // Unknown 而保留产物，结论互相矛盾。
             //
-            // 这个顺序错误是实测抓到的回归：crashrecover_test 的场景 B
-            // （强杀后立刻重启）因此从「已清理」退化成「目录仍在、状态卡在 cleaning」。
-            // 先把孤儿杀掉，句柄释放，判定才有意义。
-            KillOrphanSevenZip();
-
-            ProductSetVerdict verdict = JudgeProductSet(outputDir);
+            // **但时间余量是必需的**（2026-12-14 回归修复）：C/D 场景（压缩已完成、
+            // 算校验值期间被强杀）实测证明，调用方那次判定可能仍处在「7z 句柄刚释放、
+            // 目录里还有未 rename 的中间件」的窗口里，判成 Incomplete；原版靠本方法
+            // 内**第二次**判定拿到额外时间而收敛为 Complete。删掉这次判定等于删掉
+            // 那段余量，完整归档会被当残片整目录删除 —— 这是真实的数据丢失。
+            //
+            // **只在「目录里确实有归档候选」时才复核。** 纯 `.tmp` 目录（G 场景：
+            // 孤儿 7z 仍在写分卷中间件）没有可复核的对象，给它加延迟只会把删除推迟
+            // 到孤儿把文件占得更死的时候，反而删不掉（实测 G 从「已清理」退化成
+            // 「剩 big.7z.001.tmp」）。这两种情形必须分开处理。
+            if (verdict == ProductSetVerdict.Incomplete && HasArchiveCandidate(outputDir))
+            {
+                Thread.Sleep(500);
+                verdict = JudgeProductSet(outputDir, archiveFormat, operation);
+            }
 
             if (verdict == ProductSetVerdict.Complete)
             {
@@ -712,26 +833,19 @@ namespace Auto7z_WPF.Services
                     + "只清状态与锁、保留产物（状态=" + jobState + "）：" + outputDir,
                     LogService.ErrorLevel.Warning);
 
-                WriteState(StateDone, jobId: string.Empty, outputDirectory: string.Empty, startedAt: string.Empty);
-                TryDeleteLock();
+                TryMarkRecoveredJobDoneAndReleaseLock(outputDir, jobId, removeOwnerMarker: true);
                 return;
             }
 
             if (verdict == ProductSetVerdict.Unknown)
             {
-                // **查不清就不删。** 到这里孤儿 7z 已经被杀过，仍查不清通常意味着
-                // 权限不足或文件被本机其它程序占用（不是本程序能处理的情形）。
-                //
-                // 保留 cleaning 状态与锁（下次启动会重新判定），
-                // 但**不写 done** —— 写 done 等于宣告「已收敛」，残留就再也没人管了。
-                //
-                // 代价要说清楚：这条路径会让残留多留一段时间，而不是立刻消失。
-                // 这是刻意选的方向 —— 把「读不到」当「已损坏」删掉，删的可能是
-                // 用户正在用的完整归档；留一份残片，用户至少还能自己判断。
+                // 查不清时保留目录内容并结束这个过期任务，避免 cleaning/job.lock 永久阻塞后续任务。
+                // 先持久化 done，再删除锁；若状态写入失败，异常会阻止删除锁，下次启动仍可恢复。
                 LogService_Write(
                     "崩溃恢复：无法判定产物是否完整（文件可能被其它程序占用或无权限），"
-                    + "本次保留产物目录、不删除，下次启动会再判定：" + outputDir,
+                    + "保留产物目录并解除过期任务锁；请人工检查该目录：" + outputDir,
                     LogService.ErrorLevel.Warning);
+                TryMarkRecoveredJobDoneAndReleaseLock(outputDir, jobId, removeOwnerMarker: true);
                 return;
             }
 
@@ -750,41 +864,27 @@ namespace Auto7z_WPF.Services
                 + jobState + "，锁存在且其进程已退出，"
                 + (hasMarker
                     ? "目录带本次 JobId 的所有权标记，将整目录删除"
-                    : "目录没有任何所有权标记，将只删除其中的未完成写入中间文件")
+                    : "目录没有任何所有权标记，将删除未完成写入文件及不完整分卷")
                 + "）。 目标：" + outputDir,
                 LogService.ErrorLevel.Warning);
 
-            if (DeleteOutputDirectory(outputDir, jobId))
+            CleanupDisposition disposition = DeleteOutputDirectory(outputDir, jobId);
+            bool released = TryMarkRecoveredJobDoneAndReleaseLock(outputDir, jobId, removeOwnerMarker: true);
+
+            if (disposition == CleanupDisposition.Deleted)
             {
-                // 删干净才写 done、删锁；删不掉保留锁，下次启动继续。
-                WriteState(StateDone, jobId: string.Empty, outputDirectory: string.Empty, startedAt: string.Empty);
-                TryDeleteLock();
-
-                // 删除成功也要留痕：这是「产物被系统收走」的唯一证据。
-                //
-                // **必须按「目录还在不在」分开报，不能一律说「目录已清理」。**
-                // 降级清理遇到「目录里还有用户文件」时会保留目录壳；
-                // 若这里仍报「残留产物目录已清理」，日志就会与磁盘状态矛盾 ——
-                // 用户看着目录还在、日志说已清理，反而更困惑。
-                bool directoryStillThere = Directory.Exists(outputDir);
-
                 LogService_Write(
-                    directoryStillThere
-                        ? "崩溃恢复：残留产物中的本程序文件已清理；目录内仍有非本程序的文件，按安全边界保留目录："
-                          + outputDir + "（状态已置 done、锁已删除）"
-                        : "崩溃恢复：残留产物目录已清理：" + outputDir
-                          + "（状态已置 done、锁已删除）",
+                    released
+                        ? "崩溃恢复：残留产物目录已清理：" + outputDir + "（状态已置 done、锁已删除）"
+                        : "崩溃恢复：产物目录已清理，但 done 状态未落盘，保留 job.lock 待重试：" + outputDir,
                     LogService.ErrorLevel.Warning);
             }
             else
             {
-                // 目录仍在（被占用等）：保留 cleaning 状态与锁，本次不写 done。
-                //
-                // **这一条必须带路径**：现场反馈「没有日志」时，
-                // 最能定位的一句话就是「哪个目录没删掉」。
                 LogService_Write(
-                    "崩溃恢复：残留目录未能完全删除（文件可能仍被占用），保留锁与 cleaning 状态，"
-                    + "下次启动会重试：" + outputDir,
+                    released
+                        ? "崩溃恢复：为保护无法确认归属或仍被占用的内容，保留产物目录并解除过期任务锁；请人工检查目录：" + outputDir
+                        : "崩溃恢复：为保护无法确认归属或仍被占用的内容，保留产物目录；done 状态未落盘，保留 job.lock 待重试：" + outputDir,
                     LogService.ErrorLevel.Warning);
             }
         }
@@ -834,7 +934,7 @@ namespace Auto7z_WPF.Services
         /// <see cref="ProductSetVerdict.Incomplete"/> 清理；
         /// <see cref="ProductSetVerdict.Unknown"/> **也保留**（查不清就不删）。
         /// </returns>
-        private static ProductSetVerdict JudgeProductSet(string outputDirectory)
+        private static ProductSetVerdict JudgeProductSet(string outputDirectory, string archiveFormat, string operation)
         {
             if (string.IsNullOrWhiteSpace(outputDirectory) || !Directory.Exists(outputDirectory))
             {
@@ -845,6 +945,14 @@ namespace Auto7z_WPF.Services
             try
             {
                 candidates = FindArchiveCandidates(outputDirectory);
+                if (string.Equals(operation, "Compress", StringComparison.Ordinal)
+                    && string.Equals(archiveFormat, "Tar+Zstd", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Tar+Zstd 是两步压缩：同名 .tar 是第一步的中间文件，
+                    // 只有最终 .tar.zst 才能代表已交付的产物。
+                    candidates.RemoveAll(path => string.Equals(
+                        Path.GetExtension(path), ".tar", StringComparison.OrdinalIgnoreCase));
+                }
             }
             catch
             {
@@ -852,7 +960,7 @@ namespace Auto7z_WPF.Services
                 return ProductSetVerdict.Unknown;
             }
 
-            // 一个归档候选都没有（只有 .tmp / 半截 tar）：确认是残片。
+            // 一个归档候选都没有（只有 .tmp / 中间 tar）：确认是残片。
             if (candidates.Count == 0) return ProductSetVerdict.Incomplete;
 
             bool sawUnknown = false;
@@ -888,6 +996,29 @@ namespace Auto7z_WPF.Services
             return ProductSetVerdict.Unknown;
         }
 
+        /// <summary>
+        /// 产物目录里是否**存在归档候选**（.7z / 分卷首卷 / .zip / .tar 等）。
+        ///
+        /// 与 <see cref="FindArchiveCandidates"/> 的区别：那个返回全部候选供逐个验证，
+        /// 这个只回答「有没有」。用于决定「判定为残片时要不要再等一会儿复核」——
+        /// 只有目录里真的躺着一个可能是完整归档的文件，等待才有意义；
+        /// 纯中间件目录（只有 `.tmp`）等的只是孤儿进程把文件占得更死。
+        /// </summary>
+        /// <param name="outputDirectory">产物目录。</param>
+        /// <returns>存在至少一个归档候选时返回 true。</returns>
+        private static bool HasArchiveCandidate(string outputDirectory)
+        {
+            try
+            {
+                return FindArchiveCandidates(outputDirectory).Count > 0;
+            }
+            catch
+            {
+                // 枚举失败时按「有」处理：宁可多重判一次，也不要漏掉复核。
+                return true;
+            }
+        }
+
         #endregion
         #region 判定结果与归档候选枚举
         /// <summary>
@@ -907,6 +1038,13 @@ namespace Auto7z_WPF.Services
 
             /// <summary>查不清（被占用/无权限/超时）：**保留**，下次启动再判。</summary>
             Unknown
+        }
+
+        /// <summary>已删除，或因安全边界保留内容但解除全局任务阻塞。</summary>
+        private enum CleanupDisposition
+        {
+            Deleted,
+            RetainedSafely
         }
 
         /// <summary>
@@ -1021,16 +1159,18 @@ namespace Auto7z_WPF.Services
             return state.TryGetValue(key, out string value) ? value : null;
         }
 
-        private static void WriteState(string jobState, string jobId, string outputDirectory, string startedAt)
+        private static void WriteState(string jobState, string jobId, string outputDirectory, string startedAt, string archiveFormat = null, string operation = null)
         {
             var entries = new List<KeyValuePair<string, string>>
             {
                 new KeyValuePair<string, string>(JobIdKey, jobId ?? string.Empty),
                 new KeyValuePair<string, string>(JobStateKey, jobState ?? string.Empty),
                 new KeyValuePair<string, string>(JobOutputDirKey, outputDirectory ?? string.Empty),
-                new KeyValuePair<string, string>(JobStartedAtKey, startedAt ?? string.Empty)
+                new KeyValuePair<string, string>(JobStartedAtKey, startedAt ?? string.Empty),
+                new KeyValuePair<string, string>(JobArchiveFormatKey, archiveFormat ?? string.Empty),
+                new KeyValuePair<string, string>(JobOperationKey, operation ?? string.Empty)
             };
-            var isBoolean = new List<bool> { false, false, false, false };
+            var isBoolean = new List<bool> { false, false, false, false, false, false };
 
             WriteStateAtomic(entries, isBoolean);
         }
@@ -1070,12 +1210,29 @@ namespace Auto7z_WPF.Services
                 // 临时名带 PID：两个进程同时写状态时不会互相覆盖对方的半截文件。
                 string tmp = target + ".tmp." + Process.GetCurrentProcess().Id;
 
+                string content = JsonConfig.Build(entries, isBoolean);
+
+                // **内容没变就不写**（与 ConfigService.WriteConfigAtomically 同一判据）。
+                //
+                // 状态文件的写入点比配置更多：MarkTaskStarted / MarkTaskFinished /
+                // ClearJob / 各处收尾都会写一次，其中 ClearJob 在「本来就没有 job」时
+                // 写出的内容与磁盘完全一致。那种写入的唯一效果是把 `.bak` 刷成
+                // 与主文件逐字节相同的副本 —— 上一份**真正不同**的状态被空操作挤掉，
+                // 而 `.bak` 恰恰是崩溃恢复的第二级数据源（LoadState 的回退目标）。
+                //
+                // 跳过它不改变任何语义：磁盘上已经是目标内容。
+                if (File.Exists(target) && ContentEquals(target, content))
+                {
+                    TryDeleteTmp(target);
+                    return;
+                }
+
                 // 边界校验：状态文件只能落在数据目录之内。
                 // JsonConfig.WriteFile 的 allowedRoot 是可选参数，**默认不做校验** ——
                 // 也就是说漏传就等于没这道闸门。这里显式传进去，避免「加了边界校验，
                 // 却有一个调用点悄悄漏掉」这种最难发现的情形（配置写盘与日志删除都已接入，
                 // 状态文件是第三个写盘点，本轮补上）。
-                JsonConfig.WriteFile(tmp, JsonConfig.Build(entries, isBoolean), AppPaths.DataDirectory);
+                JsonConfig.WriteFile(tmp, content, AppPaths.DataDirectory);
 
                 // fsync：确保数据真正落盘，再原子替换，避免替换后只剩半截文件。
                 //
@@ -1115,13 +1272,30 @@ namespace Auto7z_WPF.Services
             }
         }
 
+        /// <summary>
+        /// 磁盘上的状态内容是否与 <paramref name="content"/> 逐字节相同。
+        ///
+        /// 与 <see cref="ConfigService"/> 的同名判据一致：比较最终落盘文本，
+        /// 读不出来时返回 false（宁可多写一次，也不要因为读失败而跳过写入）。
+        /// </summary>
+        private static bool ContentEquals(string path, string content)
+        {
+            try
+            {
+                string existing = File.ReadAllText(path, _utf8NoBom);
+                return string.Equals(existing, content, StringComparison.Ordinal);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static void TryDeleteTmp(string target)
         {
             try
             {
-                string prefix = target + ".tmp.";
-                string directory = Path.GetDirectoryName(target);
-                if (directory == null) return;
+                if (string.IsNullOrEmpty(Path.GetDirectoryName(target))) return;
 
                 // 边界校验：只删**实际**落在数据目录之内的残留。
                 //
@@ -1131,11 +1305,28 @@ namespace Auto7z_WPF.Services
                 // 删除不可逆，这里用文件系统边界（字符串 + 逐级重解析点检测）。
                 string allowedRoot = AppPaths.DataDirectory;
 
-                foreach (string f in Directory.GetFiles(directory, Path.GetFileName(prefix) + "*"))
+                // **只删本进程自己的 .tmp。**（D2-215）
+                //
+                // `WriteStateAtomic` 的临时名是 `target + ".tmp." + PID`（见 :1105），
+                // 而这里的通配 `prefix + "*"` 会匹配**所有** PID 的临时文件 ——
+                // 包括**另一个实例正在写的那一个**。
+                //
+                // 后果：对方正处在 `JsonConfig.WriteFile(tmp, …)`（:1129）与
+                // `File.Replace(tmp, target, …)`（:1154）之间时，tmp 被我们删掉 →
+                // 对方的 `File.Replace` 抛异常 → 那次状态写入失败。
+        #endregion
+        #region 状态原子写入与临时文件清理（续）
+                // 注释里「残留的 .tmp 不影响下一次写入」只对**已死的**临时文件成立，
+                // 对**在飞的**不成立。
+                //
+                // 收紧成只删自己 PID 的：别的进程留下的残留仍然无害
+                // （下次它自己写完会清，或随数据目录一起被清理），
+                // 但不会再出现「两个实例互相删对方的在飞文件」。
+                string ownTempPath = target + ".tmp." + Process.GetCurrentProcess().Id;
+                if (File.Exists(ownTempPath)
+                    && FileSystemHelper.IsWithinFilesystemBoundary(ownTempPath, allowedRoot))
                 {
-                    if (!FileSystemHelper.IsWithinFilesystemBoundary(f, allowedRoot)) continue;
-
-                    try { File.Delete(f); } catch { /* 残留的 .tmp 不影响下一次写入，下次会换新 PID 名 */ }
+                    try { File.Delete(ownTempPath); } catch { /* 残留的 .tmp 不影响下一次写入 */ }
                 }
             }
             catch
@@ -1252,7 +1443,6 @@ namespace Auto7z_WPF.Services
         {
             try
             {
-                var lines = File.ReadAllLines(LockFilePath, _utf8NoBom);
                 // **索引是 3，不是 2。**
                 //
                 // 锁文件四行：0=jobId、1=PID、2=任务开始时间、3=**进程启动时间**。
@@ -1267,8 +1457,8 @@ namespace Auto7z_WPF.Services
                 //
                 // 这是本轮唯一一处被自己的检查器当场抓住的实现错误 ——
                 // 靠的正是「PID 与启动时间都匹配 → 应判为同一进程」那条正向断言。
-                var lines2 = File.ReadAllLines(LockFilePath, _utf8NoBom);
-                if (lines2 != null && lines2.Length > 3) return (lines2[3] ?? string.Empty).Trim();
+                var lines = File.ReadAllLines(LockFilePath, _utf8NoBom);
+                if (lines != null && lines.Length > 3) return (lines[3] ?? string.Empty).Trim();
             }
             catch
             {
@@ -1460,37 +1650,38 @@ namespace Auto7z_WPF.Services
         /// </summary>
         /// <param name="outputDirectory">产物目录。</param>
         /// <param name="jobId">本次任务标识，与 job.lock 第一行一致。</param>
-        private static void WriteOwnerMarker(string outputDirectory, string jobId)
+        private static bool WriteOwnerMarker(string outputDirectory, string jobId)
         {
-            if (string.IsNullOrWhiteSpace(outputDirectory) || string.IsNullOrEmpty(jobId)) return;
+            if (string.IsNullOrWhiteSpace(outputDirectory) || string.IsNullOrEmpty(jobId)) return false;
 
             try
             {
                 Directory.CreateDirectory(outputDirectory);
 
-                // 只写自己的标记文件，不碰目录里已有的任何内容。
-                // 内容保持极简：将来即使要人工核对，两条文本也比二进制好读。
                 string content = jobId + "\n"
                     + DateTime.UtcNow.ToString("o", System.Globalization.CultureInfo.InvariantCulture) + "\n";
 
-                File.WriteAllText(OwnerMarkerPath(outputDirectory), content, _utf8NoBom);
+                // 只有完整写入并关闭后才把登记视为成功。
+                using (var stream = new FileStream(OwnerMarkerPath(outputDirectory), FileMode.CreateNew,
+                    FileAccess.Write, FileShare.Read))
+                using (var writer = new StreamWriter(stream, _utf8NoBom))
+                {
+                    writer.Write(content);
+                    writer.Flush();
+                    stream.Flush(true);
+                }
+                return true;
             }
             catch (Exception ex)
             {
-                // 目录只读、被占用等：放弃写标记。
-                // 后果是 DeleteOutputDirectory 会因「无归属证据」而拒绝删除 ——
-                // 也就是宁可留一份残片，也不冒险删一个来历不明的目录。
-                //
-                // **必须留痕**：标记缺失是「这个目录将来永远清不掉」的直接原因。
-                // 早先这里完全静默，于是崩溃后重启时「为什么拒绝删除」这条链
-                // 在日志里断在最上游 —— 看到的只有下游那句「缺少所有权标记」，
-                // 却没有任何线索说明标记为什么没写上。
                 LogService_Write(
-                    "产物目录的所有权标记写入失败（该目录将来不会被自动清理）："
+                    "产物目录的所有权标记写入失败，任务已拒绝启动："
                     + OwnerMarkerPath(outputDirectory) + "；" + ex.Message,
                     LogService.ErrorLevel.Warning);
+                return false;
             }
         }
+
 
         /// <summary>
         /// 删掉产物目录里的所有权标记。任务正常结束时调用，让交付目录保持干净。
@@ -1577,10 +1768,10 @@ namespace Auto7z_WPF.Services
         //
         // 第 1 条单独存在时**不能**作为删除依据：格式可伪造。
         // 早先正是如此 —— 状态文件被改写成指向用户目录时，仅凭名字就递归删除了它。
-        private static bool DeleteOutputDirectory(string outputDirectory, string jobId)
+        private static CleanupDisposition DeleteOutputDirectory(string outputDirectory, string jobId)
         {
             string trimmed = outputDirectory.Trim();
-            if (string.IsNullOrWhiteSpace(trimmed)) return true;
+            if (string.IsNullOrWhiteSpace(trimmed)) return CleanupDisposition.Deleted;
 
             // 白名单校验：只删名字符合本程序产物格式的目录
             // （<源名>_<压缩文件|解压文件>_<16 位 base64url>）。
@@ -1588,13 +1779,13 @@ namespace Auto7z_WPF.Services
             if (!FileSystemHelper.IsGeneratedFolderName(name))
             {
                 LogService_Write("残留目录名校验失败，拒绝删除：" + trimmed, LogService.ErrorLevel.Warning);
-                return false;
+                return CleanupDisposition.RetainedSafely;
             }
 
             if (!Directory.Exists(trimmed))
             {
                 // 目录本就不存在：无残留，算成功。
-                return true;
+                return CleanupDisposition.Deleted;
             }
 
             // **路径上不能有重解析点**：否则递归删除会穿过联接删到外部磁盘。
@@ -1607,7 +1798,7 @@ namespace Auto7z_WPF.Services
                 || FileSystemHelper.HasReparsePointAncestor(trimmed))
             {
                 LogService_Write("残留目录路径上存在重解析点，拒绝删除：" + trimmed, LogService.ErrorLevel.Warning);
-                return false;
+                return CleanupDisposition.RetainedSafely;
             }
 
             // **归属校验**：名字像不等于是我建的，必须看到自己写的标记。
@@ -1627,11 +1818,14 @@ namespace Auto7z_WPF.Services
             bool markerExists;
             try
             {
-                markerExists = File.Exists(markerPath) && !FileSystemHelper.ExistsAsReparsePoint(markerPath);
+                markerExists = File.Exists(markerPath)
+                    || Directory.Exists(markerPath)
+                    || FileSystemHelper.ExistsAsReparsePoint(markerPath);
             }
             catch
             {
-                markerExists = false;
+                // 无法探测标记时不能降级删除。
+                markerExists = true;
             }
 
             if (!HasOwnerMarker(trimmed, jobId))
@@ -1643,7 +1837,7 @@ namespace Auto7z_WPF.Services
                         "残留目录的所有权标记与本次 JobId 不一致，拒绝删除（该目录属于别的任务或已被改动）："
                         + trimmed,
                         LogService.ErrorLevel.Warning);
-                    return false;
+                    return CleanupDisposition.RetainedSafely;
                 }
 
                 // **降级路径：完全没有任何标记 → 清内容、必要时删空壳，但不整目录强删。**
@@ -1667,7 +1861,8 @@ namespace Auto7z_WPF.Services
                     + trimmed,
                     LogService.ErrorLevel.Warning);
 
-                return CleanupOrphanFilesOnly(trimmed);
+                CleanupOrphanFilesOnly(trimmed);
+                return !Directory.Exists(trimmed) ? CleanupDisposition.Deleted : CleanupDisposition.RetainedSafely;
             }
 
         #endregion
@@ -1697,10 +1892,10 @@ namespace Auto7z_WPF.Services
             {
                 attempt++;
 
-                FileSystemHelper.DeleteDirectoryQuietly(trimmed);
+                DeleteOwnedDirectoryContents(trimmed, jobId);
                 if (!Directory.Exists(trimmed))
                 {
-                    return true;
+                    return CleanupDisposition.Deleted;
                 }
 
                 if (deleteBudget.ElapsedMilliseconds >= DeleteRetryBudgetMs) break;
@@ -1720,7 +1915,61 @@ namespace Auto7z_WPF.Services
                 + trimmed,
                 LogService.ErrorLevel.Warning);
 
-            return !Directory.Exists(trimmed);
+            return !Directory.Exists(trimmed) ? CleanupDisposition.Deleted : CleanupDisposition.RetainedSafely;
+        }
+
+        /// <summary>
+        /// 归属已经核对的目录：先删内容，最后删 owner。不能用一次递归删除，
+        /// 否则任意文件被占用时标记可能已经删掉，下一轮恢复将失去整目录的归属凭据。
+        /// </summary>
+        private static void DeleteOwnedDirectoryContents(string directory, string jobId)
+        {
+            try
+            {
+                if (!HasOwnerMarker(directory, jobId)) return;
+                if (FileSystemHelper.HasReparsePointAncestor(directory)) return;
+                string marker = OwnerMarkerPath(directory);
+                foreach (string entry in Directory.GetFileSystemEntries(directory))
+                {
+                    if (string.Equals(entry, marker, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!FileSystemHelper.IsWithinFilesystemBoundary(entry, directory)) continue;
+                    if (FileSystemHelper.ExistsAsReparsePoint(entry)) continue;
+                    try
+                    {
+                        if (Directory.Exists(entry)) FileSystemHelper.DeleteDirectoryQuietly(entry);
+                        else File.Delete(entry);
+                    }
+                    catch
+                    {
+                        // 被占用的内容留在目录中；归属标记也保持在位供后续重试。
+                    }
+                }
+
+                string[] remaining = Directory.GetFileSystemEntries(directory);
+                if (remaining.Length != 1
+                    || !string.Equals(remaining[0], marker, StringComparison.OrdinalIgnoreCase)) return;
+                if (!HasOwnerMarker(directory, jobId)) return;
+                File.Delete(marker);
+                try
+                {
+                    Directory.Delete(directory, false);
+                }
+                catch
+                {
+                    // 标记移除后若目录因并发写入或句柄占用未能删掉，恢复归属凭据。
+                    if (Directory.Exists(directory) && !WriteOwnerMarker(directory, jobId))
+                    {
+                        LogService_Write(
+                            "严重：清理目录失败且无法恢复 .auto7z-owner；目录将被保留并解除过期任务锁，需人工检查："
+                            + directory,
+                            LogService.ErrorLevel.Error);
+                    }
+                }
+            }
+            catch
+            {
+                // 保留目录、锁和 cleaning 状态。外层有界重试会再次核对归属。
+            }
         }
 
         #endregion
@@ -1781,32 +2030,14 @@ namespace Auto7z_WPF.Services
         #region 残片文件逐项清理
 
         /// <summary>
-        /// **没有所有权标记时**的降级清理：只删目录里「确实由本程序写出」的残片文件，保留目录本身。
+        /// **没有所有权标记时**的降级清理：只删目录里能确认属于未完成任务的文件。
         ///
-        /// ## 为什么需要这条路径
+        /// 调用方只会在任务状态与锁已交叉核验、且 <see cref="JudgeProductSet"/>
+        /// 明确判定产物集合为 Incomplete 后进入这里。此时，归档名后的三位分卷号
+        /// （包括单独残留的 `.002`、`.003` 等续卷）与 `.tmp` 都是该次失败任务的残片，
+        /// 应整套删除；如果产物集合完整或完整性无法确定，恢复流程不会进入此函数。
         ///
-        /// 现场反馈（2.5.5 修）的形态是：崩溃后产物目录里只剩下一个
-        /// `免安装.7z.002.tmp`，其余文件（分卷、`.7z`、`.auto7z-owner`）都已被清理，
-        /// 而 `job.lock` 与 `state=active` 还在，**且一条日志都没有**。
-        ///
-        /// 根因：旧的归属校验用「标志配合」当唯一判据 ——
-        /// 没有标记就整目录拒绝删除。但**标记文件自己也在产物目录里**，
-        /// 也是被清理的对象。于是同一轮清理里：
-        ///   1. 先删掉了分卷与 `.auto7z-owner`；
-        ///   2. 某个文件（常常是 7-Zip 正在写的 `.tmp`）当时被占用，删不掉；
-        ///   3. 下一轮恢复时标记已经不在 → 整个目录被拒绝清理 → `.tmp` 永久留下。
-        ///
-        /// 这就是「已经能删分卷和 7z，却删不掉 tmp 孤儿」的完整成因。
-        ///
-        /// ## 为什么降级清理是安全的
-        ///
-        /// 两条判据已经足以证明「这些文件是我的」：
-        ///   1. **目录名符合产物格式**（`<源名>_<压缩文件|解压文件>_<16 位 hash>`）——
-        ///      第一道闸门已在调用方通过；
-        ///   2. **文件名符合 7-Zip 的产物命名**（分卷号 / `.tmp` 写入中间名 / 校验清单）。
-        /// 而**目录本身一律保留**：不删空目录，也不碰任何不符合上述命名的用户文件。
-        /// 这比「因为缺一个标记就把整目录连壳带内容全删」更保守，
-        /// 又比「因为缺一个标记就什么都不做」更实用。
+        /// 普通归档文件、校验文件及其它不符合产品命名的文件仍然保留，目录本身也保留。
         /// </summary>
         /// <param name="directory">产物目录（已通过名字格式校验）。</param>
         /// <returns>目录内已无本程序残片时返回 true。</returns>
@@ -1833,21 +2064,9 @@ namespace Auto7z_WPF.Services
             {
                 string name = Path.GetFileName(file);
 
-                // **只删「未完成的写入中间态」（`.tmp`）与「两步压缩的中间 tar/zip」**，不碰正式产物。
-                // 理由见 IsIncompleteWriteArtifact 与 IsIntermediateTarArtifact 的说明：
-                // 前者是 7-Zip 写到一半的卷，后者是 tar+zstd / zip 两步压缩的第 1 阶段产物。
-                // 两者都**从未是交付物**，任何情况下都没有保留价值。
-                // **判定依据是「产物是否完整」，不是「文件名像不像」。**
-                // 用户 2026-12-11 的口径：崩溃了很难保证文件完整性，所以
-                // 「不完整」是常态，不该因此把目录永远留下；
-                // 但「完整」的产物必须保留 —— 它可能已经交付给用户了。
-                //
-                // 三档判定（详见 IsProductFileComplete）：
-                //   · 完整（7z t 通过 / 分卷无缺口无 .tmp）→ **保留**
-                //   · 不完整（截断、损坏、有缺口、有 .tmp）    → **删**
-                //   · 非归档文件（.txt / .sav / 清单等）        → **保留**（不是我们的产物）
-                if (!IsOurProductFile(name)) continue;
-                if (IsProductFileComplete(file, name, files)) continue;
+                // 仅在恢复逻辑已确认产物集合不完整后进入：清除 `.tmp` 和带归档扩展名的 `.NNN` 分卷。
+                // 普通归档文件（如 `archive.7z`）不属于此集合，仍会保留。
+                if (!IsIncompleteWriteArtifact(name) && !IsSplitArchiveVolumeArtifact(name)) continue;
 
                 // 删除前同样要守住文件系统边界：不能沿着联接删到别处。
                 if (!FileSystemHelper.IsWithinFilesystemBoundary(file, directory))
@@ -1893,24 +2112,20 @@ namespace Auto7z_WPF.Services
 
         #endregion
         #region 空目录壳删除判定
-            // **清空之后要不要把目录壳也删掉？——只在「它本来只装着 .tmp」时才删。**
+            // **清空之后要不要把目录壳也删掉？——只在「它本来只装着不完整任务产物」时才删。**
             //
             // 用户明确要求过「文件夹怎么没删」，所以能删就得删。
             // 但「能删」有一个严格前提：**这个目录里的东西全部由我们删掉了**。
             //
-            // 判据是「删除前目录里只有未完成的写入中间态」：
-            //   · 只有 `x.7z.001.tmp` 这类文件 → 目录里除了我们的半成品什么都没有，
-            //     删掉壳是安全的，也正是用户现场那个形态；
-            //   · 还有 `archive.7z` 这类正式产物 → **绝不能删壳**。
-            //     它可能是用户自己的目录（名字恰好符合产物格式），
-            //     也可能是别人的任务目录 —— ownership_check 的 C1 场景就是这样构造的，
-            //     早先按「扩展名像产物就清」的做法把这种目录清空了，是一次安全回归。
-            //
-            // 换句话说：壳能不能删，取决于「里面还剩不剩任何不属于『未完成写入』的东西」。
+            // 判据是「删除前目录里只有已确认不完整的任务产物」：
+            //   · `.tmp` 写入中间态与带归档扩展名的 `.NNN` 分卷均可清理；
+            //   · 还有 `archive.7z` 这类普通正式产物 → **绝不能删壳**。
+            //     它可能是用户自己的目录（名字恰好符合产物格式），ownership_check 的 C1 场景要求保留。
             bool onlyIncompleteArtifactsBefore = true;
             foreach (string f in files)
             {
-                if (!IsOurProductFile(Path.GetFileName(f)))
+                if (!IsIncompleteWriteArtifact(Path.GetFileName(f))
+                    && !IsSplitArchiveVolumeArtifact(Path.GetFileName(f)))
                 {
                     onlyIncompleteArtifactsBefore = false;
                     break;
@@ -1972,31 +2187,30 @@ namespace Auto7z_WPF.Services
         #endregion
         #region 残片文件名判定辅助
         /// <summary>
-        /// 文件名是否是**正在写入的中间态产物**（7-Zip 尚未写完的那个卷）。
+        /// 文件名是否是已知归档扩展名后带三位分卷号，例如 `x.7z.001`、`x.7z.004`。
         ///
-        /// ## 为什么降级清理只认这一种
-        ///
-        /// 没有所有权标记时，我能确定的事情只有一件：
-        /// **某个 7-Zip 进程正在这个目录里写东西，而它已经死了** ——
-        /// 因为 `x.7z.NNN.tmp` 这个命名只在写入过程中存在，写完就会被改名成 `x.7z.NNN`。
-        /// 换句话说：`.tmp` 的存在本身就证明「这里有一个未完成的写入」，
-        /// 它是**半成品**，任何情况下都没有保留价值。
-        ///
-        /// 而 `x.7z` / `x.7z.001` 这些**正式产物**不能这样推断：
-        /// 它们也可能是用户自己放在一个「名字恰好符合产物格式」的目录里的文件。
-        /// `ownership_check.py` 的 C1 场景正是这样构造的 ——
-        /// 一个无标记目录里放 `archive.7z`，要求它**必须保留**。
-        /// 早先的降级清理按「扩展名像产物」一律删除，把这类目录也清了，
-        /// 是一次真实的安全回归（C1/D1 当场判红）。
-        ///
-        /// 所以边界收紧成：**无标记时只删 `.tmp`**。
-        /// 这样既解决了现场那个删不掉的孤儿，又不会碰任何可能是用户的正式文件。
-        ///
-        /// **2026-12-11 补充**：实测（7-Zip 26.05，400 MB 样本）确认 tar / zip / 7z
-        /// 在写入过程中**都不加 `.tmp` 后缀** —— 只有分卷才有 `x.7z.NNN.tmp`。
-        /// 因此「tar + zstd」两步压缩的第 1 阶段产物 `x.tar` 落进了
-        /// 「既不是 `.tmp`、又不敢当正式产物删」的空档，状态会永久卡在 `cleaning`。
-        /// 该缺口由 <see cref="IsIntermediateTarArtifact"/> 单独兜住。
+        /// 只有恢复逻辑已经确认本次任务的产物集合不完整时才用于降级清理；
+        /// 完整或判定不明的归档集合会在调用清理前被保留。
+        /// </summary>
+        private static bool IsSplitArchiveVolumeArtifact(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return false;
+
+            string lower = name.ToLowerInvariant();
+            if (!HasVolumeSuffix(lower)) return false;
+
+            string archiveName = lower.Substring(0, lower.Length - 4);
+            string[] archiveExts = { ".7z", ".zip", ".tar", ".gz", ".zst", ".xz", ".bz2" };
+            foreach (string ext in archiveExts)
+            {
+                if (archiveName.EndsWith(ext, StringComparison.Ordinal)) return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// 文件名是否是正在写入的中间态产物（7-Zip 尚未写完的那个卷）。
         /// </summary>
         /// <param name="name">文件名（不含路径）。</param>
         /// <returns>属于「未完成的写入中间态」时返回 true。</returns>
@@ -2025,195 +2239,8 @@ namespace Auto7z_WPF.Services
             return false;
         }
 
-        /// <summary>
-        /// 文件名是否是**两步压缩的第 1 阶段中间产物**（`.tar` / `.zip`）。
-        ///
-        /// ## 为什么需要单独一个判定
-        ///
-        /// 「tar + zstd」与 zip 的两步压缩会先产出一个中间文件，再压成最终归档。
-        /// 实测（7-Zip 26.05，400 MB 样本）确认：tar / zip / 7z 在写入过程中
-        /// **都不加 `.tmp` 后缀**，只有分卷才有 `x.7z.NNN.tmp`。
-        ///
-        /// 于是强杀落在第 1 阶段时，中间 `x.tar` 落进了
-        /// <see cref="IsIncompleteWriteArtifact"/> 的判定空档：
-        /// 它不以 `.tmp` 结尾（不是写入中间态），又因为没有所有权标记而
-        /// 不敢当正式产物删（<see cref="CleanupOrphanFilesOnly"/> 的保守边界）——
-        /// 结果是状态永久卡在 `cleaning`，每次启动重判一次、每次都留下。
-        ///
-        /// ## 为什么删它是安全的
-        ///
-        /// 中间 tar/zip **从来不是交付物**：最终产物是 `.tar.zst` / `.zip` 本身。
-        /// 而 <see cref="CleanupOrphanFilesOnly"/> 只在「目录名符合产物格式
-        /// + 无所有权标记」时才走到这里，且 `.7z` 这类**正式归档仍然一律保留**
-        /// （`ownership_check.py` 的 C1/D1/E1 三个场景正是这样钉住的）。
-        ///
-        /// **刻意不包含 `.7z`**：正式 7z 归档可能是用户自己放在同名目录里的，
-        /// 删掉它就是 2.5.5 之前那次真实的安全回归。
-        /// </summary>
-        /// <param name="name">文件名（不含路径）。</param>
-        /// <returns>属于「两步压缩的第 1 阶段中间产物」时返回 true。</returns>
-        private static bool IsIntermediateTarArtifact(string name)
-        {
-            if (string.IsNullOrWhiteSpace(name)) return false;
-
-            string lower = name.ToLowerInvariant();
-
-            // 只认中间 tar / zip 本身，不认它们的最终产物：
-            //   x.tar      → 中间产物（tar+zstd 的第 1 阶段）  → 删
-            //   x.tar.zst  → 最终产物                          → 保留
-            //   x.zip      → 中间产物（zip 两步压缩的第 1 阶段）→ 删
-            //   x.7z       → 正式归档                          → 保留
-            return lower.EndsWith(".tar", StringComparison.Ordinal)
-                || lower.EndsWith(".zip", StringComparison.Ordinal);
-        }
-
-        /// <summary>
-        /// 文件名是否**可能属于本程序的产物**（值得做完整性判定的那一类）。
-        ///
-        /// 判据是扩展名 / 分卷号形态，不是「像不像」：
-        ///   · 归档本体：`.7z` / `.zip` / `.tar` / `.gz` / `.zst` / `.xz` / `.bz2`
-        ///   · 分卷：`.001` / `.002` …（点 + 三位数字）
-        ///   · 写入中间态：`.tmp`
-        ///   · 校验清单：`.sha256` 等（由 <see cref="IsChecksumManifest"/> 排除）
-        ///
-        /// **不是这些形态的一律不算我们的产物**（`.txt` / `.sav` / `.jpg` …），
-        /// 降级清理绝不碰它们 —— <c>taskkill_crash_test.py</c> 的 M 组正是
-        /// 用 `说明.txt` / `游戏存档.sav` 钉住这条边界。
-        /// </summary>
-        private static bool IsOurProductFile(string name)
-        {
-            if (string.IsNullOrWhiteSpace(name)) return false;
-
-            string lower = name.ToLowerInvariant();
-
-            if (IsChecksumManifest(lower)) return false;
-            if (IsIncompleteWriteArtifact(name)) return true;
-            if (IsIntermediateTarArtifact(name)) return true;
-
-            // 分卷：x.7z.001 / x.7z.002 …
-            if (HasVolumeSuffix(lower)) return true;
-
-            string[] archiveExts = { ".7z", ".zip", ".tar", ".gz", ".zst", ".xz", ".bz2" };
-            foreach (string ext in archiveExts)
-            {
-                if (lower.EndsWith(ext, StringComparison.Ordinal)) return true;
-            }
-
-            return false;
-        }
-
         #endregion
         #region 产物完整性与分卷判定
-        /// <summary>
-        /// 校验清单文件（<c>x.7z.sha256</c> / <c>x.7z.sha1</c> …）。
-        ///
-        /// 它们不是归档本体，7-Zip 判不了完整性，也不该被当成残片删掉：
-        /// 清单是「归档的附属证据」，归档完整时它必须一起保留。
-        /// </summary>
-        private static bool IsChecksumManifest(string lowerName)
-        {
-            string[] manifestExts = { ".sha256", ".sha1", ".sha512", ".sha384", ".md5", ".crc32", ".crc64", ".sfv" };
-            foreach (string ext in manifestExts)
-            {
-                if (lowerName.EndsWith(ext, StringComparison.Ordinal)) return true;
-            }
-
-            return false;
-        }
-
-        /// <summary>
-        /// 这个产物文件是否**完整**。
-        ///
-        /// ## 用户的判定口径（2026-12-11）
-        ///
-        /// > 崩溃了很难保证文件完整性，所以「不完整」是常态，不该因此把目录
-        /// > 永远留下；但如果产物完整了（不分卷下各种格式和声明的格式大小一致，
-        /// > 分卷下声明大小一致同时没有 tmp 后缀）那就不删，其他情况就删。
-        ///
-        /// ## 为什么删不完整的是安全的
-        ///
-        /// 崩溃发生在写入过程中时，产物**几乎必然不完整** —— 这正是「残留」的定义。
-        /// 而一份能被 7-Zip 完整打开的归档，说明写入已经收尾，
-        /// 它可能是用户已经拿到手的成果，必须保留。
-        ///
-        /// 「查不清」（被占用 / 无权限 / 组件缺失）**按保留处理**：
-        /// 删掉一份可能完整的归档是数据丢失，留一份残片只是占点空间。
-        /// 这与 <see cref="JudgeProductSet"/> 的三态语义一致。
-        /// </summary>
-        /// <param name="file">完整路径。</param>
-        /// <param name="name">文件名（不含路径）。</param>
-        /// <param name="allFiles">目录里全部文件的路径（分卷缺口判定要用）。</param>
-        /// <returns>完整时返回 true（含「查不清」）。</returns>
-        private static bool IsProductFileComplete(string file, string name, string[] allFiles)
-        {
-            string lower = name.ToLowerInvariant();
-
-            // **`.tmp` 一律不完整**：这个命名只在写入过程中存在。
-            if (lower.EndsWith(".tmp", StringComparison.Ordinal)) return false;
-
-            // **分卷**：声明大小一致 + 没有 .tmp 缺口，才算完整。
-            if (HasVolumeSuffix(lower) || IsFirstVolume(lower))
-            {
-                return IsVolumeSetComplete(name, allFiles);
-            }
-
-            // **单卷**：交给 7-Zip 自己判（它会校验尾部标记与 CRC）。
-            ArchiveIntegrity verdict = SevenZipService.CheckArchiveIntegrity(file);
-            return verdict != ArchiveIntegrity.Incomplete;
-        }
-
-        /// <summary>是否是分卷首卷（<c>x.7z.001</c>）。</summary>
-        private static bool IsFirstVolume(string lowerName)
-        {
-            return lowerName.EndsWith(".001", StringComparison.Ordinal);
-        }
-
-        /// <summary>
-        /// 分卷套是否完整：**编号连续无缺口 + 没有任何 <c>.tmp</c>**。
-        ///
-        /// 「声明大小一致」由 7-Zip 的 <c>t</c> 在首卷上判定（它会顺推其余卷），
-        /// 这里只补 7-Zip 判不了的那一半：**中间卷是否被删掉了**。
-        /// 强杀后最常见的形态就是「首卷 + 若干卷 + 一个 .tmp」，
-        /// 那种情况下 <c>7z t</c> 可能因为首卷自洽而报完整，但整套其实是残的。
-        /// </summary>
-        private static bool IsVolumeSetComplete(string name, string[] allFiles)
-        {
-            // 有任何 .tmp 就说明写入没结束。
-            foreach (string f in allFiles)
-            {
-                if (Path.GetFileName(f).EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)) return false;
-            }
-
-            // 取首卷的基名（去掉 .001），再数一遍编号是否连续。
-            int dot = name.LastIndexOf('.');
-            if (dot < 0) return false;
-            string baseName = name.Substring(0, dot);
-
-            var numbers = new List<int>();
-            foreach (string f in allFiles)
-            {
-                string n = Path.GetFileName(f);
-                if (!n.StartsWith(baseName + ".", StringComparison.OrdinalIgnoreCase)) continue;
-                string suffix = n.Substring(baseName.Length + 1);
-                if (suffix.Length != 3) continue;
-                int num;
-                if (!int.TryParse(suffix, out num)) continue;
-                numbers.Add(num);
-            }
-
-            if (numbers.Count == 0) return false;
-            numbers.Sort();
-
-            // 首卷必须是 .001，且从 1 起逐个连续。
-            if (numbers[0] != 1) return false;
-            for (int i = 1; i < numbers.Count; i++)
-            {
-                if (numbers[i] != numbers[i - 1] + 1) return false;
-            }
-
-            return true;
-        }
-
         /// <summary>
         /// 是否以「点 + 三位数字」结尾（分卷号），例如 <c>x.7z.001</c>。
         ///

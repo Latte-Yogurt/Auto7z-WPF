@@ -302,7 +302,7 @@ namespace Auto7z_WPF.Services
             {
                 var args = new System.Windows.Input.MouseButtonEventArgs(
                     System.Windows.Input.Mouse.PrimaryDevice,
-                    Environment.TickCount,
+                    WindowHelper.GetMonotonicMilliseconds(),
                     System.Windows.Input.MouseButton.Left)
                 {
                     RoutedEvent = System.Windows.Input.Mouse.MouseDownEvent,

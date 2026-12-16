@@ -330,8 +330,11 @@ namespace Auto7z_WPF.Services
                     {
                         // 两个**不同**的模式开关：冲突。记下两个，让调用方能给出
                         // 「-z 与 -uz 不能同时使用」这种用户看得懂的提示。
-                        conflictingSwitches.Add(mode);
-                        conflictingSwitches.Add(arg);
+                        string firstMode = mode;
+                        if (!conflictingSwitches.Exists(s => string.Equals(s, firstMode, StringComparison.OrdinalIgnoreCase)))
+                            conflictingSwitches.Add(mode);
+                        if (!conflictingSwitches.Exists(s => string.Equals(s, arg, StringComparison.OrdinalIgnoreCase)))
+                            conflictingSwitches.Add(arg);
                         continue;
                     }
                     mode = arg;

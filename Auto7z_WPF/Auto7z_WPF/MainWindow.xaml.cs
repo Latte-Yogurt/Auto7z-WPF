@@ -32,6 +32,12 @@ namespace Auto7z_WPF
         // 回填配置期间置位，挡掉 TextChanged、SelectionChanged 与 Checked 引发的连环回调。
         private bool _isSyncingControls;
 
+        // 便携模式切换正在进行中：切换要搬整个数据目录，可能耗时数秒。
+        // 期间用户再次点击勾选框会重入 CheckBox_Portable_CheckedChanged ——
+        // 上一次的 await 还没回来，两次搬迁并发执行（第二次会把第一次刚搬走的目录
+        // 又当成源去搬）。置位后直接忽略回调，切换结束再放开。
+        private bool _isPortableSwitching;
+
         // 单实例转发与拖放可能来自不同线程，入队要线程安全；消费只在界面线程做。
         //
         // 队列元素带模式开关：第二个实例可能是「右键解压」的 -uz 交过来的，
@@ -483,8 +489,12 @@ namespace Auto7z_WPF
             double targetWindowWidth = _isExpanded ? maxWidth : minWidth;
             double targetOpacity = _isExpanded ? 1 : 0;
 
-            SetGridColumnLength();
-            SetSidePanelVisibility();
+            // 展开时先恢复侧栏列宽；收起时等淡出完成再归零。
+            if (_isExpanded)
+            {
+                SetGridColumnLength();
+                SetSidePanelVisibility();
+            }
 
             TextBox_FilePath.Width = _filePathWidth;
 
@@ -519,6 +529,7 @@ namespace Auto7z_WPF
                 MinWidth = targetWindowWidth;
                 MaxWidth = targetWindowWidth;
                 SetSidePanelVisibility();
+                SetGridColumnLength();
             };
 
             // 列宽与可见性在动画开始前就切好，否则侧栏内容会在错误的宽度下重排。
@@ -697,7 +708,8 @@ namespace Auto7z_WPF
 
             string text = TextBox_Volume.Text.Trim();
 
-            if (text.Length > 0 && (!long.TryParse(text, out long volume) || volume < 0))
+            if (text.Length > 0 && SevenZipService.ResolveVolumeSpec(ArchiveFormat.SevenZip, text, out _)
+                == SevenZipService.VolumeSpecState.Invalid)
             {
                 // 非法值只标红并换提示，不回滚输入——强制改回去反而妨碍用户接着编辑。
                 TextBox_Volume.Background = System.Windows.Media.Brushes.MistyRose;
@@ -753,20 +765,52 @@ namespace Auto7z_WPF
         private async void CheckBox_Portable_CheckedChanged(object sender, RoutedEventArgs e)
         {
             if (_isSyncingControls) return;
-
+            if (_isPortableSwitching) return;   // 上一次切换未结束：并发搬迁会互相破坏
             bool portable = CheckBox_Portable.IsChecked == true;
+            _isPortableSwitching = true;
             try
             {
                 // 切换便携模式要搬配置目录、改注册表，放到线程池执行，界面不跟着卡。
                 await System.Threading.Tasks.Task.Run(() => _vm.IsPortable = portable).ConfigureAwait(true);
+
+                // **返回 false 时也必须把勾选翻回去。**（D2-206）
+                //
+                // `SetPortableMode` 的三条失败路径 —— 有任务在跑（`IsBusy`）、
+                // 数据目录没搬成（`!moved`）、`.config` 删不掉（D2-203 新加的）——
+                // **都是 `return false` 而不抛异常**；`DataDirectoryMover` /
+                // `ConfigService` / `LogService` / `ShellRegistrationService`
+                // 内部又全部吞异常，所以 `SetPortableMode` 实际上不会抛。
+                //
+                // 而 `IsPortable` 的 setter 在 `SetPortableMode` 返回 false 时
+                // 只调 `OnPropertyChanged(nameof(IsPortable))` —— 注释里承诺的
+                // 「返回 false 让调用方把复选框翻回去」**没有任何调用方实现**：
+                // `MainWindow.xaml` 的 `CheckBox_Portable` 没有绑定 `IsPortable`，
+                // 那个通知无人接收。于是**只有 catch 到异常才会回滚**（下面那段），
+                // 走 `return false` 的三条路径全部漏网 —— 界面显示一个并未生效的开关。
+                //
+                // 用「实际状态是否等于请求状态」判定，比逐条枚举失败原因更稳：
+                // 将来 `SetPortableMode` 再加失败路径也不会漏。
+                if (_vm.IsPortable != portable)
+                {
+                    // 直接赋值会同步重入本方法（那里又会执行一次搬迁），
+                    // 所以必须挡掉这一轮回调；这次「回滚」本身不需要再迁移一次。
+                    _isSyncingControls = true;
+                    try
+                    {
+                        CheckBox_Portable.IsChecked = !portable;
+                    }
+                    finally
+                    {
+                        _isSyncingControls = false;
+                    }
+                }
             }
             catch (Exception ex)
             {
                 _logService.WriteLog(EnumText.GetErrorText("Log_PortableSwitchFailed", "切换便携模式失败：{0}", ex.Message), LogService.ErrorLevel.Error);
                 // 失败就把勾选翻回去，不让界面显示一个并未生效的开关。
-                // 必须挡掉这一轮回调：直接赋值会同步重入 CheckBox_Portable_CheckedChanged，
-                // 那里又会执行一次 _vm.IsPortable = !portable —— 迁移方向与用户选择相反，
-                // 而这次「回滚」本身并不需要再迁移一次。
+                // 直接赋值会同步重入本方法（那里又会执行一次 _vm.IsPortable = !portable），
+                // 所以必须挡掉这一轮回调；这次「回滚」本身不需要再迁移一次。
                 _isSyncingControls = true;
                 try
                 {
@@ -776,6 +820,10 @@ namespace Auto7z_WPF
                 {
                     _isSyncingControls = false;
                 }
+            }
+            finally
+            {
+                _isPortableSwitching = false;
             }
         }
 
@@ -793,6 +841,8 @@ namespace Auto7z_WPF
             _vm.IsSolidMode = CheckBox_SolidMode.IsChecked == true;
         }
 
+        #endregion
+        #region 控件事件处理（续）
         private void CheckBox_ENCFileName_CheckedChanged(object sender, RoutedEventArgs e)
         {
             if (_isSyncingControls) return;
@@ -1043,23 +1093,26 @@ namespace Auto7z_WPF
                     existing.Count, string.Join("; ", existing)),
                 LogService.ErrorLevel.Info);
 
-            // 交接来的模式必须先落到 ViewModel，再建待处理列表。
-            //
-            // SetPendingFiles 会按「当前操作模式」决定要不要把续卷归一化回首卷
-            // （见 ShouldNormalizeSplitVolume）：界面停在压缩模式时它不归一化。
-            // 若等到 StartModeSpecificTask 才用交接模式，顺序就反了 ——
-            // 界面在压缩、第二个实例带着 -uz 送来 x.7z.002 时，路径保留 .002，
-            // 随后却按解压执行，解压不出来。两条直接入口（App.RunFromCommandLine /
-            // RunFromShellMenu）都是先设模式再 SetPendingFiles，这里必须一致。
-            if (handedMode != null)
+            // 交接模式只对这一批有效，不能覆盖用户下次启动的持久操作模式。
+            OperationMode? previousMode = null;
+            bool hasTransientMode = handedMode != null;
+            if (hasTransientMode)
             {
+                previousMode = _vm.CurrentOperationMode;
                 _vm.CurrentOperationMode = ShellCommandService.ParseOperationMode(handedMode);
             }
 
-            // 这里只传路径，目录大小由 ViewModel 交给任务线程再统计，界面线程不做递归遍历。
-            _vm.SetPendingFiles(existing);
-
-            StartModeSpecificTask(handedMode);
+            try
+            {
+                // SetPendingFiles 要在临时模式生效时执行，以便正确处理分卷首卷。
+                _vm.SetPendingFiles(existing);
+                StartModeSpecificTask(handedMode);
+            }
+            finally
+            {
+                if (hasTransientMode && previousMode.HasValue)
+                    _vm.CurrentOperationMode = previousMode.Value;
+            }
         }
 
         #endregion

@@ -142,7 +142,7 @@ namespace Auto7z_WPF.Services
         /// pack:// URI 解析在部分宿主里区分大小写；统一成白名单里的那份最省心，
         /// 也让 <see cref="AppState.CurrentLanguage"/> 里存的值始终可比对。
         /// </summary>
-        private static string Normalize(string languageCode)
+        internal static string Normalize(string languageCode)
         {
             if (string.IsNullOrWhiteSpace(languageCode)) return FallbackLanguage;
 

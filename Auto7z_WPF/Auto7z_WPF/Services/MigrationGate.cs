@@ -89,6 +89,28 @@ namespace Auto7z_WPF.Services
         /// </summary>
         private const int WriterWaitMilliseconds = 100;
 
+        /// <summary>
+        /// 搬迁方等写锁的上限（毫秒）。
+        ///
+        /// **必须与写入侧一样有界。**（D2-216）
+        ///
+        /// 早先 `SuspendWrites` 用的是无界的 `_gate.EnterWriteLock()` —— 一个卡住的
+        /// 写入方（`LogService.WriteLog` 持读锁期间做 `Directory.CreateDirectory` +
+        /// `StreamWriter` 写入；网络盘或杀软卡顿时读锁会被长期持有）就能让
+        /// 便携切换**永久挂起**：
+        ///   · `SetPortableMode` 跑在线程池，界面不冻，但 `_isPortableSwitching`
+        ///     永远为 true，复选框永久失效；
+        ///   · 而且日志也写不进去（同样要取闸），现场**无任何痕迹**。
+        ///
+        /// 写入侧 `TryEnterWrite` 本来就是有界的（<see cref="WriterWaitMilliseconds"/>），
+        /// 搬迁侧却无界 —— 这个不对称本身就是缺陷。
+        ///
+        /// 取 30 秒：远大于任何正常的单次日志/配置写入（毫秒级），又不会让用户
+        /// 面对一个「点了没反应、也没报错」的死界面。超时后按「放弃本次搬迁」处理，
+        /// 由调用方如实上报失败。
+        /// </summary>
+        private const int SuspendWaitMilliseconds = 30000;
+
         // 当前线程持有写锁（= 正在执行搬迁）的重入深度。0 表示本线程没有持搬迁闸。
         [ThreadStatic] private static int _suspendDepth;
 
@@ -170,12 +192,31 @@ namespace Auto7z_WPF.Services
         /// 那种故障极难排查（程序看起来「正常」，只是什么都没有记录）。
         /// </summary>
         /// <returns>释放时自动退出独占的作用域。</returns>
+        /// <exception cref="TimeoutException">
+        /// 等待写入方退出超过 <see cref="SuspendWaitMilliseconds"/> 时抛出。
+        /// 调用方必须按「本次搬迁放弃」处理，并如实上报 ——
+        /// 闸门未被关闭，磁盘与内存都还停在原模式，不会出现半搬迁状态。
+        /// </exception>
         public static IDisposable SuspendWrites()
         {
             if (_suspendDepth == 0)
             {
-                // 这一句会阻塞到所有读锁持有者退出 —— 这就是「先完成已有写入」的落点。
-                _gate.EnterWriteLock();
+                // 这一句等所有读锁持有者退出 —— 这就是「先完成已有写入」的落点。
+                //
+                // **必须有界。**（D2-216）见 <see cref="SuspendWaitMilliseconds"/> 的说明：
+                // 无界的 `EnterWriteLock()` 会让一个卡住的写入方把便携切换永久挂起，
+                // 而日志同样要取闸，现场无任何痕迹。
+                //
+                // 超时抛 `TimeoutException`：此时闸门**没有**被关闭（我们没拿到写锁），
+                // 磁盘与内存都还在原模式，调用方按失败上报即可 ——
+                // 这比「界面永久失效且无日志」安全得多。
+                if (!_gate.TryEnterWriteLock(SuspendWaitMilliseconds))
+                {
+                    throw new TimeoutException(
+                        "等待进行中的写入完成超时（" + SuspendWaitMilliseconds + " ms）；"
+                        + "本次数据目录搬迁已放弃，磁盘与运行状态均未改变。");
+                }
+
                 _closed = true;
             }
 
@@ -197,7 +238,25 @@ namespace Auto7z_WPF.Services
                     // 跨线程释放（或用错线程）：正确做法本应是同一线程配对。
                     // 这里仍然把锁放掉，避免「闸门永久关闭、此后所有写入静默消失」，
                     // 但要留下痕迹 —— 静默的成功比一次异常更难查。
-                    Debug.Fail("MigrationGate.SuspendWrites 在另一个线程上被释放");
+                    //
+                    // **不用 Debug.Fail。**（D2-210）
+                    //
+                    // 上一轮 D2-013 的修复目标是「Debug.Fail 在 Release 下是空操作，
+                    // 补一条 Trace 保证发布版能留痕」—— 目标本身达成了（下面那条
+                    // Trace.WriteLine 在），但 `Debug.Fail` **没有一并删掉**：
+                    // Debug 构建下它仍会弹断言对话框 / 在无调试器时走 FailFast，
+                    // 也就是「跨线程释放」这个**已被明确判定为要容忍并留痕**的情形
+                    // 在 Debug 下仍然会让进程终止。修复只做了一半。
+                    // 现在只保留 Trace：两个构建的行为一致，都是「留痕 + 继续」。
+                    // Debug.Fail 在 Release 下是空操作：补一条 Trace，保证发布版也能留痕。
+                    try
+                    {
+                        Trace.WriteLine("[Auto7z] MigrationGate.SuspendWrites 在另一个线程上被释放");
+                    }
+                    catch
+                    {
+                        // 诊断输出失败不影响开闸本身。
+                    }
                     try
                     {
                         _gate.ExitWriteLock();

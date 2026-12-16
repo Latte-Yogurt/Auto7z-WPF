@@ -236,6 +236,14 @@ namespace Auto7z_WPF.Services
             return null;
         }
 
+        internal static int GetMonotonicMilliseconds()
+        {
+            long ticks = System.Diagnostics.Stopwatch.GetTimestamp();
+            long frequency = System.Diagnostics.Stopwatch.Frequency;
+            return unchecked((int)((ticks / frequency) * 1000
+                + (ticks % frequency) * 1000 / frequency));
+        }
+
         private static void Activate(UIElement element)
         {
             // 与鼠标走同一条绑定：找它自己的「左键单击」绑定并执行。
@@ -254,13 +262,17 @@ namespace Auto7z_WPF.Services
 
             // 没有命令可执行的（进度窗直接在代码里挂事件处理器）：把左键按下与抬起补发一遍，
             // 让它自己的处理器照常收到，键盘与鼠标走的是同一段代码。
-            element.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            // WPF 的 MouseButtonEventArgs 要求毫秒时间戳。Stopwatch 提供单调时钟，
+            // 先拆分商余数转换，避免长时间运行时 ticks * 1000 溢出。
+            int timestamp = GetMonotonicMilliseconds();
+
+            element.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, timestamp, MouseButton.Left)
             {
                 RoutedEvent = UIElement.MouseLeftButtonDownEvent,
                 Source = element
             });
 
-            element.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            element.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, timestamp, MouseButton.Left)
             {
                 RoutedEvent = UIElement.MouseLeftButtonUpEvent,
                 Source = element

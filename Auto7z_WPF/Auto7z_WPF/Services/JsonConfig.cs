@@ -43,7 +43,7 @@ namespace Auto7z_WPF.Services
                 SkipWhitespace(text, ref position);
                 if (position >= text.Length) return null;
 
-                // 允许空对象与尾随逗号之前的正常结束。
+                // 只有首个成员之前允许空对象；逗号之后必须还有成员。
                 if (text[position] == '}')
                 {
                     position++;
@@ -66,6 +66,8 @@ namespace Auto7z_WPF.Services
                 if (text[position] == ',')
                 {
                     position++;
+                    SkipWhitespace(text, ref position);
+                    if (position >= text.Length || text[position] != '"') return null;
                     continue;
                 }
 
@@ -154,30 +156,32 @@ namespace Auto7z_WPF.Services
             value = null;
             int start = position;
 
-            if (position < text.Length && (text[position] == '-' || text[position] == '+')) position++;
-
-            bool seenDigit = false;
-            while (position < text.Length)
+            // 接受合法 JSON 小数与指数，但不能把 1e++、01 等损坏内容当作配置。
+            if (position < text.Length && text[position] == '-') position++;
+            if (position >= text.Length) return false;
+            if (text[position] == '0') position++;
+            else
             {
-                char ch = text[position];
-                if ((ch >= '0' && ch <= '9'))
-                {
-                    seenDigit = true;
-                    position++;
-                    continue;
-                }
-
-                // 小数与指数不属于本项目会写出的形态，但读旧文件时可能遇到，一并容忍。
-                if (ch == '.' || ch == 'e' || ch == 'E' || ch == '-' || ch == '+')
-                {
-                    position++;
-                    continue;
-                }
-
-                break;
+                if (text[position] < '1' || text[position] > '9') return false;
+                while (position < text.Length && text[position] >= '0' && text[position] <= '9') position++;
             }
 
-            if (!seenDigit) return false;
+            if (position < text.Length && text[position] == '.')
+            {
+                position++;
+                int fractionStart = position;
+                while (position < text.Length && text[position] >= '0' && text[position] <= '9') position++;
+                if (position == fractionStart) return false;
+            }
+
+            if (position < text.Length && (text[position] == 'e' || text[position] == 'E'))
+            {
+                position++;
+                if (position < text.Length && (text[position] == '+' || text[position] == '-')) position++;
+                int exponentStart = position;
+                while (position < text.Length && text[position] >= '0' && text[position] <= '9') position++;
+                if (position == exponentStart) return false;
+            }
 
             value = text.Substring(start, position - start);
             return true;

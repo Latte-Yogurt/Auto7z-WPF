@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -172,7 +173,18 @@ namespace Auto7z_WPF.Services
         /// </summary>
         /// <param name="targetDirectory">目标数据目录（便携根下的 Auto7z 子目录）。</param>
         /// <param name="portableRoot">便携根（程序目录下的 .config）。</param>
-        private static void RollBackPartiallyMovedTarget(string targetDirectory, string portableRoot)
+        /// <param name="removePortableRoot">
+        /// 是否顺带清掉便携根。
+        ///
+        /// 只有「目标就在便携根之下」时才为 true —— 那时目标树删空之后 `.config`
+        /// 应当已空，可以一并收掉。
+        ///
+        /// **反向搬迁（便携 → 普通）必须传 false**：那时目标在 `%LOCALAPPDATA%` 之下，
+        /// 而**源**（`{便携根}/Auto7z`）仍然完好地躺在便携根里。清掉便携根会把
+        /// 唯一一份完好数据连根删掉 —— 这正是回滚要避免的事。
+        /// </param>
+        private static void RollBackPartiallyMovedTarget(string targetDirectory, string portableRoot,
+            bool removePortableRoot = true)
         {
             try
             {
@@ -185,6 +197,8 @@ namespace Auto7z_WPF.Services
 
                     DeleteRollbackTree(targetDirectory, targetDirectory);
                 }
+
+                if (!removePortableRoot) return;
 
                 // 目标树既然是我们建出来的，`.config` 此刻应当已空；
                 // `RemoveEmptyDirectory` 只在**确实为空**时删它 ——
@@ -302,15 +316,87 @@ namespace Auto7z_WPF.Services
         public static bool MoveToLocal()
         {
             string portableRoot = AppPaths.GetPortableRootDirectory();
-            bool moved = MoveDataDirectory(
-                Path.Combine(portableRoot, AppPaths.DataFolderName),
-                Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName));
+            string source = Path.Combine(portableRoot, AppPaths.DataFolderName);
+            string target = Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName);
+
+            // **反向搬迁必须与正向对称地带回滚三件套。**（D2-202）
+            //
+            // `MoveToPortable` 早先补过这三样（见它的注释与 P1-2 的说明），
+            // 而本方法一直是裸的 `MoveDataDirectory` + `if (moved) RemoveEmptyDirectory`。
+            // 后果与正向那条完全同构，只是方向相反：
+            //
+            //   `CopyThenDeleteSource` 是「先完整复制、再逐文件删源」，失败判定发生在
+            //   删源之后。因此失败时**源（便携树）可能已残缺**，而 `.config` 因为
+            //   `!moved` 不会被删 —— 下次启动 `DetectPortableFromDisk` 只看 `.config`
+            //   存在就仍判便携，于是程序去读一棵**已经搬空了**的 `.config\Auto7z`，
+            //   `ConfigService` 找不到配置 → `CreateDefaultConfig` → 用户设置被静默重置
+            //   （真数据其实还躺在 `%LOCALAPPDATA%\Auto7z`，但程序永远不去那里找）。
+            //
+            // 三件套的含义与正向一致：
+            //   ① `targetExistedBefore` —— 目标原本就在时，里面可能有上一轮数据，不能整棵删；
+            //   ② `SourceInventory` —— 记录搬迁前源的「文件数 + 总长度」；
+            //   ③ `StillIntact` —— 源一个文件都没少才允许回滚删除目标
+            //      （源被动过时目标可能是唯一一份完整数据，删了就是真数据丢失）。
+            // .config 中有外来内容时先拒绝，避免搬空源后下次启动读到默认配置。
+            try
+            {
+                if (Directory.Exists(portableRoot) && Directory.EnumerateFileSystemEntries(portableRoot)
+                    .Any(p => !string.Equals(Path.GetFullPath(p), Path.GetFullPath(source), StringComparison.OrdinalIgnoreCase)))
+                    return false;
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine("[Auto7z] 无法确认便携根可清理：" + ex.Message);
+                return false;
+            }
+
+            bool targetExistedBefore = Directory.Exists(target);
+            SourceInventory before = SourceInventory.Capture(source);
+
+            bool moved = MoveDataDirectory(source, target);
+
+            if (!moved && !targetExistedBefore && before.StillIntact(source))
+            {
+                // 反向回滚**不能**清便携根：源（`{便携根}/Auto7z`）此刻完好地留在那里，
+                // 那是唯一一份完整数据。
+                RollBackPartiallyMovedTarget(target, portableRoot, removePortableRoot: false);
+            }
 
             // 便携判定看的是 .config 目录本身（见 AppPaths.DetectPortableFromDisk），
             // 所以取消便携必须真的把它删掉，否则下次启动又会被判成便携、把数据搬回来。
-            if (moved) RemoveEmptyDirectory(portableRoot);
+            if (moved)
+            {
+                RemoveEmptyDirectory(portableRoot);
+                if (Directory.Exists(portableRoot))
+                {
+                    // 无法去掉便携标识：复制回原位置并保留本地副本，维持下次启动的数据可读。
+                    try
+                    {
+                        using (MigrationGate.SuspendWrites())
+                        {
+                            RestoreTargetToSource(target, source);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Trace.WriteLine("[Auto7z] 便携标识未清除，数据副本保留在 " + target + "：" + ex.Message);
+                    }
+                    return false;
+                }
+            }
 
             return moved;
+        }
+
+        private static void RestoreTargetToSource(string target, string source)
+        {
+            if (!ValidateMigrationPaths(target, source, ProbeDirectory(target))) return;
+
+            using (MigrationDirectoryLock restoreLock =
+                MigrationDirectoryLock.AcquireOrCreate(source, out string restoreError))
+            {
+                if (restoreError == null) CopyTree(target, source);
+            }
         }
 
         /// <summary>
@@ -557,8 +643,33 @@ namespace Auto7z_WPF.Services
 
                 return true;
             }
-            catch
+            catch (Exception ex)
             {
+                // **失败原因必须能看见。** 搬迁内部有 7 个不同的失败分支，早先整段
+                // 包在一个无名 catch 里全压成 false，上层只报一句「数据目录没能移动」，
+                // 用户和开发者都拿不到原因（磁盘满/被占用/权限/路径非法）。
+                //
+                // **但不能写进 LogService。**（2026-12-14 回归修复）
+                //
+                // 日志目录跟随当前模式：搬迁失败时 `AppPaths.IsPortable` 还没切过去，
+                // `LogDirectory` 仍指向**源数据目录**下的 `Logs\`。于是这一行日志
+                // 会把 `Logs\Auto7z_Issue_*.log` 写进源目录，使源的文件数从 N 变成 N+1。
+                // 而 `MoveToPortable` 的回滚判据 `SourceInventory.StillIntact` 正是
+                // 「文件数 + 总长度与搬迁前完全一致」—— 日志一写，判据立刻为假，
+                // 回滚被跳过，`.config` 留在磁盘上，下次启动误判便携（P1-2f/2g/2i/2j 全红）。
+                //
+                // 观测手段改用 `Trace`：进程内有调试器/监听器时仍能看到原因，
+                // 且它不落盘、不改变任何目录内容，回滚判据不受影响。
+                try
+                {
+                    Trace.WriteLine(
+                        "[Auto7z] 数据目录搬迁失败：" + ex.GetType().Name + ": " + ex.Message
+                        + "（源=" + sourceDirectory + "，目标=" + targetDirectory + "）");
+                }
+                catch
+                {
+                    // 观测失败不影响返回失败本身。
+                }
                 return false;
             }
         }
@@ -1528,18 +1639,21 @@ namespace Auto7z_WPF.Services
                 // 早先那句额外的检查正是缺陷的来源。
                 if (ExistsAsReparsePoint(current)) return true;
 
-                string parent;
-                try
+                // 长路径安全版：Path.GetDirectoryName 在 .NET Framework 上不看长路径开关，
+                // 路径超过 260 字符就抛 PathTooLongException —— 搬迁类早先没同步这条修复。
+                string parent = FileSystemHelper.GetDirectoryNameLongPathSafe(current);
+
+                // **取不到父目录 ≠ 走到根了。** 旧代码把「抛异常」当成「无法确认」直接
+                // 返回 true（fail-closed），这条语义必须保留：把异常静默换成 false
+                // 等于把「查不清」当成「没有重解析点」，而它的后果是允许递归删除。
+                if (parent == null)
                 {
-                    parent = Path.GetDirectoryName(current);
-                }
-                catch
-                {
-                    return true;
+                    // 盘符根（C:\）的正常返回值就是 null，只有非根才属于「查不清」。
+                    string root = Path.GetPathRoot(current);
+                    return string.Equals(current, root, StringComparison.OrdinalIgnoreCase) == false;
                 }
 
-                // 到根了（C:\ 的 GetDirectoryName 返回 null）。
-                if (string.IsNullOrEmpty(parent) || string.Equals(parent, current,
+                if (parent.Length == 0 || string.Equals(parent, current,
                         StringComparison.OrdinalIgnoreCase))
                 {
                     return false;

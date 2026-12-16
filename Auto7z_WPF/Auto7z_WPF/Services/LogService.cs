@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
@@ -102,8 +103,15 @@ namespace Auto7z_WPF.Services
         // Info 之外的级别都进问题日志，用户反馈时只需要提供 Issue 文件。
         public void WriteLog(string message, ErrorLevel level)
         {
-            string path = level == ErrorLevel.Info ? LogFilePath : IssueLogFilePath;
-            WriteLog(message, level, path);
+            try
+            {
+                string path = level == ErrorLevel.Info ? LogFilePath : IssueLogFilePath;
+                WriteLog(message, level, path);
+            }
+            catch (Exception ex)
+            {
+                WriteDiagnostic("Auto7z log unavailable: " + message + Environment.NewLine + ex);
+            }
         }
 
         private void WriteLog(string message, ErrorLevel level, string logPath)
@@ -122,7 +130,11 @@ namespace Auto7z_WPF.Services
             //
             // 取不到（搬迁正在独占）就放弃本次写入：日志是尽力而为的，
             // 丢一行远好过留下一份「看起来完整、其实缺了一段」的文件。
-            if (!MigrationGate.TryEnterWrite()) return;
+            if (!MigrationGate.TryEnterWrite())
+            {
+                WriteDiagnostic("Auto7z log skipped while migration gate is closed: " + message);
+                return;
+            }
 
             try
             {
@@ -138,15 +150,26 @@ namespace Auto7z_WPF.Services
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
-                // 日志失败不应影响主流程，这里不弹窗，避免错误风暴
+                // 持久化日志不可用时仍通过调试输出留下诊断信息；日志失败不影响主流程。
+                WriteDiagnostic("Auto7z log write failed (" + logPath + "): " + message + Environment.NewLine + ex);
             }
             finally
             {
                 // 顺序与上面相反：先写完文件、再放开搬迁闸。
                 MigrationGate.ExitWrite();
             }
+        }
+
+        private static void WriteDiagnostic(string message)
+        {
+            // Release 未定义 TRACE，直接调用监听器以保留发布版诊断。
+            try
+            {
+                foreach (TraceListener listener in Trace.Listeners) listener.WriteLine(message);
+            }
+            catch { /* 监听器故障不能反过来中断主流程。 */ }
         }
 
         #endregion

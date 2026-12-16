@@ -189,7 +189,10 @@ namespace Auto7z_WPF.Services
         {
             if (string.IsNullOrWhiteSpace(path)) return string.Empty;
 
-            string value = path.Trim().Trim('"').Trim();
+            string value = path;
+            string quoted = path.Trim();
+            if (quoted.Length >= 2 && quoted[0] == '"' && quoted[quoted.Length - 1] == '"')
+                value = quoted.Substring(1, quoted.Length - 2);
             if (value.Length == 0) return string.Empty;
 
             try
@@ -787,10 +790,27 @@ namespace Auto7z_WPF.Services
             if (full.Length <= 3 && full.Length > 0 && full[1] == ':') return false;  // C:\
 
             // UNC 共享根（`\\server\share`）下直接删 → 拒绝。
+            //
+            // **判据是「去掉 `\\` 之后恰好还剩一段」（server\share），不是「不含分隔符」。**（D2-208）
+            //
+            // 早先写的是 `rest.IndexOf(Separator) < 0` —— 那只在 `rest` 是**纯主机名**
+            // （`\\server`，没有任何共享名）时才成立。而共享根 `\\server\share` 的
+            // `rest` 是 `server\share`，`IndexOf` 返回 6，**不小于 0** → 不拒绝 →
+            // **递归删除被放行**。注释写的「共享根下直接删 → 拒绝」与代码不符。
+            //
+            // 正确判据：共享根恰好是「主机名 + 一个分隔符 + 共享名」，
+            // 再往下才是子目录（`\\server\share\dir` 允许，因为那是用户自己的目录）。
             if (full.StartsWith(@"\\", StringComparison.Ordinal))
             {
                 string rest = full.Substring(2).TrimEnd(Path.DirectorySeparatorChar);
                 if (rest.IndexOf(Path.DirectorySeparatorChar) < 0) return false;
+
+                int firstSeparator = rest.IndexOf(Path.DirectorySeparatorChar);
+                if (firstSeparator > 0 && rest.IndexOf(Path.DirectorySeparatorChar, firstSeparator + 1) < 0)
+                {
+                    // 恰好两级 = `\\server\share` 本身 → 共享根，拒绝。
+                    return false;
+                }
             }
 
             // 系统关键目录：无论允许根是什么都不该递归删除。
@@ -1172,6 +1192,9 @@ namespace Auto7z_WPF.Services
             //
             // 上限就是文件系统的组件上限（255），所以只有源名本身已贴着硬上限时
             // 才会走到截断；正常长度的名字一律原样保留，不再出现「50 字符被拦腰砍」。
+            // 词典文案若被改成超长字符串，tag 本身会把目录名顶出长度上限 —— 对 tag 也做截断。
+            if (tag.Length > 60) tag = TruncateWithoutSplittingSurrogates(tag, 60);
+
             int room = MaxFolderNameLength - tag.Length - HashTokenLength - 2;
             if (room < 1) room = 1;   // 常量被改坏时不至于下标越界，宁可变长也不崩
             source = TruncateWithoutSplittingSurrogates(source, room);
@@ -1257,7 +1280,12 @@ namespace Auto7z_WPF.Services
         // **跳过 `_` 而不是把它替换成 `-`。** 替换会让两个不同的 base64 字符塌缩成
         // 同一个输出字符，凭空增加碰撞；跳过只是把字母表从 64 缩到 63
         // （16 位约 95.6 bit，原 96 bit），且不产生别名。
-        private static string BuildHashToken()
+        //
+        // **internal 而非 private**：配置损坏留证（`ConfigService.PreserveBrokenConfig`）
+        // 也要用同一个令牌生成算法。两处各写一份必然漂移 —— 而这里的算法带着
+        // 「不产出 `_`」「base64url 映射」「定长补齐」三条不变量，
+        // 复制一份就等于把这三条各复制一份，任何一处改动都会留下两份不一致的实现。
+        internal static string BuildHashToken()
         {
             string seed = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
 
@@ -1318,11 +1346,14 @@ namespace Auto7z_WPF.Services
             string name = Path.GetFileNameWithoutExtension(fileName);
             string extension = Path.GetExtension(fileName);
             int index = 2;
-            while (File.Exists(candidate))
+            while (File.Exists(candidate) && index <= 1000)
             {
                 candidate = Path.Combine(directory, $"{name} ({index}){extension}");
                 index++;
             }
+            // 上千个同名文件后序号会把文件名顶过 255 字符上限，改用短随机尾巴。
+            if (File.Exists(candidate))
+                candidate = Path.Combine(directory, name + " (" + Guid.NewGuid().ToString("N").Substring(0, 8) + ")" + extension);
             return candidate;
         }
         #endregion

@@ -383,7 +383,8 @@ namespace Auto7z_WPF
             runner.Run(paths, mode);
 
             _singleInstance.Dispose();
-            Shutdown();
+            Shutdown(!viewModel.HasPendingFiles ? 2
+                : runner.Failed || viewModel.LastTaskFailed || viewModel.LastRejectedInputCount > 0 ? 1 : 0);
             return;
         }
 

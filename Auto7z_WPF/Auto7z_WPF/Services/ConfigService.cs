@@ -17,7 +17,29 @@ namespace Auto7z_WPF.Services
         // 临时文件名里的进程内自增序号：同一进程连续写配置时不会再撞到上一次的临时文件。
         private static long _tempSequence;
 
+        // 配置相关文件名的后缀。集中一处，避免同一个字面量在五处各写一遍 ——
+        // 改一处漏一处会让「备份文件叫 .bak、回滚却去找 .backup」这种错静默发生。
+        //
+        // 这些是**磁盘上的文件名契约**，不是给用户看的文本，因此不进语言词典：
+        // 它们要跨语言保持一致（换界面语言不该让备份文件改名）。
+        private const string BackupSuffix = ".bak";
+        private const string BrokenSuffix = ".broken-";
+        private const string TempSuffix = ".tmp.";
+        private const string RollbackSuffix = ".rollback.";
+
         public string ConfigPath => AppPaths.ConfigFilePath;
+
+        /// <summary>
+        /// 上一代配置的备份路径。
+        ///
+        /// 与 <see cref="TaskStateService"/> 的 `TaskState.json.bak` 对称：
+        /// 写侧由 `File.Replace` 的第三个参数产出，读侧在解析失败时回退到这里。
+        ///
+        /// 早先这里只有写侧、没有读侧 —— 于是 `.bak` 是一个**没有任何读取方**的文件：
+        /// 主配置被写坏时程序走的是「改名留证 + 重建默认值」，
+        /// 而旁边那份完好的上一代配置从头到尾没人看一眼。
+        /// </summary>
+        public string BackupPath => ConfigPath + BackupSuffix;
 
         #region 键表
         // 键表集中在一处：读取、写回、缺键补齐、默认值全部从这张表推导，
@@ -88,9 +110,13 @@ namespace Auto7z_WPF.Services
 
                 ApplyValues(config, values);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // 读取失败保持默认值
+                // 读取失败保持默认值；但必须留痕 —— 早先这里是静默 catch，
+                // 「设置全没了」在日志里查不到任何原因（只能靠猜）。
+                new LogService().WriteLog(
+                    "加载配置时发生意外异常，本次以默认配置运行：" + ex.GetType().Name + ": " + ex.Message,
+                    LogService.ErrorLevel.Warning);
             }
 
             return config;
@@ -186,48 +212,233 @@ namespace Auto7z_WPF.Services
             var parsed = JsonConfig.Parse(text);
             if (parsed != null) return parsed;
 
-            // 解析失败：内容确实损坏，此时重建才是正确动作。
-            // 重建之前先把原文件留个证据（否则「设置全没了」这件事事后无从追查）。
-            PreserveBrokenConfig();
+            // —— 主配置解析失败：先留证，再用 .bak 回滚，最后才考虑重建 ——
+            //
+            // **这个顺序的每一段都不能换位**，原因见下。
+            var recovered = TryLoadBackup();
 
+            // 第一步：把损坏内容复制留证（`Auto7z.json.broken-{时间戳}`）。
+            //
+            // 必须是**复制**而不是移动：移动会让主文件短暂不存在，
+            // 后续写盘就会走「目标不存在」的分支，把恢复动作变成一次普通新建 ——
+            // 那条路径不碰 `.bak`，看起来更安全，实则让「主文件消失」这个
+            // 中间状态暴露在崩溃窗口里（此刻断电，用户既没有主文件也没有证据）。
+            //
+            // 复制则让主文件始终在位，整个恢复过程任何时刻断电都至少有一份可读文件。
+            string evidence = PreserveBrokenConfig();
+
+            // 第二步：.bak 可用就用它**原地回滚**覆盖主文件。
+            if (recovered != null)
+            {
+                // **这一步绝对不能走 SaveDocument。**
+                //
+                // SaveDocument → File.Replace(temp, config, config + ".bak")
+                // 会把「当前主文件」（此时是那份损坏内容）挪去 `.bak` ——
+                // 于是唯一一份完好备份被坏内容顶掉，用户设置彻底没救。
+                //
+                // 回滚的语义是「把 .bak 的内容写回主文件」，`.bak` 本身应当**原样保留**：
+                // 它仍是上一代配置，下一次正常保存时才会被自然轮替。
+                // 所以这里直接覆盖写主文件，绕开所有会轮替 `.bak` 的路径。
+                if (WriteRollback(ConfigPath, recovered))
+                {
+                    new LogService().WriteLog(
+                        EnumText.GetErrorText("Log_ConfigRecoveredFromBackup",
+                            "配置主文件损坏，已用备份 .bak 回滚覆盖；"
+                            + "损坏的原文件已留证为 {0}。",
+                            evidence ?? "(留证失败)"),
+                        LogService.ErrorLevel.Warning);
+                }
+                else
+                {
+                    new LogService().WriteLog(
+                        EnumText.GetErrorText("Log_ConfigRollbackFailed",
+                            "配置主文件损坏，备份 .bak 可用但回滚写盘失败；"
+                            + "本次已按 .bak 内容在内存中运行，损坏的原文件已留证为 {0}。",
+                            evidence ?? "(留证失败)"),
+                        LogService.ErrorLevel.Warning);
+                }
+                return recovered;
+            }
+
+            // 第三步：没有可用备份，只能重建默认值。
+            //
+            // 主文件此刻仍在（第一步是复制不是移动），`forceOverwrite: true`
+            // 会让它被默认配置覆盖 —— 而证据已经在第一步存好了。
             if (!CreateDefaultConfig(ConfigPath, forceOverwrite: true)) return null;
+
+            // 主文件与 .bak 都不可用时才会走到这里。重建默认值是数据重置，必须留痕：
+            // 早先这条路径一行日志都不写，用户看到「设置被重置」却查不到原因。
+            new LogService().WriteLog(
+                "配置主文件与备份 .bak 均不可用，已重建默认配置；损坏的原文件已留证为 "
+                + (evidence ?? "(留证失败)"),
+                LogService.ErrorLevel.Warning);
 
             try
             {
                 return JsonConfig.Parse(File.ReadAllText(ConfigPath, new System.Text.UTF8Encoding(false)));
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                new LogService().WriteLog(
+                    "重建默认配置后仍无法读回，本次以默认配置运行：" + ex.Message,
+                    LogService.ErrorLevel.Warning);
                 return null;
             }
         }
 
         #endregion
-        #region 配置文档构建与原子写入
+        #region 配置内容比对与备份读取
         /// <summary>
-        /// 把解析失败的原配置改名留证（`Auto7z.json.broken-{时间戳}`）。
+        /// 磁盘上的配置内容是否与 <paramref name="content"/> 逐字节相同。
         ///
-        /// 不静默覆盖：用户下次看到「设置全没了」时，至少还有一份原始文件可查。
-        /// 改名失败不影响主流程 —— 重建配置比留下证据更重要。
+        /// 比较的是**最终要落盘的文本**（UTF-8 无 BOM），与 <see cref="JsonConfig.WriteFile"/>
+        /// 的写法一致，因此「相同」就等于「写下去什么都不会变」。
+        ///
+        /// 读不出来时返回 false（宁可多写一次，也不要因为读失败而跳过保存）。
         /// </summary>
-        private void PreserveBrokenConfig()
+        private static bool ContentEquals(string path, string content)
         {
             try
             {
-                if (!File.Exists(ConfigPath)) return;
-
-                string backup = ConfigPath + ".broken-"
-                    + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
-                if (File.Exists(backup)) return;
-
-                File.Move(ConfigPath, backup);
+                string existing = File.ReadAllText(path, new System.Text.UTF8Encoding(false));
+                return string.Equals(existing, content, StringComparison.Ordinal);
             }
             catch
             {
-                // 留证失败不阻断重建：主流程是「程序必须能启动」。
+                return false;
             }
         }
 
+        /// <summary>
+        /// 读上一代配置（`Auto7z.json.bak`）。不可用时返回 null，绝不抛。
+        ///
+        /// 与 <see cref="TaskStateService"/> 的 `LoadState()` 第二级回退同构：
+        /// 文件不存在 / 读不出来 / 解析失败，三种情形一律返回 null。
+        ///
+        /// **只读，不删除。** 回退成功后 `.bak` 保持原样，
+        /// 它会在下一次真正的内容变更时被正常轮替掉。
+        /// </summary>
+        private Dictionary<string, string> TryLoadBackup()
+        {
+            try
+            {
+                if (!File.Exists(BackupPath)) return null;
+
+                string text = File.ReadAllText(BackupPath, new System.Text.UTF8Encoding(false));
+                return JsonConfig.Parse(text);
+            }
+            catch
+            {
+                // 备份也读不出来：交给调用方走重建。
+                return null;
+            }
+        }
+        #endregion
+
+        #region 损坏留证与回滚写入
+        /// <summary>
+        /// 把解析失败的原配置**复制**留证（`Auto7z.json.broken-{哈希令牌}`），返回证据文件名。
+        ///
+        /// 不静默覆盖：用户下次看到「设置全没了」时，至少还有一份原始文件可查。
+        /// 留证失败不影响主流程 —— 重建配置比留下证据更重要（返回 null 表示没留成）。
+        ///
+        /// **后缀为什么用哈希令牌而不是时间戳。**
+        ///
+        /// 早先用 `DateTime.Now.ToString("yyyyMMdd-HHmmss")`，精度只到**秒**。
+        /// 同一秒内连续两次损坏时，第二次算出的文件名与第一次相同，
+        /// 下面那句 `if (File.Exists(backup)) return backup;` 会让它**跳过留证** ——
+        /// 第二份损坏内容就此丢失，而它恰恰可能是根因所在的那一份。
+        /// 秒级精度在「配置反复被写坏」这种故障里完全不够用：程序启动一次就会
+        /// 触发一次读写，两次启动间隔常常小于一秒。
+        ///
+        /// 现在复用 <see cref="FileSystemHelper.BuildHashToken"/> —— 也就是产物目录名
+        /// 尾巴用的同一套算法：时间戳（`DateTime.UtcNow.Ticks`）+ 进程内自增序号
+        /// 经 SHA-256，再取 16 位 base64url。Ticks 是 100 纳秒刻度，
+        /// 加上自增序号后同一进程内**保证唯一**，跨进程也有 95.6 bit 的碰撞余量。
+        ///
+        /// 复用而非另写一份的理由：那个算法带着三条不变量（不产出 `_`、
+        /// base64url 映射、定长补齐），各写一份必然漂移。
+        /// </summary>
+        private string PreserveBrokenConfig()
+        {
+            try
+            {
+                if (!File.Exists(ConfigPath)) return null;
+
+                string backup = ConfigPath + BrokenSuffix + FileSystemHelper.BuildHashToken();
+
+                // 逐字节复制：证据必须是**原始损坏内容**，不能经过任何解析/重写。
+                // overwrite: false —— 哈希令牌理论上不会撞，但真撞了也宁可报错
+                // 而不是悄悄覆盖掉前一份证据。
+                File.Copy(ConfigPath, backup, overwrite: false);
+                return backup;
+            }
+            catch
+            {
+                // 留证失败不阻断主流程：程序必须能启动。
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 用备份内容**原地回滚**覆盖主配置，且不触碰 `.bak`。
+        ///
+        /// 与 <see cref="SaveDocument"/> 的区别只有一点，但它是决定性的：
+        /// 这里不传 `File.Replace` 的备份参数，因此当前主文件（损坏内容）
+        /// 被直接覆盖丢弃 —— 它已经在 <see cref="PreserveBrokenConfig"/> 里存过证了。
+        ///
+        /// 而 `SaveDocument` 会把当前主文件挪去 `.bak`，
+        /// 把唯一一份完好备份换成坏内容，用户设置就彻底没救了。
+        ///
+        /// 写法上仍走「临时文件 + 原子替换」：先写同目录临时文件，
+        /// 再用 `File.Replace` 的两参数重载（不产生备份）原子换上去。
+        /// 两参数重载同样保证「要么全新、要么全旧」，不会留下半截文件。
+        /// </summary>
+        private bool WriteRollback(string configPath, Dictionary<string, string> values)
+        {
+            if (!MigrationGate.TryEnterWrite()) return false;
+
+            try
+            {
+                string allowedRoot = AppPaths.DataDirectory;
+                if (!FileSystemHelper.IsWithinFilesystemBoundary(configPath, allowedRoot))
+                {
+                    return false;
+                }
+
+                string tempPath = configPath + RollbackSuffix + Process.GetCurrentProcess().Id
+                    + "." + Interlocked.Increment(ref _tempSequence);
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(configPath));
+                    JsonConfig.WriteFile(tempPath, BuildDocument(values), allowedRoot);
+
+                    // 两参数重载：destinationBackupFileName 为 null → 不产生/不轮替 .bak。
+                    if (File.Exists(configPath))
+                    {
+                        File.Replace(tempPath, configPath, null, ignoreMetadataErrors: true);
+                    }
+                    else
+                    {
+                        File.Move(tempPath, configPath);
+                    }
+
+                    return true;
+                }
+                catch
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { /* 有意忽略：临时文件删不掉不影响回滚结果 */ }
+                    return false;
+                }
+            }
+            finally
+            {
+                MigrationGate.ExitWrite();
+            }
+        }
+        #endregion
+
+        #region 文档构建与原子写入
         // 把键值表按固定键序写成 JSON 文本；不在键表里的扩展键排到最后并保持相对顺序。
         private static string BuildDocument(Dictionary<string, string> values)
         {
@@ -238,6 +449,25 @@ namespace Auto7z_WPF.Services
             {
                 // 缺键按默认值写出：调用方可能只填了部分键。
                 string value = values.TryGetValue(key.Name, out string existing) ? existing : DefaultValue(key.Name);
+
+                // **布尔键解析失败时写默认值，而不是让写侧落 false。**（D2-218）
+                //
+                // `JsonConfig.Build` 对布尔键的写法是
+                // `bool.TryParse(value, out flag) && flag ? "true" : "false"` ——
+                // 解析失败就落 `false`。而读侧 `ParseBool` 的口径恰好相反：
+                // 「布尔解析失败时保持默认值而不是当作 false，否则拼错的 true 会静默改掉行为」。
+                //
+                // 两侧口径相反的后果：手改的配置 `"Zstd": "yes"` 在内存里按默认值
+                // `true` 生效（读侧），而任何一次经 `BuildDocument` 的写盘
+                // （`Load` 的缺键补齐、`Update` 改别的键）都会把它写成 `false` ——
+                // **下一次启动读到的就是 false**，用户的行为被静默改掉。
+                //
+                // 这里在进 `JsonConfig.Build` 之前先按读侧口径归一，两侧就一致了。
+                if (key.IsBoolean && !bool.TryParse((value ?? string.Empty).Trim(), out _))
+                {
+                    value = DefaultValue(key.Name);
+                }
+
                 entries.Add(new KeyValuePair<string, string>(key.Name, value));
                 isBoolean.Add(key.IsBoolean);
             }
@@ -293,11 +523,29 @@ namespace Auto7z_WPF.Services
                     return false;
                 }
 
-                string tempPath = configPath + ".tmp." + Process.GetCurrentProcess().Id
+                string tempPath = configPath + TempSuffix + Process.GetCurrentProcess().Id
                     + "." + Interlocked.Increment(ref _tempSequence);
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(configPath));
+
+                    // **内容没变就不写。**
+                    //
+                    // 退出时的自动保存是最高频的一次写：用户什么都没改，
+                    // 配置也会被原样写一遍。而 `File.Replace` 会把旧文件挪去 `.bak`，
+                    // 于是 `.bak` 被刷成「和主文件逐字节相同」的副本 ——
+                    // 上一份**真正不同**的配置就这样被一个空操作挤掉了。
+                    //
+                    // 这直接摧毁了 `.bak` 的恢复价值：主文件损坏时，
+                    // 备份里躺着的正是那份损坏内容的前一代（也就是同样的坏内容）。
+                    //
+                    // 所以这里先比一次字节：相同就直接返回成功。
+                    // 对调用方语义完全不变（配置已经是目标状态），
+                    // 但不再产生无意义的写入、不再轮替掉有效备份、也不再刷 mtime。
+                    if (File.Exists(configPath) && ContentEquals(configPath, content))
+                    {
+                        return true;
+                    }
 
                     JsonConfig.WriteFile(tempPath, content, allowedRoot);
 
@@ -312,7 +560,7 @@ namespace Auto7z_WPF.Services
                         //
                         // 传 .bak 之后，Windows 会把旧文件原子改名成 .bak；
                         // 这样即使新内容有问题，用户与支持人员手上还有上一份。
-                        File.Replace(tempPath, configPath, configPath + ".bak", true);
+                        File.Replace(tempPath, configPath, configPath + BackupSuffix, true);
                     }
                     else
                     {

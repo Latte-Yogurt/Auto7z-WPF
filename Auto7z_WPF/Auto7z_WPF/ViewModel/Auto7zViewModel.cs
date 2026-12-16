@@ -110,12 +110,19 @@ namespace Auto7z_WPF
             // 而「数据目录在哪」只有一个答案。旧版本留下的 IsPortable 键既不读也不写，忽略即可。
             AppPaths.IsPortable = AppPaths.DetectPortableFromDisk();
 
-            AppPaths.EnsureDataDirectory();
+            bool dataDirReady = AppPaths.EnsureDataDirectory();
 
             _configService = new ConfigService();
             _sevenZipService = new SevenZipService();
             _messageService = new MessageService();
             _logService = new LogService();
+            if (!dataDirReady)
+            {
+                _logService.WriteLog(
+                    "数据目录创建失败（可能只读、被占用或磁盘已满）：本次运行将无法持久化配置与日志，"
+                    + "设置改动可能丢失；数据目录：" + AppPaths.DataDirectory,
+                    LogService.ErrorLevel.Warning);
+            }
             _languageService = new LanguageService();
             _languageService.LanguageChanged += (s, e) => OnLanguageChanged();
 
@@ -328,13 +335,42 @@ namespace Auto7z_WPF
                         "已切到普通模式，但 {0} 里还有其它文件，未删除；下次启动仍会被判为便携模式",
                         portableRootNotEmpty),
                     LogService.ErrorLevel.Warning);
+
+                // **这次切换不能报成功。**（D2-203）
+                //
+                // 便携判定只看 `.config` 目录在不在（`AppPaths.DetectPortableFromDisk`）。
+                // 它还在，就意味着：
+                //   · 本进程已把 `AppPaths.IsPortable` 置为 false，此后写 `%LOCALAPPDATA%`；
+                //   · 而**下次启动**会重新判成便携，去读那棵**已经被搬空**的
+                //     `.config\Auto7z` —— `ConfigService` 找不到配置 → `CreateDefaultConfig`
+                //     → **用户设置被静默重置**（真数据其实躺在 `%LOCALAPPDATA%`，
+                //     但程序永远不去那里找）。
+        #endregion
+        #region 便携模式切换（续）
+                //
+                // 早先只写一条 Warning 然后 `return true`，界面显示「已切到普通模式」——
+                // 用户看到成功，重启后设置全没了，且界面上没有任何提示。
+                //
+                // 按「未完成」上报：调用方（`IsPortable` setter → `CheckBox_Portable_CheckedChanged`）
+                // 会把复选框翻回去，界面与磁盘状态一致，用户知道这次没切成。
+                // 真正的数据搬迁本身是成功的（数据已在 `%LOCALAPPDATA%`），
+                // 失败的只是「清掉 `.config`」这一步 —— 因此**不能**把它报成
+                // 「搬迁失败」那种会触发回滚的失败。
+                ReportError(
+                    EnumText.GetErrorText("Err_PortableRootNotEmpty",
+                        "数据已搬到普通模式，但 {0} 里还有其它文件、无法删除；"
+                        + "下次启动仍会被判为便携模式。请手动移走该目录里的其它文件后重试。",
+                        portableRootNotEmpty));
+                return false;
             }
 
 #if DEBUG
             if (SkipShellMenuSync) return true;
 #endif
-            if (portable) ShellRegistrationService.UnregisterWithElevation();
-            else ShellRegistrationService.RegisterWithElevation();
+            bool shellSyncOk = portable
+                ? ShellRegistrationService.UnregisterWithElevation()
+                : ShellRegistrationService.RegisterWithElevation();
+            ReportShellSyncResult(portable, shellSyncOk);
 
             return true;
         }
@@ -736,9 +772,11 @@ namespace Auto7z_WPF
 
                 string payload = newLine ? text + Environment.NewLine : text;
                 byte[] bytes = encoding.GetBytes(payload);
-                Stream stdout = Console.OpenStandardOutput();
-                stdout.Write(bytes, 0, bytes.Length);
-                stdout.Flush();
+                using (Stream stdout = Console.OpenStandardOutput())
+                {
+                    stdout.Write(bytes, 0, bytes.Length);
+                    stdout.Flush();
+                }
             }
             catch
             {
@@ -1058,10 +1096,11 @@ namespace Auto7z_WPF
             {
                 _cancellation?.Dispose();
                 _cancellation = null;
-                IsBusy = false;
-                // 任务无论成功、失败还是取消，这里都要清掉进行中状态：
-                // 只有进程被强杀才会让 state=active 残留到下次启动。
+                // 与 RunTaskAsync 同因（D2-201）：收尾先于放行。
+                // 命令行入口没有排队，放行不会立刻起新任务，但顺序仍然应当一致 ——
+                // 两处若分叉，将来只改一边就会重新打开「收尾未完成即起新任务」的窗口。
                 TaskStateService.MarkTaskFinished();
+                IsBusy = false;
             }
         }
 
@@ -1210,6 +1249,31 @@ namespace Auto7z_WPF
         /// 所以只看「是不是带卷号的文件」—— 是卷号却没有可用的首卷，就是残缺的一套。
         /// 这种碎片既解不开，压起来也只是垃圾，单独报出来比静默压碎更清楚。
         /// </summary>
+        /// <summary>
+        /// 后缀是否恰好是 **3 位纯数字**（`.001` ~ `.999`）—— 7-Zip 分卷号的固定形态。
+        ///
+        /// 与 <see cref="SevenZipService.GetLogicalArchiveName"/> 的区别：
+        /// 那个只要求「至少 3 位、纯数字」（为了让 `x.7z.1000` 这类也能归一），
+        /// 而「是不是分卷」必须更严 —— 否则 `report.2024` 会被当成卷号（D2-223）。
+        /// </summary>
+        private static bool IsThreeDigitVolumeSuffix(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+
+            int dot = path.LastIndexOf('.');
+            if (dot <= 0 || dot == path.Length - 1) return false;
+
+            string suffix = path.Substring(dot + 1);
+            if (suffix.Length != 3) return false;
+
+            foreach (char ch in suffix)
+            {
+                if (ch < '0' || ch > '9') return false;
+            }
+
+            return true;
+        }
+
         private List<PendingFile> KeepWholeSplitSets(List<PendingFile> files)
         {
             var kept = new List<PendingFile>();
@@ -1224,15 +1288,33 @@ namespace Auto7z_WPF
                 }
 
                 string logical = SevenZipService.GetLogicalArchiveName(f.Path);
-                bool looksLikeVolume = !string.Equals(logical, f.Path, StringComparison.OrdinalIgnoreCase);
 
-                if (!looksLikeVolume || SevenZipService.IsSplitArchive(f.Path))
+                // **不是分卷就原样保留，不要因为「后缀是 3 位以上纯数字」就当卷号。**（D2-223）
+                //
+                // `GetLogicalArchiveName` 只要求后缀「至少三位、纯数字」，
+                // 因此 `report.2024` / `data.20251201` / `日志.2024` 这类**普通文件**
+                // 也会被判成卷号形式（`logical != f.Path`）。
+                //
+                // 而 7-Zip 的分卷号固定是 **3 位**（`.001` ~ `.999`）。
+                // 早先只看 `IsSplitArchive`（首卷在不在），于是 `report.2024` 因为
+                // `report.001` 不存在而被判成「残缺的一套」→ 记 Warning、
+                // **不加入 kept**，用户选中的普通文件被静默跳过不压缩。
+                //
+                // 这里先按「恰好 3 位纯数字」收窄卷号形态，非 3 位的一律保留。
+                // `IsSplitArchive` 仍然保留 —— 它负责「3 位卷号但首卷不在」的残缺判定。
+                bool isThreeDigitVolume = IsThreeDigitVolumeSuffix(f.Path);
+
+                if (!isThreeDigitVolume || SevenZipService.IsSplitArchive(f.Path))
                 {
                     kept.Add(f);
                     continue;
                 }
 
-                // 是卷号形式，但首卷不在：残缺的一套，整遍只报一次。
+                // 是 3 位卷号且首卷不在：残缺的一套，整遍只报一次。
+                // `logical` 仍用 `GetLogicalArchiveName` 的结果，它对 3 位后缀同样成立。
+
+                // 跳过输入也是整批未完全成功，不能被后续正常压缩覆盖。
+                LastTaskFailed = true;
                 if (warnedSets.Add(logical))
                 {
                     _logService.WriteLog(
@@ -1256,6 +1338,22 @@ namespace Auto7z_WPF
             {
                 if (CurrentToken.IsCancellationRequested) return;
 
+                // **与 StartExtractAll 同款：进入本项前刷新批次内失败标记。**（D2-205）
+                //
+                // `_batchHadFailureBeforeCurrentItem` 只在 `StartExtractAll` 里赋值过，
+                // 而本方法（自动模式的默认路径）与 `StartExtract` **从不刷新它**。
+                // `FinishExtract` 却无条件读它：
+                //
+                //     bool partialResult = partial || _batchHadFailureBeforeCurrentItem;
+                //
+                // 于是它读到的是**上一批任务残留的值**：前一个归档失败 → 后一个干净成功，
+                // `SetResult(doneText, Success)` 把红色结论覆盖成绿色，而 `LastTaskFailed`
+                // 仍为 true → **界面报「解压完成」而退出码是 1，脚本与界面对不上**。
+                //
+                // 这与 `StartExtractAll` 注释里描述并修掉的那条缺陷**完全同类**，
+                // 只是换了个入口；上一轮只修了那一条路径。
+                _batchHadFailureBeforeCurrentItem = LastTaskFailed;
+
                 // 按项直接解压：这里已经由 StartAutoDispatch 归过类，
                 // 不能再走 StartExtract 的「只取第一项」入口。
                 ExtractOne(report, f.Path);
@@ -1275,8 +1373,22 @@ namespace Auto7z_WPF
                 return;
             }
 
-            _messageService.ShowWarning(text, out string log);
-            _logService.WriteLog(log, LogService.ErrorLevel.Warning);
+            // **GUI 模式同样不能弹模态窗。**（D2-213）
+            //
+            // 本方法的两个调用点（`KeepWholeSplitSets` 的「分卷缺少首卷」与
+            // `StartExtractAll` 的「归档不存在」）**都在任务线程上**。
+            // `ShowWarning` → `ShowDialogAndWait` 会 `completed.Wait(5 分钟)`，
+            // 也就是把任务线程停在原地等用户点确定 —— 与 `RunCompressCommands`
+            // 上一轮已经去掉的模态框是同一类问题，只是那一次只改了压缩侧：
+            //
+            //   ① 自动化里没人点，整个任务永久挂起；
+            //   ② 用户切走窗口去做别的事，任务早就该结束，程序却还挂着一个等待框。
+            //
+            // 语义上也不该弹：这两条都是「跳过某几项」的警告，不是错误。
+            // 结果行会用黄字表达，日志里也记明细，再拦一个模态框属于重复打扰。
+            // 与 `RunCompressCommands` 的处理方式对齐：只写日志 + 结果行。
+            _logService.WriteLog(text, LogService.ErrorLevel.Warning);
+            SetResult(text, ResultSeverity.Warning);
         }
 
         #endregion
@@ -1286,6 +1398,7 @@ namespace Auto7z_WPF
         private void CompressEach(List<PendingFile> files, Action<ProgressInfo> report)
         {
             var original = _pendingBatch;
+            bool hadFailure = LastTaskFailed;
             try
             {
                 foreach (var f in files)
@@ -1293,11 +1406,21 @@ namespace Auto7z_WPF
                     if (CurrentToken.IsCancellationRequested) return;
 
                     _pendingBatch = new PendingFileBatch(new[] { f });
+                    LastTaskFailed = false;
                     StartCompress(report);
+                    hadFailure |= LastTaskFailed;
+                }
+
+                if (hadFailure)
+                {
+                    string partialText = EnumText.GetResourceText("Result_CompressDone", "压缩完成");
+                    SetResult(partialText, ResultSeverity.Warning);
+                    ReportTaskResult(false, partialText, partial: true);
                 }
             }
             finally
             {
+                LastTaskFailed |= hadFailure;
                 _pendingBatch = original;
             }
         }
@@ -1360,10 +1483,28 @@ namespace Auto7z_WPF
             {
                 _cancellation?.Dispose();
                 _cancellation = null;
+                // **收尾必须先于放行排队。**（D2-201）
+                //
+                // 早先的顺序是 `IsBusy = false` → `MarkTaskFinished()`。而 `IsBusy` 的
+                // setter 在置 false 后会同步触发 `TaskCompleted`，界面收到后立刻
+                // `Dispatcher.Invoke(TryStartQueueProcessing)` —— 排队的下一个任务
+                // **在这个 finally 块还没跑完时就起跑了**。
+                //
+                // 新任务的 `MarkTaskStarted` 于是撞上本进程**尚未清掉**的旧锁：
+                // `RecoverUnderLock` 看到锁里的 PID 与启动时间都与自己相同，判为
+                // 「进程仍活着」直接返回、不清锁；紧接着 `TryCreateLock` 用
+                // `FileMode.CreateNew` 撞上仍在的旧锁抛 `IOException` → 返回 false，
+                // 只写一条 Warning 就 return。
+                //
+                // 净效果：新任务**没有 job.lock、没有 .auto7z-owner、没有状态记录** ——
+                // 完全没有崩溃保护。它一旦崩溃，残片永远不会被清理（没人认领），
+                // 看门狗也因读不到锁而不作为。
+                //
+                // 调换顺序即可：先把进行中状态收敛干净，再放行下一个任务。
+                // 任务无论成功、失败还是取消都要清 —— 只有进程被强杀
+                // 才会让 state=active 残留到下次启动。
+                await System.Threading.Tasks.Task.Run(() => TaskStateService.MarkTaskFinished());
                 IsBusy = false;
-                // 任务无论成功、失败还是取消，这里都要清掉进行中状态：
-                // 只有进程被强杀才会让 state=active 残留到下次启动。
-                TaskStateService.MarkTaskFinished();
             }
         }
 
@@ -1495,6 +1636,24 @@ namespace Auto7z_WPF
         #region 压缩分发
         private void CompressFiles(List<PendingFile> files, Action<ProgressInfo> report)
         {
+            // 解压或前一阶段的失败不能污染压缩自己的 partial 判定；任务总失败状态仍需保留。
+            bool failureBeforeCompression = LastTaskFailed;
+            LastTaskFailed = false;
+            try
+            {
+                CompressFilesCore(files, report);
+            }
+            finally
+            {
+                bool compressionFailed = LastTaskFailed;
+                LastTaskFailed = failureBeforeCompression || compressionFailed;
+                if (failureBeforeCompression && !compressionFailed)
+                    SetResult(EnumText.GetFormattedText("Console_TaskPartial", "未完全成功：{0}", ResultText), ResultSeverity.Warning);
+            }
+        }
+
+        private void CompressFilesCore(List<PendingFile> files, Action<ProgressInfo> report)
+        {
             if (files == null || files.Count == 0)
             {
                 CompleteWithoutWork(report);
@@ -1603,6 +1762,19 @@ namespace Auto7z_WPF
 
         private void StartCompress(Action<ProgressInfo> report)
         {
+            try
+            {
+                StartCompressCore(report);
+            }
+            finally
+            {
+                // 单个输出目录就是一个持久化 job，不能等整批全部完成才释放锁。
+                TaskStateService.MarkTaskFinished();
+            }
+        }
+
+        private void StartCompressCore(Action<ProgressInfo> report)
+        {
             var batch = _pendingBatch;
             if (batch.IsEmpty)
             {
@@ -1628,14 +1800,13 @@ namespace Auto7z_WPF
             // 到了建目录那一步只剩临时路径，已经无从知道压的是什么，所以必须在这里取。
             TaskFolderContext folderContext = TaskFolderContext.ForCompress(BuildFolderSourceName(batch));
 
-            if (!_sevenZipService.TryPrepareCompressOutput(validatedOutputPath, batch.Files, folderContext, out string outputDirectory, out Exception pathError))
+            string taskArchiveFormat = Format == ArchiveFormat.Tar && Zstd ? "Tar+Zstd" : Format.ToString();
+            if (!_sevenZipService.TryPrepareCompressOutputForTask(validatedOutputPath, batch.Files, folderContext,
+                taskArchiveFormat, out string outputDirectory, out Exception pathError))
             {
                 FailWithError(pathError, report);
                 return;
             }
-
-            // 产物目录已就位，从这里开始真正写文件：记下目录供崩溃后清理残片。
-            TaskStateService.MarkTaskStarted(outputDirectory);
 
             string baseName = BuildArchiveBaseName(batch);
 
@@ -2000,9 +2171,8 @@ namespace Auto7z_WPF
             if (batch.Files.Count > 1)
             {
                 string pattern = EnumText.GetResourceText("Archive_MergedNamePattern", "{0} 等 {1} 个");
-                baseName = pattern
-                    .Replace("{0}", baseName)
-                    .Replace("{1}", batch.Files.Count.ToString(CultureInfo.InvariantCulture));
+                baseName = string.Format(CultureInfo.CurrentCulture, pattern,
+                    baseName, batch.Files.Count.ToString(CultureInfo.InvariantCulture));
             }
 
             return baseName;
@@ -2145,6 +2315,9 @@ namespace Auto7z_WPF
                 archive = batch.Files[0].Path;
             }
 
+            // 单发入口同样要刷新：否则它读到的是上一个任务残留的批次标记（D2-205）。
+            _batchHadFailureBeforeCurrentItem = LastTaskFailed;
+
             ExtractOne(report, archive);
         }
 
@@ -2154,6 +2327,18 @@ namespace Auto7z_WPF
         /// 解压单个归档。批量解压与单发解压共用这一段，避免两条路径悄悄分叉。
         /// </summary>
         private void ExtractOne(Action<ProgressInfo> report, string archive)
+        {
+            try
+            {
+                ExtractOneCore(report, archive);
+            }
+            finally
+            {
+                TaskStateService.MarkTaskFinished();
+            }
+        }
+
+        private void ExtractOneCore(Action<ProgressInfo> report, string archive)
         {
             // 与压缩侧同理：从任务受理到 7-Zip 吐出第一行进度之间有真实耗时的准备动作
             // （提取组件 → 校验归档 → 建目标目录）。不报这一句，界面与命令行在这段时间里
@@ -2175,18 +2360,18 @@ namespace Auto7z_WPF
             // 任务类型是解压。到建目录时只剩首卷路径，卷号会混进名字里。
             TaskFolderContext folderContext = TaskFolderContext.ForExtract(BuildArchiveSourceName(archive));
 
-            if (!_sevenZipService.TryPrepareExtractOutput(archive, folderContext, out string destinationDirectory, out Exception pathError))
+            ArchiveFormat inputArchiveFormat = DetectArchiveFormat(archive);
+            string inputFormat = DetectInputArchiveFormat(archive, inputArchiveFormat);
+            if (!_sevenZipService.TryPrepareExtractOutputForTask(archive, folderContext, inputFormat,
+                out string destinationDirectory, out Exception pathError))
             {
                 FailWithError(pathError, report);
                 return;
             }
 
-            // 目标目录已就位，从这里开始真正写文件：记下目录供崩溃后清理残片。
-            TaskStateService.MarkTaskStarted(destinationDirectory);
-
             var runtimeConfig = new AppConfig
             {
-                Format = DetectArchiveFormat(archive),
+                Format = inputArchiveFormat,
                 Password = UnzipPassword
             };
 
@@ -2564,7 +2749,8 @@ namespace Auto7z_WPF
             {
                 string line = Console.ReadLine();
                 if (line == null) return null;
-                return line.Trim();
+                // 密码首尾空格属于密码内容；ReadLine 已剥离换行符，无需 Trim。
+                return line;
             }
             catch
             {
@@ -2601,22 +2787,28 @@ namespace Auto7z_WPF
         #region tar 二次解压与格式判定
         private bool ExtractInnerTar(string destinationDirectory, string sourceArchive, Action<ProgressInfo> report)
         {
-            string innerTarName = Path.GetFileName(sourceArchive);
-            if (innerTarName.EndsWith(".zst", StringComparison.OrdinalIgnoreCase))
+            string innerTarName = Path.GetFileName(SevenZipService.GetLogicalArchiveName(sourceArchive));
+
+            // **长后缀与短后缀一起剥。**
+            //
+            // `SevenZipService.IsCompressedTar` 认 8 种写法：4 种长后缀（.tar.zst 等）
+            // 与 4 种短后缀（.tzst / .tgz / .tbz2 / .txz）。7-Zip 解压缩层产出的中间
+            // 文件一律是 `.tar`。早先这里只剥长后缀，短后缀按原名去找中间文件，
+            // 必然找不到 —— 于是这类归档一律报「未能解开内部的 tar」，失败路径还会
+            // 把刚解出的内容连同产物目录一起删掉。
+            if (innerTarName.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase)
+                || innerTarName.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase)
+                || innerTarName.EndsWith(".tar.bz2", StringComparison.OrdinalIgnoreCase)
+                || innerTarName.EndsWith(".tar.xz", StringComparison.OrdinalIgnoreCase))
             {
-                innerTarName = innerTarName.Substring(0, innerTarName.Length - 4);
+                innerTarName = innerTarName.Substring(0, innerTarName.LastIndexOf('.'));
             }
-            else if (innerTarName.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
+            else if (innerTarName.EndsWith(".tzst", StringComparison.OrdinalIgnoreCase)
+                || innerTarName.EndsWith(".tgz", StringComparison.OrdinalIgnoreCase)
+                || innerTarName.EndsWith(".tbz2", StringComparison.OrdinalIgnoreCase)
+                || innerTarName.EndsWith(".txz", StringComparison.OrdinalIgnoreCase))
             {
-                innerTarName = innerTarName.Substring(0, innerTarName.Length - 3);
-            }
-            else if (innerTarName.EndsWith(".bz2", StringComparison.OrdinalIgnoreCase))
-            {
-                innerTarName = innerTarName.Substring(0, innerTarName.Length - 4);
-            }
-            else if (innerTarName.EndsWith(".xz", StringComparison.OrdinalIgnoreCase))
-            {
-                innerTarName = innerTarName.Substring(0, innerTarName.Length - 3);
+                innerTarName = innerTarName.Substring(0, innerTarName.LastIndexOf('.')) + ".tar";
             }
 
             string innerTarPath = Path.Combine(destinationDirectory, innerTarName);
@@ -2654,6 +2846,21 @@ namespace Auto7z_WPF
             }
 
             return true;
+        }
+
+        private string DetectInputArchiveFormat(string archivePath, ArchiveFormat detectedFormat)
+        {
+            string logicalName = Path.GetFileName(SevenZipService.GetLogicalArchiveName(archivePath) ?? string.Empty)
+                .ToLowerInvariant();
+            string[] suffixes = { ".tar.zst", ".tar.gz", ".tar.bz2", ".tar.xz", ".tzst", ".tgz", ".tbz2", ".txz" };
+            string[] formats = { "Tar+Zstd", "Tar+Gzip", "Tar+Bzip2", "Tar+Xz", "Tar+Zstd", "Tar+Gzip", "Tar+Bzip2", "Tar+Xz" };
+
+            for (int i = 0; i < suffixes.Length; i++)
+            {
+                if (logicalName.EndsWith(suffixes[i], StringComparison.Ordinal)) return formats[i];
+            }
+
+            return detectedFormat.ToString();
         }
 
         private ArchiveFormat DetectArchiveFormat(string archivePath)
@@ -2891,6 +3098,18 @@ namespace Auto7z_WPF
 
         #endregion
         #region 辅助与收尾
+        // 写注册表的副作用必须留痕：UAC 取消或 dll 写失败时切换已成功，注册表旧项仍在。
+        private void ReportShellSyncResult(bool portable, bool shellSyncOk)
+        {
+            if (shellSyncOk) return;
+
+            _logService.WriteLog(
+                portable
+                    ? "已切到便携模式，但右键菜单自动注销失败；注册表里可能仍留有指向本程序安装目录的旧登记项"
+                    : "已切到普通模式，但右键菜单注册失败（可能取消过 UAC）；右键菜单在重启资源管理器前可能不可用",
+                LogService.ErrorLevel.Warning);
+        }
+
         private static string NormalizeInputPath(string path)
         {
             try
@@ -2918,28 +3137,12 @@ namespace Auto7z_WPF
             }
         }
 
-
-        public void LoadAboutWindowResource()
-        {
-            RefreshTitle();
-            RefreshCopyright();
-        }
-
         private void RefreshTitle()
         {
             string baseTitle = EnumText.GetResourceText("AboutTitle", "About Auto7z");
-            var version = Assembly.GetExecutingAssembly().GetName().Version;
-            string versionStr = version != null ? $"v{version.Major}.{version.Minor}.{version.Build}" : string.Empty;
-            FullTitle = $"{baseTitle} {versionStr}";
-        }
-
-        private void RefreshCopyright()
-        {
-            const int startYear = 2024;
-            int currentYear = DateTime.Now.Year;
-            string yearRange = currentYear == startYear ? startYear.ToString(CultureInfo.InvariantCulture) : $"{startYear}-{currentYear}";
-            string rightsText = EnumText.GetResourceText("CopyRightText", "All rights reserved.");
-            CopyRightText = $"Copyright © {yearRange} LatteYogurt, {rightsText}";
+            Version version = Assembly.GetExecutingAssembly().GetName().Version;
+            string versionText = version != null ? $"v{version.Major}.{version.Minor}.{version.Build}" : string.Empty;
+            FullTitle = $"{baseTitle} {versionText}";
         }
 
         public void ApplyLanguage()

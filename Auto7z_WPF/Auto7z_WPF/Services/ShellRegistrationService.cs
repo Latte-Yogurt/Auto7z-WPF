@@ -128,12 +128,22 @@ namespace Auto7z_WPF.Services
 
             try
             {
-                UnregisterNow(dllPath);
+                if (!UnregisterNow(dllPath))
+                {
+                    new LogService().WriteLog(
+                        "便携模式启动时自动注销右键菜单失败：注册表里可能仍留有指向本程序目录的旧登记项",
+                        LogService.ErrorLevel.Warning);
+                }
                 NotifyShellChanged();
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 // 清理失败不影响便携模式本身：程序照常可用，只是注册表可能留有一条旧记录。
+                // 但必须留痕 —— 早先这里静默吞掉，注册表残留没人知道。
+                new LogService().WriteLog(
+                    "便携模式启动时自动注销右键菜单异常：" + ex.Message
+                    + "；注册表里可能仍留有旧登记项",
+                    LogService.ErrorLevel.Warning);
             }
         }
 
@@ -195,7 +205,24 @@ namespace Auto7z_WPF.Services
             string dllPath = GetShellDllPath();
             if (dllPath == null) return;
 
-            Invoke(dllPath, SetLanguageName, language);
+            // **返回值必须检查。**（D2-101 / D2-211）
+            //
+            // 这是本类 6 个 `Invoke` 调用点里最后一个没被检查的 —— 其余 5 处
+            // （RegisterNow 的预注销与注册、WriteMainExePath、UnregisterNow 的
+            // 注销与清理主程序路径）上一轮都补上了返回值检查，只有这里漏了。
+            //
+            // `Invoke` 在 `LoadLibrary` 失败、`GetProcAddress` 失败、委托调用抛异常
+            // 三种情形下都返回 -1。漏检的后果是：界面语言**已经切换**
+            // （`ApplyLanguage` 先调 `SwitchLanguage` 再调本方法），而
+            // `DllSetLanguage` 写 HKCU 失败 → 右键菜单仍按**旧语言**取字符串资源 ——
+            // **界面与右键菜单语言不一致，且日志里一个字都没有**。
+            if (Invoke(dllPath, SetLanguageName, language) != 0)
+            {
+                new LogService().WriteLog(
+                    "右键菜单语言写入注册表失败（DllSetLanguage 返回非 0）；"
+                    + "界面语言已切换，但右键菜单仍显示旧语言",
+                    LogService.ErrorLevel.Warning);
+            }
         }
 
         #endregion
@@ -206,19 +233,34 @@ namespace Auto7z_WPF.Services
         {
             // 先注销一遍：旧版本可能残留着指向别处路径的 CLSID 与 Approved 项，
             // 直接覆盖只会让没人引用的旧键一直留着。
-            Invoke(dllPath, UnregisterServerName);
+            // 预注销失败不阻断注册，但必须留痕 —— 否则残留的旧键没人知道。
+            if (Invoke(dllPath, UnregisterServerName) != 0)
+            {
+                new LogService().WriteLog(
+                    "注册前预注销未成功，旧 CLSID/Approved 项可能残留；继续注册",
+                    LogService.ErrorLevel.Warning);
+            }
             // 返回值必须检查：DllRegisterServer 逐项写注册表，任何一项被拒都返回失败但不抛异常，
             // 漏检就会把「一条都没写进去」当成注册成功。
             if (Invoke(dllPath, RegisterServerName) != 0) return false;
 
-            WriteMainExePath(dllPath);
+            if (!WriteMainExePath(dllPath))
+            {
+                // 主程序路径写不进去时外壳扩展只能退回「dll 同目录」猜测；
+                // 注册仍算成功（菜单可用），但程序被改名/挪位后菜单可能启动失败。
+                new LogService().WriteLog(
+                    "右键菜单已注册，但主程序路径登记失败（DllSetMainExePath 返回非 0）；"
+                    + "外壳扩展将退回按 dll 同目录查找主程序",
+                    LogService.ErrorLevel.Warning);
+            }
             return true;
         }
 
-        private static void WriteMainExePath(string dllPath)
+        private static bool WriteMainExePath(string dllPath)
         {
             string exePath = GetMainExePath();
-            if (exePath != null) Invoke(dllPath, SetMainExePathName, exePath);
+            if (exePath == null) return true;
+            return Invoke(dllPath, SetMainExePathName, exePath) == 0;
         }
 
         private static bool UnregisterNow(string dllPath)
@@ -226,7 +268,13 @@ namespace Auto7z_WPF.Services
             // 注销必须检查 DllUnregisterServer 的返回值：它逐项删除注册表，任何一项删不掉
             // 都会返回失败（SELFREG_E_CLASS），漏检就会把「没注销干净」当成注销成功。
             if (Invoke(dllPath, UnregisterServerName) != 0) return false;
-            Invoke(dllPath, RemoveMainExePathName);
+            if (Invoke(dllPath, RemoveMainExePathName) != 0)
+            {
+                new LogService().WriteLog(
+                    "右键菜单已注销，但清理主程序路径登记失败（DllRemoveMainExePath 返回非 0）；"
+                    + "注册表里可能仍留有 MainExePath",
+                    LogService.ErrorLevel.Warning);
+            }
             return true;
         }
         #endregion
@@ -371,24 +419,40 @@ namespace Auto7z_WPF.Services
 
         private static string ResolveConsoleLanguage()
         {
+            // 主配置与 `.bak` 都试：主配置损坏时控制台仍应沿用上一次生效的语言，
+            // 而不是一律退回系统语言。这与 ConfigService 读侧「解析失败回退备份」的
+            // 口径一致（见 ConfigService.BackupPath 的注释）。
+            string language = TryReadLanguageFromFile(AppPaths.ConfigFilePath);
+            if (LanguageService.IsSupported(language)) return language;
+
+            language = TryReadLanguageFromFile(AppPaths.ConfigFilePath + ".bak");
+            if (LanguageService.IsSupported(language)) return language;
+
+            return LanguageService.ResolveSystemLanguage();
+        }
+
+        /// <summary>
+        /// 从指定的配置文件里读出 <c>Language</c> 键；文件不存在、读不出或格式不对时返回 null。
+        ///
+        /// 控制台模式下没有 Application 对象，不能走 ConfigService 那套（它会触发日志与语言服务），
+        /// 这里只把文件读出来取一个键。
+        /// </summary>
+        /// <param name="path">配置文件路径（主配置或 .bak 备份）。</param>
+        /// <returns>语言代码；取不到时返回 null。</returns>
+        private static string TryReadLanguageFromFile(string path)
+        {
             try
             {
-                string path = AppPaths.ConfigFilePath;
-                if (File.Exists(path))
-                {
-                    // 控制台模式下没有 Application 对象，不能走 ConfigService 那套（它会触发日志与语言服务），
-                    // 这里只把文件读出来取一个键。
-                    var values = JsonConfig.Parse(File.ReadAllText(path, new System.Text.UTF8Encoding(false)));
-                    string language = values != null && values.TryGetValue("Language", out string raw) ? raw.Trim() : null;
-                    if (LanguageService.IsSupported(language)) return language;
-                }
+                if (!File.Exists(path)) return null;
+
+                var values = JsonConfig.Parse(File.ReadAllText(path, new System.Text.UTF8Encoding(false)));
+                return values != null && values.TryGetValue("Language", out string raw) ? LanguageService.Normalize(raw) : null;
             }
             catch
             {
-                // 配置损坏时退回系统语言
+                // 配置损坏时返回 null，由调用方继续尝试备份或退回系统语言。
+                return null;
             }
-
-            return LanguageService.ResolveSystemLanguage();
         }
         #endregion
 

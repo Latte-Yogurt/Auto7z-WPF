@@ -108,6 +108,28 @@ using System.Windows;
 //   外观未变：XAML 只加了导航元数据（TabIndex / Focusable），
 //   没有改任何尺寸、颜色、模板或布局。按惯例进位到修订号。
 //   内容见 Auto7z_ReleaseFix.md。
-[assembly: AssemblyVersion("2.5.7.0")]
-[assembly: AssemblyFileVersion("2.5.7.0")]
+//
+// 2.5.7 → 2.5.8：配置与任务状态的 `.bak` 备份真正可用。无界面变化、无数据格式变化。
+//   ① **`.bak` 写了却没人读。** File.Replace 每次都忠实产出备份，而配置损坏时的
+//      恢复路径是「把坏文件改名留证 + 重建默认值」—— 备份就躺在坏文件旁边，
+//      完整、却从来不被使用。现在解析失败时先回退 .bak 并回滚覆盖主文件，
+//      重建默认值退到最后一步。与 TaskStateService.LoadState 早已具备的两级回退对齐。
+//   ② **空操作保存摧毁了上一份好备份。** 开着自动保存关窗口时，即使什么都没改
+//      也会原样重写一遍配置；而 File.Replace 会把旧文件挪进 .bak，于是这次空操作
+//      把「和主文件逐字节相同」的副本塞进 .bak，挤掉了上一份**真正不同**的配置 ——
+//      那恰恰是回滚需要的那一代。现在保存前先比字节，相同就直接返回成功。
+//      TaskStateService 同修：ClearJob() 每次启动都重写一份内容相同的「空」状态。
+//   ③ **回滚绝不能轮替 .bak。** 恢复路径刻意不走 SaveDocument —— 那条路径给
+//      File.Replace 传了备份参数，会把**当前这份坏的**主文件挪进 .bak，
+//      把唯一一份好备份顶掉。回滚改用 File.Replace(temp, config, null)，
+//      同样是原子替换，但 .bak 作为上一代原样保留。
+//   ④ **损坏证据曾被恢复动作本身覆盖。** 原 PreserveBrokenConfig 只在重建路径调用；
+//      加入回滚后，恢复成功那条路径会直接覆盖坏文件，**真正损坏的原始字节就此消失**，
+//      而 .bak 只保存它之前的那一代。现在两条路径都先留证，并改用 File.Copy
+//      而不是 File.Move，让主文件全程在位 —— 恢复途中崩溃也不会出现
+//      「既没有配置、也没有证据」的局面。
+//   新增套件 configbak_test.py（32 项），run_all_tests.py 从 20 个套件变为 21 个。
+//   内容见 Auto7z_ReleaseFix.md。
+[assembly: AssemblyVersion("2.5.8.0")]
+[assembly: AssemblyFileVersion("2.5.8.0")]
 [assembly: Guid("F5D3B688-37B2-4259-B9CE-C8B4B0E2E8CD")]

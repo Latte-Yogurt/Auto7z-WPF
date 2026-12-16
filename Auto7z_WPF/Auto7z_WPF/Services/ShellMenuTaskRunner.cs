@@ -12,6 +12,7 @@ namespace Auto7z_WPF.Services
     public class ShellMenuTaskRunner
     {
         private readonly Auto7zViewModel _viewModel;
+        public bool Failed { get; private set; }
 
         public ShellMenuTaskRunner(Auto7zViewModel viewModel)
         {
@@ -30,6 +31,7 @@ namespace Auto7z_WPF.Services
 
             _viewModel.SetPendingFiles(paths);
             _viewModel.CurrentRunMode = RunMode.ShellMenu;
+            if (!_viewModel.HasPendingFiles) return;
 
             // 从菜单点进来期望「点了就走」，只开进度窗口；完整主窗口会连带加载目录树等初始状态，既慢又突兀。
             var progress = new ProcessWindow();
@@ -108,6 +110,7 @@ namespace Auto7z_WPF.Services
 
             if (outcome.Failure != null)
             {
+                Failed = true;
                 new LogService().WriteLog(
                     EnumText.GetErrorText("Log_TaskException", "任务执行异常：{0}", outcome.Failure.Message),
                     LogService.ErrorLevel.Error);

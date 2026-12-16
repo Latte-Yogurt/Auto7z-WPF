@@ -96,8 +96,11 @@ namespace Auto7z_WPF.Services
 
                 if (File.Exists(path))
                 {
-                    // 目标是只读时 File.Replace 会失败，先去掉只读位再替换。
-                    File.SetAttributes(tempPath, File.GetAttributes(path));
+                    // 目标是只读时 File.Replace 会失败：把只读位从继承属性里去掉再设置。
+                    // 早先只去掉了「目标」的只读位，再基于含只读位的属性设给 tempPath ——
+                    // File.Replace 对只读目标仍会失败，校验清单写不出来。
+                    FileAttributes targetAttributes = File.GetAttributes(path) & ~FileAttributes.ReadOnly;
+                    File.SetAttributes(tempPath, targetAttributes);
                     File.Replace(tempPath, path, null);
                 }
                 else

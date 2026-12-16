@@ -158,10 +158,22 @@ namespace Auto7z_WPF.Services
 
             if (string.IsNullOrWhiteSpace(value)) return null;
 
+            // **必须先判原始值是否绝对路径，再规范化。**（D2-209）
+            //
+            // 早先先 `Path.GetFullPath` 再 `IsPathRooted` —— 而 `GetFullPath` 对
+            // 相对路径会按**当前工作目录**展开，返回值必然是绝对路径，
+            // 于是 `IsPathRooted` **恒为 true**，这道守卫等于不存在。
+            //
+            // 后果：`AUTO7Z_DATA_ROOT=..\evil` 会被解析成 `C:\parent\evil` 并被接受，
+            // 而本方法注释承诺的「只认绝对路径：相对路径的含义取决于当前工作目录，
+            // 而工作目录可能在程序运行期间被改掉」完全没有被实现。
+            //
+            // 先对**原始值**判一次，语义才与注释一致。
+            if (!Path.IsPathRooted(value.Trim())) return null;
+
             try
             {
-                string full = Path.GetFullPath(value.Trim());
-                return Path.IsPathRooted(full) ? full : null;
+                return Path.GetFullPath(value.Trim());
             }
             catch
             {

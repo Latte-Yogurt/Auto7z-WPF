@@ -113,6 +113,8 @@
     <sys:String x:Key="Log_BusyIgnore">A task is already running, ignoring the {0} incoming item(s)</sys:String>
     <sys:String x:Key="Log_ReceivedItems">Received {0} item(s): {1}</sys:String>
     <sys:String x:Key="Log_UnknownFormat">Unrecognized archive format in the config, using 7z: {0}</sys:String>
+  <sys:String x:Key="Log_ConfigRecoveredFromBackup">The main config file was corrupt and has been rolled back from the .bak backup; the damaged original is preserved as {0}.</sys:String>
+  <sys:String x:Key="Log_ConfigRollbackFailed">The main config file was corrupt and the .bak backup was usable, but writing the rollback failed; this session runs from the .bak contents in memory, and the damaged original is preserved as {0}.</sys:String>
     <sys:String x:Key="Log_VolumeInvalid">Invalid split size ({0}), continuing without splitting</sys:String>
     <sys:String x:Key="Log_VolumeSplitDisabled">Split size is 0, so this archive is not split — 0 is the valid value for "splitting disabled", not an error</sys:String>
     <sys:String x:Key="Log_DialogConfirmed">Prompt: the user chose Yes</sys:String>
@@ -123,6 +125,7 @@
     <sys:String x:Key="Log_ChecksumManifestStaleKept">No file could be hashed, and the previous manifest could not be confirmed as removed (it may still be there). It may not describe these files — please check it manually: {0}</sys:String>
     <sys:String x:Key="Log_ChecksumChangedDuringRead">{0} file(s) in the manifest were modified while being hashed, so their digests may no longer match what is on disk: {1}</sys:String>
     <sys:String x:Key="Log_ChecksumCancelledArchived">Checksum calculation was cancelled; the archive itself is intact and was kept, but no manifest was written: {0}</sys:String>
+    <sys:String x:Key="Err_TaskProtectionUnavailable">Task recovery protection could not be established. Processing stopped. Check the issue log and resolve the pending task or data-folder access problem first.</sys:String>
     <sys:String x:Key="Err_NoCompressInput">Nothing to compress</sys:String>
     <sys:String x:Key="Err_UnknownOutputDir">Cannot determine the output directory</sys:String>
     <sys:String x:Key="Err_OutputDirNotFound">Output directory does not exist: {0}</sys:String>
@@ -196,4 +199,5 @@
     <sys:String x:Key="FolderTag_Compress">compressed</sys:String>
     <sys:String x:Key="Warn_WatchdogMissing">The crash-protection component (watchdog) was not found. If the program is force-killed, leftover fragments will not be cleaned up automatically; they are only removed the next time you start this program. Make sure the program folder is complete (it should contain Auto7zWatchdog.exe).</sys:String>
     <sys:String x:Key="FolderTag_Extract">extracted</sys:String>
+    <sys:String x:Key="Err_PortableRootNotEmpty">The portable directory still contains other files {0}</sys:String>
 </ResourceDictionary>

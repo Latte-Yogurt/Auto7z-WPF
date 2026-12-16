@@ -144,13 +144,39 @@ namespace Auto7z_WPF.Services
         public bool HasWarning => ExitCode == 1;
 
         // 密码提示可能落在 stdout 也可能落在 stderr，两路都要查。
+        //
+        // **英文与中文都要认。**（D2-224）
+        //
+        // 这两条早先只匹配英文（`Enter password` / `Wrong password`）。
+        // 而同文件的 `IsAccessFailure` 明确列了「拒绝访问」「另一个程序正在使用此文件」
+        // 等中文标记 —— 说明作者已知 7-Zip 的输出会随系统语言本地化。
+        //
+        // 后果：中文环境下 `RunExtractWithPasswordRetry` 靠这两个属性决定
+        // 要不要进 `AskPasswordAndRetry`；匹配不上就直落 `CleanupUnfinished` +
+        #endregion
+        #region 命令结果模型（续）
+        // `FailFromCommand` —— **加密包在中文系统上永远不会被询问密码**，
+        // 用户只看到「解压失败」，且已经被清理掉了。
+        //
+        // `-sccUTF-8` 只固定**输出字符集**，不改消息语言，因此本地化确实会发生。
+        // 措辞取自 7-Zip ZS 的简体中文资源（与 `IsAccessFailure` 用的同一套）。
         public bool RequiresPassword =>
-            StandardOutput.IndexOf("Enter password", StringComparison.OrdinalIgnoreCase) >= 0
-            || StandardError.IndexOf("Enter password", StringComparison.OrdinalIgnoreCase) >= 0;
+            ContainsAny("Enter password", "输入密码", "请输入密码");
 
         public bool IsWrongPassword =>
-            StandardOutput.IndexOf("Wrong password", StringComparison.OrdinalIgnoreCase) >= 0
-            || StandardError.IndexOf("Wrong password", StringComparison.OrdinalIgnoreCase) >= 0;
+            ContainsAny("Wrong password", "密码错误", "错误的密码");
+
+        /// <summary>两路输出里是否出现过任一标记（忽略大小写）。</summary>
+        private bool ContainsAny(params string[] markers)
+        {
+            foreach (string marker in markers)
+            {
+                if (StandardOutput.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                if (StandardError.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+
+            return false;
+        }
 
     #endregion
     #region 失败详情提取
@@ -307,7 +333,9 @@ namespace Auto7z_WPF.Services
                 }
             }
 
-            var deadline = Environment.TickCount + KillWaitBudgetMs;
+            // 用单调时钟（Stopwatch）而不是 Environment.TickCount：后者约 49.7 天回绕，
+            // 一旦回绕 remaining 恒为 0，WaitForExit(0) 立即返回，所有进程都会被记成 survivors。
+            var killWatch = Stopwatch.StartNew();
             var survivors = new List<int>();
 
             foreach (var p in snapshot)
@@ -315,7 +343,7 @@ namespace Auto7z_WPF.Services
                 if (p == null) continue;
                 try
                 {
-                    int remaining = deadline - Environment.TickCount;
+                    int remaining = KillWaitBudgetMs - (int)killWatch.ElapsedMilliseconds;
                     if (remaining < 0) remaining = 0;
 
                     // HasExited 为 true 时不进 WaitForExit，避免无谓等待。
@@ -467,7 +495,19 @@ namespace Auto7z_WPF.Services
             }
 
             // 不直接写目标文件：中途崩溃会留下半截的 7z.exe，下次既跑不起来又会被判为已存在。
-            string tempPath = outputPath + ".tmp";
+            //
+            // **临时名必须唯一。**（D2-214）
+            //
+            // 早先固定用 `outputPath + ".tmp"`，两个进程并发释放组件时会互相破坏：
+            // 第二个进程的 `new FileStream(tempPath, FileMode.Create, …)` 会**截断**
+            // 第一个进程正在写的那个文件；若第一个进程此时刚好写完并 `File.Replace`，
+            // 换上去的就可能是一个被截断的半截组件。
+            //
+            // 同项目另外两处写盘点早已解决过同一个问题：
+            // `ConfigService` 用 `PID + Interlocked.Increment`，
+            // `DataDirectoryMover.BuildUniqueTempPath` 用 GUID。
+            // 这里跟随后者（GUID）—— 组件释放是低频动作，名字长度无关紧要。
+            string tempPath = outputPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             using (Stream stream = resourceStream)
             using (FileStream fileStream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
             {
@@ -1051,7 +1091,18 @@ namespace Auto7z_WPF.Services
             if (string.IsNullOrWhiteSpace(archivePath)) return false;
 
             // 长后缀与短后缀是同一种格式的两种写法，两套都要认。
-            string name = Path.GetFileName(archivePath).ToLowerInvariant();
+            //
+            // **先归一到逻辑名再比后缀。**（D2-204）
+            //
+            // 分卷形态的压缩 tar（`x.tar.zst.001`、`.tgz.001`）送进来的是**首卷路径**，
+            // 后缀是 `.001` —— 与下面 8 个后缀一个都不匹配，判为「不是压缩 tar」。
+            // 于是 `FinishExtract` 的 `ExtractInnerTar` 根本不执行，流程直落
+            // 「解压完成」：目录里只剩一个 `x.tar`，界面却显示成功，日志里一个字都没有。
+            //
+            // `GetLogicalArchiveName` 只剥「至少三位、纯数字」的后缀，`x.tar.zst.001`
+            // → `x.tar.zst`，判定恢复正确；非分卷名（`x.tzst` / `x.tar.zst`）的
+            // 后缀不是纯数字，原样返回，不会引入误判。
+            string name = Path.GetFileName(GetLogicalArchiveName(archivePath)).ToLowerInvariant();
             return name.EndsWith(".tar.zst", StringComparison.Ordinal)
                 || name.EndsWith(".tar.gz", StringComparison.Ordinal)
                 || name.EndsWith(".tar.bz2", StringComparison.Ordinal)
@@ -1623,6 +1674,26 @@ namespace Auto7z_WPF.Services
         public bool TryPrepareCompressOutput(string outputPath, IReadOnlyList<PendingFile> items,
             TaskFolderContext? folderContext, out string outputDirectory, out Exception error)
         {
+            return TryPrepareCompressOutputCore(outputPath, items, folderContext, false,
+                string.Empty, "Compress", out outputDirectory, out error);
+        }
+
+        /// <summary>
+        /// 为真实压缩任务准备目录：先登记任务状态和 owner 标记，再允许创建/返回目录。
+        /// 登记失败会返回 false，调用方不得启动 7-Zip。
+        /// </summary>
+        public bool TryPrepareCompressOutputForTask(string outputPath, IReadOnlyList<PendingFile> items,
+            TaskFolderContext? folderContext, string archiveFormat,
+            out string outputDirectory, out Exception error)
+        {
+            return TryPrepareCompressOutputCore(outputPath, items, folderContext, true,
+                archiveFormat, "Compress", out outputDirectory, out error);
+        }
+
+        private bool TryPrepareCompressOutputCore(string outputPath, IReadOnlyList<PendingFile> items,
+            TaskFolderContext? folderContext, bool registerTask, string archiveFormat, string operation,
+            out string outputDirectory, out Exception error)
+        {
             error = null;
             outputDirectory = null;
 
@@ -1712,9 +1783,15 @@ namespace Auto7z_WPF.Services
                 ?? TaskFolderContext.ForCompress(TryGetPerItemBaseName(firstItem?.Path));
 
             string safeFolder = Path.Combine(candidate, FileSystemHelper.GenerateTaskFolderName(context));
+            if (registerTask && !TaskStateService.TryMarkTaskStartedWithFormat(safeFolder, archiveFormat, operation))
+            {
+                error = new IOException(EnumText.GetErrorText("Err_TaskProtectionUnavailable",
+                    "无法建立任务崩溃保护，处理已停止。请查看问题日志，并先解决未完成任务或数据目录访问问题。"));
+                return false;
+            }
             try
             {
-                Directory.CreateDirectory(safeFolder);
+                if (!registerTask) Directory.CreateDirectory(safeFolder);
             }
             catch (Exception ex)
             {
@@ -1772,6 +1849,20 @@ namespace Auto7z_WPF.Services
         public bool TryPrepareExtractOutput(string archivePath, TaskFolderContext? folderContext,
             out string destinationDirectory, out Exception error)
         {
+            return TryPrepareExtractOutputCore(archivePath, folderContext, false, string.Empty,
+                out destinationDirectory, out error);
+        }
+
+        public bool TryPrepareExtractOutputForTask(string archivePath, TaskFolderContext? folderContext,
+            string archiveFormat, out string destinationDirectory, out Exception error)
+        {
+            return TryPrepareExtractOutputCore(archivePath, folderContext, true, archiveFormat,
+                out destinationDirectory, out error);
+        }
+
+        private bool TryPrepareExtractOutputCore(string archivePath, TaskFolderContext? folderContext,
+            bool registerTask, string archiveFormat, out string destinationDirectory, out Exception error)
+        {
             error = null;
             destinationDirectory = null;
 
@@ -1805,9 +1896,15 @@ namespace Auto7z_WPF.Services
                 ?? TaskFolderContext.ForExtract(TryGetPerItemBaseName(archivePath));
 
             string safeFolder = Path.Combine(parent, FileSystemHelper.GenerateTaskFolderName(context));
+            if (registerTask && !TaskStateService.TryMarkTaskStartedWithFormat(safeFolder, archiveFormat, "Extract"))
+            {
+                error = new IOException(EnumText.GetErrorText("Err_TaskProtectionUnavailable",
+                    "无法建立任务崩溃保护，处理已停止。请查看问题日志，并先解决未完成任务或数据目录访问问题。"));
+                return false;
+            }
             try
             {
-                Directory.CreateDirectory(safeFolder);
+                if (!registerTask) Directory.CreateDirectory(safeFolder);
             }
             catch (Exception ex)
             {

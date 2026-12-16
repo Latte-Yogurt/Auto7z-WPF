@@ -131,7 +131,6 @@ namespace Auto7z_WPF.Services
                 }
 
                 if (!TryLaunch(watchdogPath))
-                if (!TryLaunch(watchdogPath))
                 {
                     // 允许下一次任务再试：一次资源紧张导致的启动失败不该永久关闭保护。
                     lock (_syncRoot) { _started = false; }

@@ -1,6 +1,6 @@
 # Auto7z
 
-v2.5.7
+v2.5.8
 
 Windows 图形化压缩工具，基于 7-Zip ZS 内核（7-Zip 26.05 ZS v1.5.7 R1，x64）。
 
@@ -58,7 +58,7 @@ Auto7z.exe [选项] [文件或目录...]
 **不带任何参数**直接跑 `Auto7z.exe` 时只打印用法并以退出码 2 结束 —— 它是命令行入口，
 不会再拉起主窗口；图形入口是 `Auto7zGUI.exe`。
 
-把文件拖到 `Auto7zGUI.exe` 图标上，走的也是这条路。
+把文件拖到 `Auto7zGUI.exe` 图标上时，会进入资源管理器拖放流程：显示小型进度窗口并使用小对话框，不走上文所述的命令行控制台流程。
 
 ## 构建
 
@@ -395,8 +395,10 @@ end;
 它内部走 `Path.NormalizePath`，入参一超过 260 字符就直接抛 `PathTooLongException`。
 症状因此非常不对称 —— `7z.exe` 已经把包写出来了，但写校验清单前先算一次父目录就炸，
 用户看到「压缩完成」却拿不到 `.sha256`，日志里只有一行 WARNING。
-同一件事还发生在 `HasReparsePointAncestor` 里：取父目录抛异常 → 被当成「无法确认」
-→ 判为不安全 → 产物目录里的 `.auto7z-owner` 永远删不掉。
+同一件事也曾发生在 `HasReparsePointAncestor` 里：取父目录抛异常 → 被当成「无法确认」
+→ 判为不安全 → 产物目录里的 `.auto7z-owner` 永远删不掉。现在它同样改走
+`GetDirectoryNameLongPathSafe`，并且**取不到父目录时仍保持 fail-closed**（返回 true）——
+「查不清」绝不能被当成「没有重解析点」。
 
 `GetDirectoryNameLongPathSafe` 的绕法是给路径加 `\\?\` 前缀（UNC 用 `\\?\UNC\`）：
 带前缀的路径会被 `NormalizePath` **跳过规范化**，于是不再触发长度检查；取完再脱掉前缀。
@@ -722,7 +724,7 @@ U 盘拔掉之后资源管理器仍会去加载那个不存在的 dll，这是�
 
 ```powershell
 cd ..\testtools
-python run_all_tests.py       # 全量：构建 → 20 个顶层套件 → 统一清理（推荐）
+python run_all_tests.py       # 全量：构建 → 22 个顶层套件 → 统一清理（推荐）
 python run_regress.py         # 一键回归（59 项 / 355 条子断言）
 python run_system_test.py     # 一键系统测试（20 项）
 python run_bench.py           # 性能基准（不判失败）
@@ -732,7 +734,7 @@ python run_bench.py           # 性能基准（不判失败）
 一起构建，再串行跑完全部套件（互不抢单实例与配置），最后统一清理一次。
 几个崩溃相关的套件单独跑也行，但**跨套件必须串行** —— 它们共用同一把测试锁。
 
-上面 20 个是**顶层**套件。`crashrecover_test.py`、`ownership_check.py` 这类不在顶层清单里，
+上面 22 个是**顶层**套件。`crashrecover_test.py`、`ownership_check.py` 这类不在顶层清单里，
 而是由 `run_regress.py` 内部再调一层（它的检查器表共 30 个脚本、355 条子断言），
 所以它们同样属于全量范围，只是不单独占一个顶层条目。
 

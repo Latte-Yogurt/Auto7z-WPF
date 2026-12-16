@@ -397,17 +397,32 @@ namespace Auto7z_WPF.Services
 
                     foreach (string line2 in text.Split(PathSeparator))
                     {
-                        string trimmed = line2.Trim();
+                        // **路径不能 Trim。**（D2-226）
+                        //
+                        // 发送侧 `BuildPayload` 只用 `\n` 拼接，**不做任何 trim**；
+                        // 而这里早先对每一行都 `Trim()` —— 两边口径不一致。
+                        //
+                        // 后果：Windows 允许文件名**以空格开头**（Win32 只剥结尾空格），
+                        // 用户选中的 ` a.txt` 交接过去变成 `a.txt` → `StartTaskForFiles`
+                        // 的 `File.Exists` 判假 → 整批被判「路径均不存在」。
+                        // 而发送方此时已经收到 `AckOk` 并退出 ——
+                        // **用户选中的文件凭空消失，且没有任何一方报错**。
+                        //
+                        // 只去掉分隔符本身带来的**结尾** `\r`（`\r\n` 形态的残留），
+                        // 保留路径首尾的真实空格。
+                        string line = line2.TrimEnd('\r');
+                        if (line.Length == 0) continue;
 
                         // 头部可能带模式标记：认出来就取走，不当路径。
-                        if (trimmed.StartsWith(ModeMarker, StringComparison.OrdinalIgnoreCase))
+                        // 标记本身不含空格，按原样比较即可。
+                        if (line.StartsWith(ModeMarker, StringComparison.OrdinalIgnoreCase))
                         {
-                            string value = trimmed.Substring(ModeMarker.Length).Trim();
+                            string value = line.Substring(ModeMarker.Length).Trim();
                             if (value.Length > 0) mode = value;
                             continue;
                         }
 
-                        if (trimmed.Length > 0) paths.Add(trimmed);
+                        paths.Add(line);
                     }
 
                     if (paths.Count > 0)
@@ -424,6 +439,8 @@ namespace Auto7z_WPF.Services
                     {
                         // 解析出 0 个路径：不能报成功，否则这批文件没人处理。
                         WriteAck(pipe, AckFail);
+        #endregion
+        #region 命名管道监听循环（续）
                     }
                 }
                 catch (Exception)

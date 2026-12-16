@@ -546,7 +546,22 @@ namespace Auto7z_WPF.Services
                     default:
                         // 不认识的参数：不是产品生成的参数形态。
                         // 静默忽略会让参数拼错变成"看门狗在跑、但什么都不做"，更难排查。
-                        return ParseResult.NotForMe;
+                        //
+                        // **但已经见过 `--pid` 时不能返回 NotForMe。**（D2-219）
+                        //
+                        // `NotForMe` 的语义是「用户自己双击的」→ `Main` 会调
+                        // `RedirectToGui()` **弹主窗口**。而 `--pid` 只有产品会传
+                        // （注释写得很清楚：「人工启动不可能知道自己在哪个进程里」），
+                        // 所以「见过 --pid 又出现不认识的开关」= **产品侧多传了一个开关**
+                        // （将来新增开关、或参数拼错），绝不是用户双击。
+                        //
+                        // 那种情况下弹主窗口，正好发生在用户任务进行中 —— 正是
+                        // `Incomplete` 分支的注释明令禁止的事（「绝不能弹界面：
+                        // 那是在用户任务进行中凭空冒出一个主窗口」）。
+                        //
+                        // 因此这里按「带 --pid 但参数不全」处理：安静退场，
+                        // 缺陷由产品侧的 `WatchdogLauncher.TryLaunch` 记日志。
+                        return sawPidSwitch ? ParseResult.Incomplete : ParseResult.NotForMe;
                 }
             }
 
