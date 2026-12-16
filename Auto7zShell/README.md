@@ -232,9 +232,7 @@ HKCU\Software\Auto7z
 用 `ExtractIconExW` 先取 16 像素的小图标，取不到再取大图标缩到菜单尺寸（`HALFTONE` 平滑），
 最后画成位图交给菜单项。取不到就菜单项不带图标，不影响用。
 
-图标和位图都是**进程内只取一次、只画一次**（`LoadMainIcon` / `LoadMainMenuBitmap` 里的函数内静态变量）。
-`MIIM_BITMAP` 只保存句柄：既不复制位图，也不会在菜单销毁时释放它，每次弹菜单都新建一张
-等于在资源管理器进程里按次泄漏 GDI 句柄。
+图标和位图都是**每次组件处于空闲期时复用缓存**（`LoadMainIcon` / `LoadMainMenuBitmap` 使用文件级 `g_mainIconCache` / `g_mainMenuBitmapCache`）。当 `DllCanUnloadNow` 确认 COM 对象、锁和待交接任务都归零时，调用 `ReleaseCachedGdiObjects` 释放句柄；`DllMain` 不调用 GDI，以免在 loader lock 下执行不安全操作。
 
 注册表里没有 `MainExePath` 时，组件回退到「dll 同目录下的 `Auto7z.exe`」来找主程序。
 

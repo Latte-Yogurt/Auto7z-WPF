@@ -11,6 +11,7 @@
 // 除 wmain 外全部收进匿名命名空间，避免和 CRT 或系统头里的符号撞名。
 namespace
 {
+    bool g_outputFailed = false;
 // 四个路径全从 exe 自身位置推出来，工具在哪儿被调用都不影响结果。
     struct BuildContext
     {
@@ -38,32 +39,32 @@ namespace
         return result;
     }
 
-    void WriteLineTo(HANDLE handle, const std::wstring &text)
+    bool WriteLineTo(HANDLE handle, const std::wstring &text)
     {
         std::wstring line = text + L"\n";
 
         DWORD written = 0;
         if (handle != nullptr && handle != INVALID_HANDLE_VALUE &&
-            // 控制台支持宽字符就直接写 Unicode；被重定向到文件或管道时 WriteConsoleW 会失败，这时退回按代码页转换的字节流。
             WriteConsoleW(handle, line.c_str(), static_cast<DWORD>(line.size()), &written, nullptr))
         {
-            return;
+            return written == line.size();
         }
 
         std::string bytes = ToConsoleBytes(line);
         FILE *stream = (handle == GetStdHandle(STD_ERROR_HANDLE)) ? stderr : stdout;
-        fwrite(bytes.data(), 1, bytes.size(), stream);
-        fflush(stream);
+        bool wroteAll = fwrite(bytes.data(), 1, bytes.size(), stream) == bytes.size();
+        bool flushed = fflush(stream) == 0;
+        return wroteAll && flushed;
     }
 
     void PrintLine(const std::wstring &text = L"")
     {
-        WriteLineTo(GetStdHandle(STD_OUTPUT_HANDLE), text);
+        if (!WriteLineTo(GetStdHandle(STD_OUTPUT_HANDLE), text)) g_outputFailed = true;
     }
 
     void PrintErrorLine(const std::wstring &text)
     {
-        WriteLineTo(GetStdHandle(STD_ERROR_HANDLE), text);
+        if (!WriteLineTo(GetStdHandle(STD_ERROR_HANDLE), text)) g_outputFailed = true;
     }
 
     std::wstring JoinPath(const std::wstring &left, const wchar_t *right)
@@ -114,14 +115,15 @@ namespace
                GetLastError() == ERROR_ALREADY_EXISTS;
     }
 
-    void RemoveDirectoryContent(const std::wstring &path)
+    bool RemoveDirectoryContent(const std::wstring &path)
     {
         std::wstring pattern = JoinPath(path, L"*");
         WIN32_FIND_DATAW findData = {};
         HANDLE find = FindFirstFileW(pattern.c_str(), &findData);
         if (find == INVALID_HANDLE_VALUE)
-            return;
+            return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_NO_MORE_FILES;
 
+        bool success = true;
         do
         {
             if (wcscmp(findData.cFileName, L".") == 0 || wcscmp(findData.cFileName, L"..") == 0)
@@ -130,18 +132,46 @@ namespace
             std::wstring item = JoinPath(path, findData.cFileName);
             if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
             {
-                RemoveDirectoryContent(item);
-                RemoveDirectoryW(item.c_str());
+                if (findData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+                {
+                    if (!RemoveDirectoryW(item.c_str()))
+                    {
+                        PrintErrorLine(L"删不掉重解析点: " + item);
+                        success = false;
+                    }
+                    continue;
+                }
+                if (!RemoveDirectoryContent(item)) success = false;
+                if (!RemoveDirectoryW(item.c_str()))
+                {
+                    PrintErrorLine(L"删不掉目录: " + item);
+                    success = false;
+                }
             }
             else
             {
-                SetFileAttributesW(item.c_str(), FILE_ATTRIBUTE_NORMAL);
-                // 产物可能带只读属性，不先摘掉这个属性的清删会失败，--clean 就删不干净。
-                DeleteFileW(item.c_str());
+                if (!SetFileAttributesW(item.c_str(), FILE_ATTRIBUTE_NORMAL))
+                {
+                    PrintErrorLine(L"清除只读属性失败: " + item);
+                    success = false;
+                    continue;
+                }
+                if (!DeleteFileW(item.c_str()))
+                {
+                    PrintErrorLine(L"删不掉文件: " + item);
+                    success = false;
+                }
             }
         } while (FindNextFileW(find, &findData));
 
+        DWORD findError = GetLastError();
         FindClose(find);
+        if (findError != ERROR_NO_MORE_FILES)
+        {
+            PrintErrorLine(L"枚举产物目录失败: " + path);
+            success = false;
+        }
+        return success;
     }
 
     int RunCommand(const std::wstring &commandLine, const std::wstring &workingDir)
@@ -164,11 +194,17 @@ namespace
             return -1;
         }
 
-        WaitForSingleObject(process.hProcess, INFINITE);
+        DWORD waitResult = WaitForSingleObject(process.hProcess, INFINITE);
         DWORD exitCode = 0;
-        GetExitCodeProcess(process.hProcess, &exitCode);
+        BOOL gotExitCode = GetExitCodeProcess(process.hProcess, &exitCode);
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
+        if (waitResult != WAIT_OBJECT_0 || !gotExitCode)
+        {
+            // 拿不到子进程退出码时**不得**当作成功（那会把构建失败误报为成功）。
+            PrintErrorLine(L"无法取得子进程退出码，构建结果不可信");
+            return -1;
+        }
         return static_cast<int>(exitCode);
     }
 
@@ -241,8 +277,30 @@ int wmain(int argc, wchar_t **argv)
 {
     BuildContext context;
 
-    wchar_t exePath[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    // **不能用固定 MAX_PATH 缓冲。** 项目放在长路径下时 GetModuleFileNameW 会截断，
+    // 推出来的 projectDir 就是错的，随后只会报「找不到源码目录」。改为按需扩容。
+    std::wstring exePath;
+    {
+        DWORD capacity = MAX_PATH;
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            std::vector<wchar_t> buffer(capacity, L'\0');
+            DWORD length = GetModuleFileNameW(nullptr, &buffer[0], capacity);
+            if (length == 0) break;
+            if (length < capacity)
+            {
+                exePath.assign(&buffer[0], length);
+                break;
+            }
+            if (capacity > 0x10000) break;
+            capacity *= 2;
+        }
+    }
+    if (exePath.empty())
+    {
+        PrintErrorLine(L"无法确定构建工具自身路径");
+        return 1;
+    }
     context.projectDir = DirectoryOf(exePath);
     context.srcDir = JoinPath(context.projectDir, L"src");
     context.outDir = JoinPath(context.projectDir, L"build");
@@ -291,8 +349,43 @@ int wmain(int argc, wchar_t **argv)
 
     if (context.clean && DirectoryExists(context.outDir))
     {
+        // 产物目录只应是 <projectDir>\build。多一道校验：exe 被单独拷到别处、
+        // 旁边恰好有同名 build 目录时，不替别人清目录（递归删除必须有根边界）。
+        //
+        // **校验必须基于「实测的磁盘布局」，不能拿同一个表达式自比。**（D2-105）
+        //
+        // 上一轮 D2-032 的守卫是：
+        //     std::wstring expectedOut = JoinPath(context.projectDir, L"build");
+        //     if (wcscmp(context.outDir.c_str(), expectedOut.c_str()) != 0) ...
+        // 而 `context.outDir` 本身就是由**同一句** `JoinPath(context.projectDir, L"build")`
+        // 算出来的（见上方赋值），两者逐字符相同 —— `wcscmp` 永远返回 0，
+        // **这道守卫提供零保护**。exe 被拷到别处、旁边恰好有个同名 build 目录时，
+        // 那个目录会被递归清空。
+        //
+        // 真正能识别「这不是我们的项目」的是磁盘布局：`outDir` 的同级必须存在
+        // 源码目录 `src\`，且里面确实有本工具要编译的那个源文件。
+        // 两者都是从同一个 `projectDir` 推出来的路径，但**内容是否存在**是独立的
+        // 事实 —— 一个被单独拷走的 exe 旁边不会凭空多出一个装着 ShellExtension.cpp 的 src。
+        std::wstring expectedOut = JoinPath(context.projectDir, L"build");
+        if (wcscmp(context.outDir.c_str(), expectedOut.c_str()) != 0)
+        {
+            PrintErrorLine(L"拒绝清空：产物目录不在预期的项目布局内");
+            return 1;
+        }
+
+        if (!FileExists(JoinPath(context.srcDir, L"ShellExtension.cpp")))
+        {
+            PrintErrorLine(L"拒绝清空：产物目录旁边找不到 src\\ShellExtension.cpp，"
+                           L"这不是本项目的构建目录");
+            return 1;
+        }
+
         PrintLine(L"清空产物目录...");
-        RemoveDirectoryContent(context.outDir);
+        if (!RemoveDirectoryContent(context.outDir))
+        {
+            PrintErrorLine(L"产物目录未能完整清理，停止构建");
+            return 1;
+        }
     }
 
     if (!MakeDirectory(context.outDir))
@@ -333,5 +426,5 @@ int wmain(int argc, wchar_t **argv)
     PrintLine();
 // 只有链接成功才会走到这里，失败时 cl 已经以非零退出码提前结束。
     PrintLine(L"构建完成: " + dll);
-    return 0;
+    return g_outputFailed ? 1 : 0;
 }
