@@ -316,8 +316,11 @@ def main():
         # 断言必须跟着设计走，而不是跟着上一版代码走；
         # 但也要把「为什么只锁一侧」写下来，免得将来有人看到这里
         # 以为是漏锁了源目录又给加回去 —— 那会重新引入自锁。
-        lock_count = body.count("MigrationDirectoryLock.AcquireOrCreate") \
-            + body.count("MigrationDirectoryLock.TryAcquire")
+        # 只审查正向搬迁函数；失败后的反向复制持有另一目标锁。
+        move_body = body[body.index("public static bool MoveDataDirectory("):]
+        move_body = move_body[:move_body.index("private static bool ValidateMigrationPaths(")]
+        lock_count = move_body.count("MigrationDirectoryLock.AcquireOrCreate") \
+            + move_body.count("MigrationDirectoryLock.TryAcquire")
         check("E2 只锁定目标目录（锁源目录会造成删除自锁）",
               lock_count == 1, "出现次数=%d" % lock_count)
 

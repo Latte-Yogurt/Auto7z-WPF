@@ -64,8 +64,8 @@ python mutation_runner.py --patch <patch.json>
 ```
 
 它只做「按 patch.json 描述的 find/replace 改一个文件 → 构建 → 跑指定检查器」，
-**本身不含任何预置变异**。仓库里现有一份补丁定义 `patch.json`（列表格式，
-共 7 条，覆盖五类通用变异），但 `mutation_runner.py` 只接受**单个对象**格式，直接喂列表会 AttributeError —— 必须先拆成单对象再逐条 `--patch` 喂入。想追加变异就照 `mutation_runner.py` docstring 的格式写：
+**本身不含任何预置变异**，仓库里也**没有**现成的 `patch.json`（截至 2026-12-14 全仓检索 0 命中）——
+需要变异时得自己写一份。`mutation_runner.py` 只接受**单个对象**格式，直接喂列表会 AttributeError。想追加变异就照 `mutation_runner.py` docstring 的格式写：
 
 ```json
 {
@@ -158,8 +158,9 @@ python run_all_tests.py --list          # 只列出会跑哪些套件
 | 2 | **前置构建** Debug / Release / `Auto7zShell.dll` | 这三样的产物目录恰好都是清理目标；不重建，这次测试就会因为"上一次清理"而失败 |
 | 3 | 依次跑全部套件 | 串行，互不抢单实例与配置 |
 | 4 | 汇总 | 逐项列出通过/失败/耗时 |
-| 5 | **放掉 `TEST` 锁** | 不放就永远清不了——清理要取 `CLEANUP` 锁，两把锁互斥 |
-| 6 | 取 `CLEANUP` 锁 → 清理 → 释放 | 此时保证没有任何测试在跑 |
+| 5 | 清理前回收遗留产品进程 | 只由全量入口执行；结束 `Auto7z.exe` / `Auto7zGUI.exe` / `Auto7zWatchdog.exe` 及其子进程，避免映像占用清理目标 |
+| 6 | **放掉 `TEST` 锁** | 不放就永远清不了——清理要取 `CLEANUP` 锁，两把锁互斥 |
+| 7 | 取 `CLEANUP` 锁 → 清理 → 释放 | 此时保证没有任何测试在跑 |
 
 **为什么把清理收到这里，而不是让每个套件自己清**：清理是全局动作，删的是所有套件
 共用的东西。让"跑完自己那一份"的局部代码触发，必然误伤 —— 实测发生过两次：
@@ -232,10 +233,8 @@ python run_cs_probes.py --verbose       # 连每个工具的原始输出一起�
 `--keep` 保留临时目录（调试用）。退出码 0 = 全过，1 = 有失败项 / 有可疑项，2 = 环境不满足。
 `run_bench.py` 是性能基准，参数是 `--app` / `--baseline` / `--keep`，不判失败。
 
-四个套件都带 **`--clear-config`**（开跑前清空配置，让产品从默认值起跑）与
-**`--purge-portable`**（删掉 exe 旁的便携数据目录）。
-之所以需要后者：只要 exe 旁边存在 `.config` 目录，产品就判定自己是便携版、
-**完全无视** `%LOCALAPPDATA%` 那份配置 —— 测试改了半天其实改的是另一份。
+以下三个测试入口带 **`--clear-config`**（开跑前清空隔离配置，让产品从默认值起跑）与 **`--purge-portable`**（按入口参数清理被测程序旁的便携数据目录）：`run_regress.py`、`run_system_test.py`、`splitvol_test.py`。`config_guard.py` 的独立命令行接口使用 `--clear`，不是 `--clear-config`。
+之所以需要 `--purge-portable`：只要 exe 旁边存在 `.config` 目录，产品就判定自己是便携版、完全无视 `%LOCALAPPDATA%` 那份配置；测试改了另一份配置时，结果会失真。
 
 ### 配置是「链式」的：只在整条链跑完后还原一次
 
@@ -261,10 +260,9 @@ A 改完之后的状态** —— 只要有一个套件异常退出没还原，�
 
 查看链状态：链文件存在说明还有套件在跑；不存在说明已收尾。
 
-### 四个套件共用同一个互斥体
+### 七个套件共用同一个互斥体
 
-四个套件驱动的是**同一个单实例产品**，所以互斥体必须共用一个名字（`Auto7zTest_shared`）。
-名字各不相同等于没有保护 —— 两个套件能同时拿到各自的锁，然后一起抢产品的单实例，
+以下七个独立测试入口驱动同一个单实例产品，因此共用互斥体名称 `Auto7zTest_shared`：`run_regress.py`、`run_system_test.py`、`splitvol_test.py`、`heuristic_probe.py`、`crashrecover_test.py`、`taskkill_crash_test.py`、`watchdog_test.py`。嵌套调用通过继承标记避免重复占锁。名字各不相同等于没有保护 —— 两个套件能同时拿到各自的锁，然后一起抢产品的单实例，
 把任务互相交接过去。实测并行跑出过 23 项假失败。
 
 第二个套件被拒绝时会明确打印「已有另一份 Auto7z 测试正在跑」并以退出码 2 结束。
@@ -569,7 +567,7 @@ python clean_test_artifacts.py --yes --only temp,cache   # 多选：清临时目
 | 类别 | 范围 |
 |---|---|
 | 测试临时目录 | 受控根整棵 + 散落在 `%TEMP%` 根层、本该归它管的旧目录（`Auto7zTest*`、`ackneg*`、`rawpipe*`）+ 散落的独立文件（`Auto7z-WPF_clean_report.json`） |
-| 编译产物 | `Auto7z_WPF\Auto7z_WPF\bin`、`obj`、`objgui`、`Auto7zShell\build` —— **只有这四个** |
+| 编译产物 | `Auto7z_WPF\Auto7z_WPF\bin`、`obj`、`objgui`、`objwatchdog`、`Auto7zShell\build` —— 共五个目录 |
 | 缓存与生成文件 | `testtools\__pycache__`、`testtools\uifreeze_baseline.json`、`Auto7z_WPF\Auto7z_WPF\*_wpftmp.csproj` |
 
 **不删**：任何源码、`Auto7zShell\src\`（那是 C++ 源码）、`testtools\` 下的**源码与脚本**、
@@ -615,8 +613,8 @@ MSBuild 生成的 `.g.cs`、`AssemblyAttributes.cs` 带 `auto-generated` 标记�
 
 | 入口 | 是否持锁 |
 |---|---|
-| `run_regress.py` / `run_system_test.py` / `run_cs_probes.py` / `run_bench.py` / `legacy_suites.py` / `dualcheck.py` | **持锁**（它们是一次真正的运行） |
-| `test_temp.py --run X` | 不持锁（纯启动器，X 会自己取） |
+| `run_all_tests.py` / `run_regress.py` / `run_system_test.py` / `run_cs_probes.py` / `run_bench.py` / `legacy_suites.py` / `dualcheck.py` / `combo_matrix_test.py` / `huge_file_test.py` | **持锁**（独立入口运行时；由父入口调用时继承） |
+| `test_temp.py --run X` | 启动器本身不持锁；目标脚本按自身入口实现决定是否取锁 |
 | `test_temp.py --run-all` | 持锁（整批），并把继承变量传给子套件 |
 | `clean_test_artifacts.py --yes` | 持 `CLEANUP` 锁，与 `TEST` 互斥 |
 

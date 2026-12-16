@@ -53,6 +53,7 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
@@ -63,9 +64,9 @@ from product_naming import (  # noqa: E402  契约词真值来自产品源码
     folder_tags, is_product_dir_name, product_dir_name,
 )
 
-from safe_ops import safe_rmtree
+from test_lifecycle import Lifecycle, select_cases  # noqa: E402
 
-P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
+P = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
 SDK = os.path.join(os.environ.get("TEMP", r"C:\Windows\Temp"), "Auto7zTest_data", "ownership")
 
@@ -217,11 +218,50 @@ def mkdir_with_marker(parent, name, job_id, marker_name=MARKER):
     return d
 
 
-def main():
-    if os.path.isdir(SDK):
-        safe_rmtree(SDK)
-    os.makedirs(SDK, exist_ok=True)
+def recover_stale_task(output_dir, job_id, data_root):
+    """经程序启动执行一次真实的状态/锁/PID 崩溃恢复。"""
+    auto7z_data = Path(data_root) / "Auto7z"
+    auto7z_data.mkdir(parents=True, exist_ok=True)
+    started_at = "2026-12-16T00:00:00.0000000Z"
+    (auto7z_data / "TaskState.json").write_text(json.dumps({
+        "JobId": job_id,
+        "JobState": "active",
+        "JobOutputDir": str(output_dir),
+        "JobStartedAt": started_at,
+        "JobArchiveFormat": "7z",
+        "JobOperation": "Compress",
+    }), encoding="utf-8")
+    (auto7z_data / "job.lock").write_text("\n".join((
+        job_id, "2147483000", started_at, "2026-12-15T00:00:00.0000000Z")) + "\n",
+        encoding="utf-8")
 
+    env = dict(os.environ)
+    env["AUTO7Z_DATA_ROOT"] = str(data_root)
+    result = subprocess.run([EXE, "-h"], capture_output=True, env=env, timeout=120)
+    try:
+        state = json.loads((auto7z_data / "TaskState.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    return result.returncode, state, (auto7z_data / "job.lock").exists()
+
+
+def make_real_split_archive(target_dir):
+    """造一套真实分卷，并用同一 7-Zip 的 t 命令校验夹具。"""
+    sevenz = Path(P) / "Auto7z_WPF" / "Auto7z_WPF" / "Resources" / "Modules" / "7z.exe"
+    source = Path(SDK) / "_split_archive_payload.bin"
+    source.write_bytes(os.urandom(4 * 1024 * 1024))
+    archive = target_dir / "game.7z"
+    created = subprocess.run([str(sevenz), "a", "-t7z", "-mx=0", "-v1m", str(archive), str(source)],
+                             capture_output=True, timeout=120)
+    volumes = sorted(target_dir.glob("game.7z.[0-9][0-9][0-9]"))
+    if created.returncode != 0 or len(volumes) < 2:
+        return volumes, created.returncode, -1
+    tested = subprocess.run([str(sevenz), "t", str(volumes[0])],
+                            capture_output=True, timeout=120)
+    return volumes, created.returncode, tested.returncode
+
+
+def run_checks():
     print("=" * 76)
     print("任务残留清理的目录归属校验（BUG-04）")
     print("=" * 76)
@@ -272,7 +312,7 @@ def main():
     gone = not d.exists()
     check("B1 带正确标记的目录被删除", gone,
           "RESULT=%s 目录%s" % (val, "已删" if gone else "仍在"))
-    check("B2 探针返回值为 true", val.lower() == "true", "RESULT=%s" % val)
+    check("B2 探针返回 Deleted", val == "Deleted", "RESULT=%s" % val)
 
     # ================= C 无标记 → 保留 =================
     print("\n【C】名字合法但没有归属标记的目录必须保留（BUG-04 的核心）")
@@ -285,8 +325,61 @@ def main():
     survived = d.exists() and (d / "archive.7z").is_file()
     check("C1 无标记目录未被删除", survived,
           "RESULT=%s 目录%s" % (val, "保留" if survived else "被误删"))
-    check("C2 返回值是 false（如实报告未清理）", val.lower() == "false",
+    check("C2 返回 RetainedSafely（如实报告安全保留）", val == "RetainedSafely",
           "RESULT=%s" % val)
+
+    # ================= H 无标记的不完整分卷集合 → 整套删除 =================
+    print("\n【H】无所有权标记的失败任务分卷（即使缺少 .001）必须整套删除")
+    work = Path(SDK) / "h"
+    work.mkdir(parents=True, exist_ok=True)
+    name = product_dir_name("orphanvolumes")
+    d = work / name
+    d.mkdir(parents=True, exist_ok=True)
+    for number in (2, 3, 4):
+        (d / ("games.7z.%03d" % number)).write_bytes(b"INCOMPLETE_VOLUME")
+    (d / "games.7z.005.tmp").write_bytes(b"WRITE_FRAGMENT")
+    (d / "user-note.txt").write_text("KEEP_USER_FILE", encoding="utf-8")
+
+    val, out = run_probe(probe, d, GOOD_JOB)
+    remaining_volumes = sorted(p.name for p in d.glob("games.7z.[0-9][0-9][0-9]")) if d.exists() else []
+    temp_gone = not (d / "games.7z.005.tmp").exists()
+    user_file_kept = (d / "user-note.txt").is_file()
+    check("H1 缺少首卷时仍删除全部续卷", not remaining_volumes,
+          "残留卷=%s" % remaining_volumes)
+    check("H2 同时删除写入中的临时卷", temp_gone)
+    check("H3 保留不相关用户文件", user_file_kept)
+    check("H4 因用户文件仍在而保留目录", d.exists() and val == "RetainedSafely",
+          "RESULT=%s 目录%s" % (val, "保留" if d.exists() else "已删"))
+
+    # ================= I 真实恢复入口：失败分卷删掉、7z 确认完整的分卷保留 =================
+    print("\n【I】真实启动恢复：清除失败续卷，并保留 7-Zip 判定完整的分卷归档")
+    data_root = Path(SDK) / "i_data_root"
+    fail_dir = Path(SDK) / "i_failed" / product_dir_name("failedset")
+    fail_dir.mkdir(parents=True, exist_ok=True)
+    for number in (2, 3, 4):
+        (fail_dir / ("failed.7z.%03d" % number)).write_bytes(b"FAILED_VOLUME")
+
+    recovery_rc, failed_state, failed_lock = recover_stale_task(fail_dir, uuid.uuid4().hex, data_root)
+    failed_volumes = sorted(fail_dir.glob("failed.7z.[0-9][0-9][0-9]")) if fail_dir.exists() else []
+    check("I1 恢复入口删除缺少首卷的失败续卷", not failed_volumes and not fail_dir.exists(),
+          "残留卷=%s 目录%s" % ([p.name for p in failed_volumes], "存在" if fail_dir.exists() else "已删"))
+    check("I2 失败任务状态收敛并释放锁", recovery_rc == 0 and failed_state.get("JobState") == "done" and not failed_lock,
+          "exit=%s state=%s lock=%s" % (recovery_rc, failed_state.get("JobState"), failed_lock))
+
+    complete_dir = Path(SDK) / "i_complete" / product_dir_name("completeset")
+    complete_dir.mkdir(parents=True, exist_ok=True)
+    volumes, create_rc, sevenz_test_rc = make_real_split_archive(complete_dir)
+    check("I3 分卷夹具通过 7-Zip t 命令", create_rc == 0 and sevenz_test_rc == 0,
+          "create=%s 7z_t=%s 卷数=%d" % (create_rc, sevenz_test_rc, len(volumes)))
+    complete_names = sorted(p.name for p in volumes)
+
+    recovery_rc, complete_state, complete_lock = recover_stale_task(
+        complete_dir, uuid.uuid4().hex, data_root)
+    preserved_names = sorted(p.name for p in complete_dir.glob("game.7z.[0-9][0-9][0-9]"))
+    check("I4 7-Zip 判完整后所有分卷均保留", bool(complete_names) and preserved_names == complete_names,
+          "恢复前=%s 恢复后=%s" % (complete_names, preserved_names))
+    check("I5 完整任务状态收敛并释放锁", recovery_rc == 0 and complete_state.get("JobState") == "done" and not complete_lock,
+          "exit=%s state=%s lock=%s" % (recovery_rc, complete_state.get("JobState"), complete_lock))
 
     # ================= D JobId 不匹配 → 保留 =================
     print("\n【D】标记里的 JobId 与状态记录不一致时保留")
@@ -299,6 +392,7 @@ def main():
     survived = d.exists()
     check("D1 JobId 不匹配的目录未被删除", survived,
           "RESULT=%s 目录%s" % (val, "保留" if survived else "被误删"))
+    check("D2 返回 RetainedSafely", val == "RetainedSafely", "RESULT=%s" % val)
 
     # ================= E 标记本身是链接 → 拒绝 =================
     print("\n【E】标记文件是链接时 fail-closed")
@@ -404,7 +498,7 @@ def finish():
         print("FAIL")
         code = 1
     else:
-        print("残留清理已从「按名字猜」变成「按归属证明」：无标记的目录一律保留")
+        print("残片清理遵循完整性与归属守卫：完整普通归档及用户文件保留，已确认不完整的分卷和写入残片删除")
         print("PASS")
         code = 0
     out = os.path.join(SDK, "ownership.json")
@@ -415,6 +509,22 @@ def finish():
     except OSError:
         pass
     return code
+
+
+def main():
+    selected = select_cases(["ownership_all"])
+    if not selected:
+        return 0
+
+    lc = Lifecycle("ownership")
+    lc.before_all()
+    try:
+        case_dir = lc.before_each("ownership_all")
+        global SDK
+        SDK = str(case_dir)
+        return run_checks()
+    finally:
+        lc.after_all(keep=bool(os.environ.get("AUTO7Z_TEST_KEEP")))
 
 
 if __name__ == "__main__":

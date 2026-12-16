@@ -105,6 +105,7 @@ SUITES = [
     # 后面的套件都用得到这些工具，先确认它们能跑，比跑到一半才发现划算。
     # 它只验可执行性（退出码 + 无未处理异常），不复制各工具的业务判据。
     ("manual_tools_check.py", [], 300,  "手工诊断工具可执行性"),
+    ("run_all_summary_test.py", [], 60, "测试入口摘要与退出码"),
     ("test_lifecycle.py",    [], 300,  "测试基础设施自检"),
     ("lifecyclecheck.py",    [], 300,  "生命周期规范 L1–L7"),
     ("cmdcontract_check.py", [], 600,  "命令行参数契约"),
@@ -112,6 +113,15 @@ SUITES = [
     ("cmd_escape_test.py",   [], 900,  "参数转义与格式矩阵"),
     ("fsedge_check.py",      [], 900,  "文件系统异常场景"),
     ("nullscan_check.py",    [], 600,  "空引用高置信度扫描"),
+    # 配置与任务状态的 .bak 轮替/回退（B1–B7）。
+    #
+    # **为什么放在这里而不是归进 run_regress**：它测的是一类**结构性质**
+    # （备份在内容未变时不得轮替、主文件损坏时必须能从备份恢复），
+    # 与 run_regress 的业务断言不同族。放在静态检查之后、并发之前，
+    # 是因为它便宜（几次界面启动 + 一个小压缩任务，约 1 分钟），
+    # 而它守的缺陷后果很重：`.bak` 被冗余写入刷成主文件的副本之后，
+    # 主文件一坏就没有任何可回退的上一代，用户设置会整份丢失。
+    ("configbak_test.py",    [], 900,  "配置/状态 .bak 轮替与回退恢复"),
     ("uifreeze_check.py",    [], 600,  "前端外观冻结（XAML 指纹）"),
     ("p1_concurrency_check.py", [], 1200, "P1 并发与失败恢复"),
     ("stress_check.py",      [], 1200, "高频短任务/巨量输出压力"),
@@ -367,9 +377,16 @@ def do_cleanup(keep_build=False):
     return code == 0, "\n".join(keep)
 
 
-# ---------------------------------------------------------------------------
-# main
-# ---------------------------------------------------------------------------
+def conclusion_result(failed, clean_ok, no_clean):
+    """汇总套件与清理状态，避免把显式跳过清理误报成已清理。"""
+    if failed:
+        return "有套件失败，见上。", 1
+    if no_clean:
+        return "全部通过；按 --no-clean 保留临时产物，未执行清理。", 0
+    if clean_ok:
+        return "全部通过，已清理。", 0
+    return "测试通过，但清理未完成。", 1
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
@@ -486,14 +503,9 @@ def main(argv=None):
 
     total = time.time() - t_all
     print("\n总耗时 %.1f 分钟" % (total / 60.0))
-    if not failed and clean_ok:
-        print("结论：全部通过，已清理。")
-        return 0
-    if failed:
-        print("结论：有套件失败，见上。")
-        return 1
-    print("结论：测试通过，但清理未完成。")
-    return 1
+    message, exit_code = conclusion_result(bool(failed), clean_ok, a.no_clean)
+    print("结论：" + message)
+    return exit_code
 
 
 if __name__ == "__main__":

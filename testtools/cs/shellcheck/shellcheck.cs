@@ -231,11 +231,11 @@ class ShellCheck
                     typeof(GetCommandStringDelegate));
 
                 Console.WriteLine("  谓词名（资源管理器据此调用命令）:");
-                string compressVerb = ReadVerb(getCommandString, menuObj, 0x8000);
-                string extractVerb = ReadVerb(getCommandString, menuObj, 0x8001);
+                string compressVerb = ReadVerb(getCommandString, menuObj, 0);
+                string extractVerb = ReadVerb(getCommandString, menuObj, 1);
 
-                Console.WriteLine("    压缩项 id=0x8000 -> " + compressVerb);
-                Console.WriteLine("    解压项 id=0x8001 -> " + extractVerb);
+                Console.WriteLine("    压缩项 offset=0 -> " + compressVerb);
+                Console.WriteLine("    解压项 offset=1 -> " + extractVerb);
 
                 if (string.IsNullOrEmpty(compressVerb) || string.IsNullOrEmpty(extractVerb))
                 {
@@ -259,9 +259,9 @@ class ShellCheck
         return 0;
     }
 
-    // GCS_VERBW = 4，GCS_UNICODE = 0x4000
-    const uint GCS_VERBW = 4;
-    const uint GCS_UNICODE = 0x4000;
+    // 本机 Windows SDK: GCS_VERBW = 4，GCS_UNICODE = 4（两者同值）。
+    const uint GCS_VERBW = 0x00000004;
+    const uint GCS_UNICODE = 0x00000004;
 
     static string ReadVerb(GetCommandStringDelegate fn, IntPtr obj, uint id)
     {

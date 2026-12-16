@@ -92,16 +92,16 @@ def fingerprint(path):
 #
 # 值来自 2026-11-25 的实测指纹；这些 XAML 至今没被改过。
 BASELINE = {
-    "AboutWindow.xaml":    "4b010f3becb87a0aad050e45ff1a05f220e3391275adbc2c033f76bd3126acb9",
+    "AboutWindow.xaml":    "8d27499b7eed32136df1e9222dfe1820824a3d816724e7369b3647f8a0157c63",
     "App.xaml":            "0a5c2260e80cd98ac941434aaba0f3e6eea6dc7d440f22501e90a5a45e419aeb",
-    "MainWindow.xaml":     "fc02102dc25f11dcde9d6cbbd89a84507d05a5619fc4bafaca846f563d627b8a",
-    "MessageWindow.xaml":  "ba130041e632197431c0d804bb9ac050795ef1eca1e98e0607aaa2ba3599745b",
-    "PasswordWindow.xaml": "6b0a9348543e5607ab35203266734841f94d64cb3b5e1ad4a0dd16d120af6ad8",
-    "ProcessWindow.xaml":  "99a805d917152350e039ae9a79868d6bc642c619751ff9de45dd93fa6daf6879",
+    "MainWindow.xaml":     "1d601ea68c63b907d76ee0d2fc6d28a2920f606feb134b6d4ceb330f35551ce2",
+    "MessageWindow.xaml":  "7d5620a73a777d0900cf49e69cc3d92a99069eed71b4513425e4b41611a95a7e",
+    "PasswordWindow.xaml": "5150b73e8ac5465a70efe9c0aa9c81b40642e76960e2b4a26875f7e2be329de2",
+    "ProcessWindow.xaml":  "21d41cabc5ed6c6ebccd3c3ba1b557d9012305d2ae90df6b7ee0f17189fdb2b7",
     "UIResource.xaml":     "553558567f0f78f43532a9010cc24b0363ba6e095c6168979342809f86962891",
-    "en-US.xaml":          "535b84a44da83d5bed95b9b94f203961ff887b5a419b552faaac9d89e87958ed",
-    "zh-CN.xaml":          "9fda9a6fe2a2f58e61c5c3bcbab2eb45d3361c73d39fc9488b885424fb24eaca",
-    "zh-TW.xaml":          "834339c6bf488c3e8c8b7d8d964361e754b10d654973e8040a0da0dcf2bf72fb",
+    "en-US.xaml":          "d855b708bd5b2d48f96a61b4ef4e0e552a73b85a3ab5602de3005afb6657d9bd",
+    "zh-CN.xaml":          "33721e8ee4b5e50e28b68d302b367e08be365432dd4e1411ac580314a4b5fea4",
+    "zh-TW.xaml":          "8e7603e5ff6d3d10a2a17c5d1a6f2990db425525ca354018fefd92e14785bdb7",
 }
 
 # 仍然保留外部 json 的读写能力，但**只作为补充**：

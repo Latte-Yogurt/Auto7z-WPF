@@ -33,6 +33,18 @@ class JsonRoundTripProbe
         MethodInfo parse = t.GetMethod("Parse");
         MethodInfo writeFile = t.GetMethod("WriteFile");
 
+        Console.WriteLine("=== Strict JSON grammar (configuration recovery gate) ===");
+        foreach (string number in new[] { "0", "-0", "1", "-19", "0.25", "-12.50", "1e3", "1E+3", "-1.25e-3" })
+        {
+            var parsed = parse.Invoke(null, new object[] { "{\"n\":" + number + "}" }) as Dictionary<string, string>;
+            Check("legal number " + number, parsed != null && parsed["n"] == number, "");
+        }
+        foreach (string number in new[] { "1e++", "+1", "01", "-01", "1.", "1e", "1e+", "1e-", ".1", "--1", "1+2", "1..2", "1ee2" })
+            Check("reject malformed number " + number, parse.Invoke(null, new object[] { "{\"n\":" + number + "}" }) == null, "must enter recovery");
+        foreach (string badJson in new[] { "{\"n\":1,}", "{\"n\":1, \r\n }", "{\"n\":1,,\"m\":2}" })
+            Check("reject malformed object", parse.Invoke(null, new object[] { badJson }) == null, badJson);
+        Check("empty object stays valid", parse.Invoke(null, new object[] { "{}" }) != null, "");
+
         Console.WriteLine("=== Build -> Parse round trip ===");
         List<Case> cases = new List<Case>();
         cases.Add(new Case("Plain", "hello", false));

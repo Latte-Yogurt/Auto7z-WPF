@@ -444,7 +444,8 @@ def extract_cpp_decls(corpus):
         for kind, pattern in CPP_DECL_PATTERNS:
             for m in pattern.finditer(text):
                 name = m.group(1)
-                if name in decls or name in CPP_FRAMEWORK:
+                # 运算符由 C++ 表达式或模板调用，普通名字引用统计不适用。
+                if name == "operator" or name in decls or name in CPP_FRAMEWORK:
                     continue
                 decls[name] = (kind, path, text.count("\n", 0, m.start()) + 1)
     return decls

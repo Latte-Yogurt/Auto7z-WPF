@@ -171,7 +171,6 @@ def main():
     api_expectations = [
         ("GetModuleFileNameW", "组件自身路径"),
         ("RegQueryValueExW", "注册表里登记的主程序路径"),
-        ("SHGetFolderPathW", "%LOCALAPPDATA%"),
         ("GetVolumePathNameW", "卷根路径"),
         ("SHGetPathFromIDListW", "Shell IDList 转路径"),
     ]
@@ -179,6 +178,10 @@ def main():
         # 该 API 的调用点附近必须有容量翻倍逻辑。
         ok = api in code
         check("B %s 已改为动态（%s）" % (api, purpose), ok, "存在" if ok else "找不到调用")
+
+    local_app_data_api = "SHGetKnownFolderPath" if "SHGetKnownFolderPath" in code else "SHGetFolderPathW"
+    check("B 本地应用数据目录使用系统文件夹 API", local_app_data_api in code,
+          local_app_data_api if local_app_data_api in code else "找不到已知文件夹 API")
 
     # 扩容逻辑的存在性：容量翻倍是本次修复的统一手法。
     doublings = len(re.findall(r"capacity\s*\*=\s*2", code))
