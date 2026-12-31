@@ -1,10 +1,11 @@
 LIBRARY Auto7zShell
 
 EXPORTS
-    DllGetClassObject
-    DllCanUnloadNow
-    DllRegisterServer
-    DllUnregisterServer
-    DllSetMainExePath
-    DllRemoveMainExePath
-    DllSetLanguage
+    DllGetClassObject @2
+    DllCanUnloadNow @1
+    DllRegisterServer @3
+    DllUnregisterServer @7
+    DllSetMainExePath @6
+    DllRemoveMainExePath @4
+    DllSetLanguage @5
+    DllInstall @8 PRIVATE

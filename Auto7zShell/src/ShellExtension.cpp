@@ -13,8 +13,12 @@
 #include <vector>
 #include <memory>
 #include <cstddef>
+#include <climits>
+#include <ktmw32.h>
+#pragma comment(lib, "KtmW32.lib")
+#pragma comment(lib, "version.lib")
 
-// 全部实现收在匿名命名空间里，对外只留 Dll* 导出符号，免得和主程序或别的扩展重名。
+// 主要内部实现放在匿名命名空间以避免重名；对外的 Dll* 导出见 ShellExtension.def。
 namespace {
 
 // 这个 CLSID 同时写进注册表与主程序的注册流程，改了必须重新注册，否则资源管理器仍按旧号找组件。
@@ -47,7 +51,7 @@ const UINT kCmdExtract = 1;
 // 子进程迟迟不来读共享内存时的兜底上限，超时即无条件释放，免得句柄跟着资源管理器常驻。
 const DWORD kHandoffTimeoutMs = 30000;
 
-// 主程序与图形入口都按同目录查找，外壳扩展只负责把路径拼成绝对路径。
+// 主入口优先取有效的登记路径，否则退回 DLL 同目录的默认文件；再在入口旁查找图形版。
 const wchar_t kMainExeName[] = L"Auto7z.exe";
 
 const wchar_t kGuiExeName[] = L"Auto7zGUI.exe";
@@ -56,19 +60,51 @@ const wchar_t kHandlerKeyName[] = L"Auto7z";
 
 HMODULE g_module = nullptr;
 
-// 这三个计数由多个线程并发修改，读写一律走 Interlocked，避免读到撕裂的中间值。
-LONG g_refCount = 0;
+// 不同 STA 共享活动计数和缓存。用同一把不可重入锁保护它们；锁内不调外部 API、
+// 不创建或销毁 GDI 对象，也不等待交接。单个 COM 对象自己的引用计数仍使用 Interlocked。
+SRWLOCK g_activityLock = SRWLOCK_INIT;
+struct ActivityGuard
+{
+    ActivityGuard() noexcept { AcquireSRWLockExclusive(&g_activityLock); }
+    ~ActivityGuard() { ReleaseSRWLockExclusive(&g_activityLock); }
+    ActivityGuard(const ActivityGuard &) = delete;
+    ActivityGuard &operator=(const ActivityGuard &) = delete;
+};
 
+LONG g_refCount = 0;
 LONG g_lockCount = 0;
 
 // 待交接的子进程数计入 DllCanUnloadNow 的判定，否则资源管理器会在子进程还没取数据时卸载组件。
 LONG g_pendingHandoffs = 0;
+bool g_releasingCache = false;
+
+void ChangeActivity(LONG &counter, LONG delta) noexcept
+{
+    ActivityGuard guard;
+    counter += delta;
+}
+
+bool IsIdleLocked() noexcept
+{
+    return g_refCount == 0 && g_lockCount == 0 && g_pendingHandoffs == 0;
+}
+
 // 栈作用域持有资源，C++ 分配失败时也会释放。
 struct ScopedHandle
 {
     HANDLE value;
     explicit ScopedHandle(HANDLE handle) : value(handle) {}
-    ~ScopedHandle() { if (value != nullptr) CloseHandle(value); }
+    ScopedHandle(const ScopedHandle &) = delete;
+    ScopedHandle &operator=(const ScopedHandle &) = delete;
+    ~ScopedHandle() { if (value != nullptr && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+};
+struct ScopedRegistryKey
+{
+    HKEY value = nullptr;
+    ScopedRegistryKey() = default;
+    ScopedRegistryKey(const ScopedRegistryKey &) = delete;
+    ScopedRegistryKey &operator=(const ScopedRegistryKey &) = delete;
+    ~ScopedRegistryKey() { if (value) RegCloseKey(value); }
 };
 struct ScopedMedium
 {
@@ -87,13 +123,8 @@ struct PidlDeleter
 };
 
 // 对象引用计数在构造函数与析构函数里配对增减，DllCanUnloadNow 靠它判断是否已无活动对象。
-inline void AddObjectRef() { InterlockedIncrement(&g_refCount); }
-inline void ReleaseObjectRef() { InterlockedDecrement(&g_refCount); }
-
-inline LONG ReadLong(volatile LONG *value)
-{
-    return InterlockedCompareExchange(value, 0, 0);
-}
+inline void AddObjectRef() { ChangeActivity(g_refCount, 1); }
+inline void ReleaseObjectRef() { ChangeActivity(g_refCount, -1); }
 
 
 // 注册表只认「{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}」这种带花括号的写法，C++ 的 CLSID 常量不能直接写进去。
@@ -111,11 +142,7 @@ void FormatClassId(wchar_t *buffer, size_t bufferChars)
 // 走 HKCR 会带来两个后果：
 //   1) 写：理论上可能落到 HKCU 视图，等于「注册成功」但只有当前用户看得到；
 //   2) 读：会被低权限用户提前种下的 HKCU 影子键劫持（见 ReadRegisteredExePath）。
-// 所以这里统一用 HKLM + KEY_WOW64_64KEY，与 RegCreateKeyEx 里的访问标志对齐。
-const HKEY kMachineHive = HKEY_LOCAL_MACHINE;
-
-const HKEY kMachineClasses = HKEY_LOCAL_MACHINE;
-
+// 所以机器级登记统一用 HKLM + KEY_WOW64_64KEY，与 ProductKey 的事务读写保持一致。
 // 挂载点与 CLSID 都在 Software\Classes 之下，用 HKLM 时要显式补上这一段前缀。
 const wchar_t kClassesPrefix[] = L"Software\\Classes\\";
 
@@ -128,7 +155,7 @@ std::wstring GetMainExeValueKey()
     return std::wstring(kClassesPrefix) + L"CLSID\\" + clsid + L"\\Auto7z";
 }
 
-// 从组件自身的加载位置推目录，组件被拷到哪里都按同目录找主程序。
+// 从组件自身的加载位置推目录，在登记路径不可用时供同目录回退查找。
 //
 // **改成动态缓冲（BUG-05）。** 早先这里是
 //     bool GetModuleDirectory(wchar_t *buffer, size_t bufferChars)
@@ -138,7 +165,7 @@ std::wstring GetMainExeValueKey()
 //   · 于是「按同目录找主程序」整条回退路径失效，右键菜单直接不出现。
 // 即便本函数内部改用动态缓冲也没用 —— 截断发生在「写进调用方固定数组」那一步。
 // 现在返回 std::wstring，容量随实际长度扩容，260 字符不再是上限。
-std::wstring GetModuleDirectory()
+std::wstring ModulePath()
 {
     // 先按 MAX_PATH 起试，不够就翻倍。
     // GetModuleFileNameW 的两个返回值含义必须分开看：
@@ -152,16 +179,10 @@ std::wstring GetModuleDirectory()
 
         if (length == 0) return std::wstring();
 
-        if (length < capacity)
-        {
-            std::wstring full(&buffer[0], length);
-            std::wstring::size_type separator = full.find_last_of(L'\\');
-            if (separator == std::wstring::npos) return std::wstring();
-            return full.substr(0, separator);
-        }
+        if (length < capacity) return std::wstring(&buffer[0], length);
 
         // 被截断：容量翻倍。
-        // 8 次翻倍足以覆盖到 65536 字符，远超 NTFS 的 32767 上限，实际用不尽。
+        // 从 MAX_PATH（260）起最多调用 8 次，最后一次的缓冲容量为 33,280 个 wchar_t。
         if (capacity > 0x10000) break;
         capacity *= 2;
     }
@@ -169,7 +190,14 @@ std::wstring GetModuleDirectory()
     return std::wstring();
 }
 
-// 优先读注册时登记的主程序路径，这样主程序被改名或挪动后仍能用注册表里的真值。
+std::wstring GetModuleDirectory()
+{
+    std::wstring path = ModulePath();
+    auto slash = path.find_last_of(L'\\');
+    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
+}
+
+// 优先读取登记的主程序路径；改名或移动后须更新登记，旧值不会自动跟随。
 //
 // **同样改成动态缓冲（BUG-05）。** 早先写死
 //     wchar_t buffer[MAX_PATH];
@@ -181,41 +209,33 @@ std::wstring GetModuleDirectory()
 // 的合并视图，且 HKCU 优先。而 HKCU 下的这个键普通用户自己就能写 —— 于是任何低权限
 // 进程都能把 MainExePath 改成任意 exe，等这个外壳扩展在**提权后的**资源管理器里被
 // 加载、被点一下菜单时，那个任意 exe 就以高完整性级别跑起来了。这是一条完整的提权链。
-// 注册侧（RegisterHandlers / DllRegisterServer）写的都是 HKLM，读侧必须对齐，
-// 并且显式带 KEY_WOW64_64KEY，保证 32/64 位视图落到同一个物理键上。
+// 注册侧（DllInstall / DllRegisterServer）写的都是 HKLM，读侧必须对齐，
+// 并显式带 KEY_WOW64_64KEY 选择 64 位视图，与机器级登记的写入侧一致。
 bool ReadRegisteredExePath(std::wstring &path)
 {
-    HKEY key = nullptr;
+    ScopedRegistryKey key;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, GetMainExeValueKey().c_str(), 0,
-                      KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+                      KEY_READ | KEY_WOW64_64KEY, &key.value) != ERROR_SUCCESS)
         return false;
 
     DWORD type = 0;
     DWORD size = 0;
 
     // 第一步：只问需要多少字节（缓冲区传 nullptr）。
-    LONG probe = RegQueryValueExW(key, L"MainExePath", nullptr, &type, nullptr, &size);
+    LONG probe = RegQueryValueExW(key.value, L"MainExePath", nullptr, &type, nullptr, &size);
     if (probe != ERROR_SUCCESS || type != REG_SZ || size < 2 * sizeof(wchar_t))
-    {
-        RegCloseKey(key);
         return false;
-    }
 
     // size 是字节数。REG_SZ 必然按 wchar_t 对齐，奇数说明数据本身不可信。
-    if ((size % sizeof(wchar_t)) != 0)
-    {
-        RegCloseKey(key);
-        return false;
-    }
+    if ((size % sizeof(wchar_t)) != 0) return false;
 
     // 多分配一个字符做保险：注册表里的字符串理论上可能不带 NUL 终止符，
     // 显式多留一格并补 NUL，避免 assign 时越界读。
     std::vector<wchar_t> buffer(size / sizeof(wchar_t) + 1, L'\0');
     DWORD bufferBytes = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
 
-    LONG result = RegQueryValueExW(key, L"MainExePath", nullptr, &type,
+    LONG result = RegQueryValueExW(key.value, L"MainExePath", nullptr, &type,
                                    reinterpret_cast<BYTE *>(&buffer[0]), &bufferBytes);
-    RegCloseKey(key);
 
     if (result != ERROR_SUCCESS || type != REG_SZ) return false;
 
@@ -232,43 +252,42 @@ const wchar_t kLanguageValueKey[] = L"Software\\Auto7z";
 
 std::wstring ReadLanguageFromRegistry()
 {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLanguageValueKey, 0, KEY_READ | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS)
+    ScopedRegistryKey key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kLanguageValueKey, 0, KEY_READ | KEY_WOW64_64KEY, &key.value) != ERROR_SUCCESS)
         return L"";
 
-    // **语言值不能用固定 32 字符缓冲。** 值超过 31 字符时 RegQueryValueExW 返回
-    // ERROR_MORE_DATA，直接回落英文；这里先问长度再按需扩容。
-    std::wstring language;
+    // 先探测字节数；两次查询间若增长，重新探测。无值、空值或读取失败才继续查配置。
+    // 非空但损坏或过大的 REG_SZ 按不支持的语言处理，不让后备配置覆盖它。
+    constexpr DWORD maxBytes = 1024 * 1024;
+    for (int attempt = 0; attempt < 4; ++attempt)
     {
-        DWORD capacity = 32;
-        for (int attempt = 0; attempt < 4; attempt++)
-        {
-            std::vector<wchar_t> buffer(capacity, L'\0');
-            DWORD type = 0;
-            DWORD size = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
-            LONG result = RegQueryValueExW(key, L"Language", nullptr, &type,
-                                           reinterpret_cast<BYTE *>(&buffer[0]), &size);
-            if (result == ERROR_SUCCESS && type == REG_SZ)
-            {
-                size_t length = wcslen(&buffer[0]);
-                language.assign(&buffer[0], length);
-                break;
-            }
-            if (result != ERROR_MORE_DATA) break;
+        DWORD type = 0, bytes = 0;
+        if (RegQueryValueExW(key.value, L"Language", nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS ||
+            type != REG_SZ || bytes == 0) return L"";
+        if (bytes > maxBytes || bytes % sizeof(wchar_t) != 0) return L"en-US";
 
-            if (capacity > 0x10000) break;
-            capacity *= 2;
-        }
+        std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 1);
+        DWORD size = bytes;
+        LONG result = RegQueryValueExW(key.value, L"Language", nullptr, &type,
+                                       reinterpret_cast<BYTE *>(buffer.data()), &size);
+        if (result == ERROR_MORE_DATA) continue;
+        if (result != ERROR_SUCCESS || type != REG_SZ) return L"";
+        if (size > bytes || size % sizeof(wchar_t) != 0) return L"en-US";
+
+        // RegQueryValueExW 不保证尾 NUL。只在实际返回数据后补零，不接受中间截断的伪前缀。
+        size_t length = size / sizeof(wchar_t);
+        buffer[length] = L'\0';
+        while (length && buffer[length - 1] == L'\0') --length;
+        if (wmemchr(buffer.data(), L'\0', length)) return L"en-US";
+        return std::wstring(buffer.data(), length);
     }
-    RegCloseKey(key);
-
-    return language;
+    return L"";
 }
 
 
 std::wstring ReadLanguageFromConfig(const std::wstring &path);
 
-// 回退顺序固定：先读 HKCU 的值，再读便携目录与本机目录的配置文件，最后才用英文。
+// 按 HKCU、本机目录、DLL 旁便携目录取首个非空值；不支持的值使用英文。
 std::wstring ReadConfiguredLanguage()
 {
     std::wstring fromRegistry = ReadLanguageFromRegistry();
@@ -276,18 +295,12 @@ std::wstring ReadConfiguredLanguage()
 
     std::vector<std::wstring> candidates;
 
-    // **动态缓冲（BUG-05）。** SHGetFolderPathW 只接受固定长度缓冲，
-    // 但这里可以先用 MAX_PATH 试，被截断（返回 S_FALSE 或字符串恰好填满）再扩容。
-    // 早先写死 MAX_PATH 且不检查返回值：用户名很长时 %LOCALAPPDATA% 被截断，
-    // 拼出来的配置文件路径就是错的，语言永远回落到英文。
+    // 使用系统分配的完整已知目录路径，不依赖固定 MAX_PATH 缓冲。
     std::wstring localAppData;
     PWSTR knownFolder = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &knownFolder))
-        && knownFolder != nullptr)
-    {
-        localAppData.assign(knownFolder);
-        CoTaskMemFree(knownFolder);
-    }
+    HRESULT status = SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr, &knownFolder);
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> folder(knownFolder, &CoTaskMemFree);
+    if (SUCCEEDED(status) && folder) localAppData.assign(folder.get());
 
     if (!localAppData.empty())
     {
@@ -314,25 +327,16 @@ std::wstring ReadConfiguredLanguage()
 // 这里只做一次极简扫描：找 "Language" 键的字符串值，不引入完整 JSON 解析器，组件体积与启动开销都更小。
 std::wstring ReadLanguageFromConfig(const std::wstring &path)
 {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return L"";
+    ScopedHandle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE || file.value == nullptr) return L"";
 
-    DWORD size = GetFileSize(file, nullptr);
-    if (size == INVALID_FILE_SIZE || size == 0 || size > 1024 * 1024)
-    {
-        CloseHandle(file);
-        return L"";
-    }
+    DWORD size = GetFileSize(file.value, nullptr);
+    if (size == INVALID_FILE_SIZE || size == 0 || size > 1024 * 1024) return L"";
 
     std::vector<char> buffer(static_cast<size_t>(size) + 1, 0);
     DWORD read = 0;
-    if (!ReadFile(file, buffer.data(), size, &read, nullptr))
-    {
-        CloseHandle(file);
-        return L"";
-    }
-    CloseHandle(file);
+    if (!ReadFile(file.value, buffer.data(), size, &read, nullptr)) return L"";
     buffer[read] = 0;
 
     int length = MultiByteToWideChar(CP_UTF8, 0, buffer.data(), static_cast<int>(read), nullptr, 0);
@@ -387,11 +391,17 @@ std::wstring ReadLanguageFromConfig(const std::wstring &path)
     return L"";
 }
 
+bool IsEntryFile(const std::wstring &path)
+{
+    DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 // 注册表里的路径要先用 GetFileAttributes 验活，登记项可能是从旧机器搬过来的死路径。
 //
-// **返回 std::wstring（BUG-05）。** 早先是 `bool GetMainExePath(wchar_t*, size_t)`，
+// **用 std::wstring 输出路径（BUG-05）。** 早先是 `bool GetMainExePath(wchar_t*, size_t)`，
 // 调用方一律传 `wchar_t[MAX_PATH]`：安装路径超过 260 字符时 `wcscpy_s` 返回截断错误，
-// 本函数返回 false，右键菜单整条路径失效。改成返回 std::wstring 后，
+// 本函数返回 false，右键菜单整条路径失效。现在仍返回 bool，但改用可扩容的输出参数，
 // 「路径有多长」不再由调用方预先猜。
 bool GetMainExePath(std::wstring &result)
 {
@@ -400,7 +410,7 @@ bool GetMainExePath(std::wstring &result)
     std::wstring registered;
     if (ReadRegisteredExePath(registered))
     {
-        if (GetFileAttributesW(registered.c_str()) != INVALID_FILE_ATTRIBUTES)
+        if (IsEntryFile(registered))
         {
             result = registered;
             return true;
@@ -417,7 +427,7 @@ bool GetMainExePath(std::wstring &result)
     if (!path.empty() && path.back() != L'\\') path += L'\\';
     path += kMainExeName;
 
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    if (!IsEntryFile(path)) return false;
 
     result = path;
     return true;
@@ -425,7 +435,7 @@ bool GetMainExePath(std::wstring &result)
 
 // 把控制台版路径换成同目录的 GUI 版路径。
 //
-// **返回 std::wstring（BUG-05）**：同样是为了不再依赖调用方的固定缓冲。
+// **用 std::wstring 输出路径（BUG-05）**：bool 表示拼接是否成功，不再依赖调用方的固定缓冲。
 // 早先的实现有 `directoryChars + 名称长度 > bufferChars` 的显式长度检查，
 // 表面上是安全的，但那个检查在路径接近 260 字符时会直接返回 false，
 // 于是「有 GUI 版」这件事被静默忽略 —— 用户看到的是黑窗口。
@@ -445,7 +455,7 @@ bool BuildGuiExePath(const std::wstring &consoleExe, std::wstring &result)
 // 菜单图标取 16 像素：资源管理器的小图标槽位就是这个尺寸，大图会被拉伸成毛边。
 const int kMenuIconSize = 16;
 
-// 图标只抽取一次并缓存：每次弹出右键菜单都调 ExtractIconEx 会明显拖慢菜单出现。
+// 命中时复用缓存，避免每次弹出菜单都抽取图标；并发创建或小图标不可用时可能多次抽取。
 HICON LoadMainIconOnce()
 {
     std::wstring exePath;
@@ -462,13 +472,32 @@ HICON LoadMainIconOnce()
     return nullptr;
 }
 
-// 缓存在 DllCanUnloadNow 确认空闲时释放，DllMain 不调用 GDI。
+// 仅由活动菜单对象借用缓存，直到该对象释放前都不能回收。创建可能回调外部代码，
+// 因此锁外创建，锁内择一发布，锁外销毁竞争中未被采用的句柄。
+template<class Handle, class Create, class Destroy>
+Handle LoadCachedGdiObject(Handle &cache, Create create, Destroy destroy)
+{
+    {
+        ActivityGuard guard;
+        if (cache != nullptr) return cache;
+    }
+
+    Handle candidate = create();
+    Handle result;
+    {
+        ActivityGuard guard;
+        if (cache == nullptr) cache = candidate;
+        result = cache;
+    }
+    if (candidate != nullptr && candidate != result) destroy(candidate);
+    return result;
+}
+
 HICON g_mainIconCache = nullptr;
 
 HICON LoadMainIcon()
 {
-    if (g_mainIconCache == nullptr) g_mainIconCache = LoadMainIconOnce();
-    return g_mainIconCache;
+    return LoadCachedGdiObject(g_mainIconCache, LoadMainIconOnce, DestroyIcon);
 }
 
 HBITMAP IconToBitmap(HICON icon, int size)
@@ -509,9 +538,8 @@ HBITMAP g_mainMenuBitmapCache = nullptr;
 
 HBITMAP LoadMainMenuBitmap()
 {
-    if (g_mainMenuBitmapCache == nullptr)
-        g_mainMenuBitmapCache = IconToBitmap(LoadMainIcon(), kMenuIconSize);
-    return g_mainMenuBitmapCache;
+    return LoadCachedGdiObject(g_mainMenuBitmapCache,
+        [] { return IconToBitmap(LoadMainIcon(), kMenuIconSize); }, DeleteObject);
 }
 
 
@@ -660,8 +688,8 @@ bool ReadSelectedPaths(IDataObject *dataObject, std::vector<std::wstring> &paths
             //   1) 缓冲区至少容得下 CIDA 头（cidl + aoffset[1]）；
             //   2) cidl 的每个元素都要有对应的 aoffset[i+1]，总长不能越过缓冲区；
             //   3) 每个 aoffset 指向的 IDLIST 起点必须落在缓冲区内。
-            // 少了这些校验，一个「格式对但内容不是 CIDA」的 medium 会让下面
-            // 按 aoffset 取值时越界读，把属于别的进程的内存当成指针用。
+            // aoffset 是相对当前介质起点的字节偏移；缺少边界检查可能导致
+            // 读取偏移表或遍历 PIDL 时越过已锁定的缓冲区。
             if (cida != nullptr
                 && mediumBytes >= sizeof(CIDA) + sizeof(UINT)
                 && cida->cidl > 0
@@ -679,6 +707,7 @@ bool ReadSelectedPaths(IDataObject *dataObject, std::vector<std::wstring> &paths
                             const_cast<BYTE *>(base + cida->aoffset[0]));
                     }
 
+                    std::vector<wchar_t> pathBuffer;
                     for (UINT i = 0; parent != nullptr && i < cida->cidl; i++)
                     {
                         if (cida->aoffset[i + 1] < headerBytes
@@ -691,43 +720,21 @@ bool ReadSelectedPaths(IDataObject *dataObject, std::vector<std::wstring> &paths
                         if (full == nullptr) continue;
                         std::unique_ptr<ITEMIDLIST, PidlDeleter> releasePidl(full);
 
-                        // **动态缓冲（BUG-05）。** SHGetPathFromIDListW 只接受
-                        // MAX_PATH 长度的缓冲，且**路径超长时直接返回 FALSE**
-                        // —— 深目录里的条目会静默消失，用户选中了却什么都没发生。
-                        // 这里先按 MAX_PATH 试，失败就翻倍重试；真正超长时
-                        // 再考虑 SHGetPathFromIDListLongPath（Win8+ 才有，
-                        // 本组件要保持对旧系统的兼容，因此用重试而不是换 API）。
+                        // Ex 只返回 BOOL，短缓冲失败不能断定 PIDL 不可解析。保留首轮 W 回退，
+                        // 再用可容纳 32767 个 UTF-16 单元与尾 NUL 的缓冲试 Ex；仍失败才略过该项。
+                        for (DWORD capacity : {static_cast<DWORD>(MAX_PATH), 32768UL})
                         {
-                            DWORD capacity = MAX_PATH;
-                            bool got = false;
-                            for (int attempt = 0; attempt < 4 && !got; attempt++)
+                            if (pathBuffer.size() < capacity) pathBuffer.resize(capacity);
+                            pathBuffer[0] = L'\0';
+                            if (!SHGetPathFromIDListEx(full, pathBuffer.data(), capacity, GPFIDL_DEFAULT)
+                                && !(capacity == MAX_PATH && SHGetPathFromIDListW(full, pathBuffer.data())))
+                                continue;
+
+                            size_t length = wcsnlen_s(pathBuffer.data(), capacity);
+                            if (length > 0 && length < capacity)
                             {
-                                std::vector<wchar_t> buffer(capacity, L'\0');
-
-                                // **SHGetPathFromIDListW 的容量同样写死在 API 契约里（MAX_PATH）**，
-                                // 传更大的缓冲也不会写得更长。改用 Ex 版（显式接收容量）才真的
-                                // 支持超过 260 字符的深路径；旧 API 只作老系统回退。
-                                if (SHGetPathFromIDListEx(full, &buffer[0], capacity, GPFIDL_DEFAULT))
-                                {
-                                    size_t length = wcslen(&buffer[0]);
-                                    if (length > 0)
-                                    {
-                                        paths.push_back(std::wstring(&buffer[0], length));
-                                        got = true;
-                                    }
-                                }
-                                else if (capacity == MAX_PATH && SHGetPathFromIDListW(full, &buffer[0]))
-                                {
-                                    size_t length = wcslen(&buffer[0]);
-                                    if (length > 0)
-                                    {
-                                        paths.push_back(std::wstring(&buffer[0], length));
-                                        got = true;
-                                    }
-                                }
-
-                                if (capacity > 0x10000) break;
-                                capacity *= 2;
+                                paths.emplace_back(pathBuffer.data(), length);
+                                break;
                             }
                         }
 
@@ -762,7 +769,7 @@ bool MakeRandomName(wchar_t *buffer, size_t bufferChars, const wchar_t *prefix)
     return written >= 0 && buffer[0] != L'\0';
 }
 
-// 写进共享内存的是一串以 \0 分隔的 UTF-16 路径，首字符是协议标记，主程序据此判断参数来源。
+// 写进共享内存的是一串以 \0 分隔的 UTF-16 路径；主程序按命令行识别协议并跳过首个标记字符。
 bool CreatePathMap(const std::vector<std::wstring> &paths,
                    std::wstring &mapName, std::wstring &eventName, size_t &totalBytes,
                    HANDLE &mappingHandle, HANDLE &eventHandle)
@@ -847,12 +854,12 @@ unsigned __stdcall WaitForChildHandoff(void *parameter)
 
     HMODULE module = handoff->module;
     delete handoff;
-    InterlockedDecrement(&g_pendingHandoffs);
+    ChangeActivity(g_pendingHandoffs, -1);
     FreeLibraryAndExitThread(module, 0);
     return 0;
 }
 
-// 建交接线程失败时把已建好的内核对象立刻释放，否则这次失败的右键会永久泄漏一份映射。
+// 成功后等待线程接管事件和映射；失败时由调用方先请求终止并等待子进程，再按作用域释放句柄。
 bool StartChildHandoff(HANDLE eventHandle, HANDLE mappingHandle)
 {
     ChildHandoff *handoff = new (std::nothrow) ChildHandoff();
@@ -868,12 +875,12 @@ bool StartChildHandoff(HANDLE eventHandle, HANDLE mappingHandle)
         return false;
     }
 
-    InterlockedIncrement(&g_pendingHandoffs);
+    ChangeActivity(g_pendingHandoffs, 1);
 
     uintptr_t thread = _beginthreadex(nullptr, 0, WaitForChildHandoff, handoff, 0, nullptr);
     if (thread == 0)
     {
-        InterlockedDecrement(&g_pendingHandoffs);
+        ChangeActivity(g_pendingHandoffs, -1);
         FreeLibrary(handoff->module);
         delete handoff;
         return false;
@@ -883,7 +890,7 @@ bool StartChildHandoff(HANDLE eventHandle, HANDLE mappingHandle)
     return true;
 }
 
-// 有 Auto7zGUI.exe 就走图形入口，它不创建控制台；只有控制台版本时退回 Auto7z.exe。
+// 先定位主入口，再优先使用其同目录下的 Auto7zGUI.exe；找不到图形版则使用已定位的入口。
 bool LaunchAuto7z(const std::vector<std::wstring> &paths, const wchar_t *modeSwitch)
 {
     if (paths.empty()) return false;
@@ -892,8 +899,7 @@ bool LaunchAuto7z(const std::vector<std::wstring> &paths, const wchar_t *modeSwi
     if (!GetMainExePath(exePath)) return false;
 
     std::wstring guiPath;
-    if (BuildGuiExePath(exePath, guiPath) &&
-        GetFileAttributesW(guiPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+    if (BuildGuiExePath(exePath, guiPath) && IsEntryFile(guiPath))
     {
         exePath = guiPath;
     }
@@ -1015,11 +1021,12 @@ public:
         return static_cast<ULONG>(remaining);
     }
 
-    // Initialize 只记录选区，不做任何耗时操作：它跑在资源管理器的界面线程上。
+    // Initialize 同步读取选区并解析路径；文件属性筛选留到 QueryContextMenu，不在这里启动任务。
     // 只认 dataObject：本组件不对文件夹空白处出菜单（空白处没有选中项，压缩/解压无从谈起），
     // 因此不再注册 Directory\Background 挂载点，也不处理 pidlFolder。
     STDMETHODIMP Initialize(PCIDLIST_ABSOLUTE pidlFolder, LPDATAOBJECT dataObject, HKEY hkeyProgID) override try
     {
+        InvalidateCommandSlots();
         (void)hkeyProgID;
         (void)pidlFolder;
 
@@ -1039,12 +1046,10 @@ public:
     catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
     catch (...) { return E_FAIL; }
 
-    // 返回值是「加进去的菜单项个数」而不是 S_OK，返回 0 等于告诉资源管理器这里没有菜单项。
+    // 成功时返回已插入的最高相对槽位加一；仅解压项也返回 2，未插入则返回 0。
     STDMETHODIMP QueryContextMenu(HMENU menu, UINT indexMenu, UINT idCmdFirst, UINT idCmdLast, UINT flags) override try
     {
-        m_hasQueriedCommands = false;
-        m_hasCompressCommand = false;
-        m_hasExtractCommand = false;
+        InvalidateCommandSlots();
         if (menu == nullptr || idCmdFirst > idCmdLast) return E_INVALIDARG;
 
         std::vector<std::wstring> usable;
@@ -1118,7 +1123,7 @@ public:
         }
 
         // 第二项只有在调用方授予的 ID 区间容得下时才插入，否则会越界占用
-        // 别的扩展的 ID（资源的 ID 空间由宿主统一分配，越界等于破坏别人的菜单）。
+        // 别的扩展的 ID（菜单命令 ID 区间由宿主分配，与 DLL 内字符串资源 ID 无关）。
         //
         // **比较必须防整数回绕。**（D2-107）
         //
@@ -1190,6 +1195,7 @@ public:
 
         if (type == GCS_VALIDATEA) return S_OK;
         if (type != GCS_VERBA) return E_NOTIMPL;
+        if (buffer == nullptr || bufferChars == 0 || bufferChars > static_cast<UINT>(INT_MAX)) return E_INVALIDARG;
 
         {
             const wchar_t *verb = (slot == kCmdExtract) ? kVerbExtract : kVerbCompress;
@@ -1200,6 +1206,13 @@ public:
     }
 
 private:
+    void InvalidateCommandSlots() noexcept
+    {
+        m_hasQueriedCommands = false;
+        m_hasCompressCommand = false;
+        m_hasExtractCommand = false;
+    }
+
     HRESULT ResolveCommandSlot(UINT_PTR id, UINT *slot)
     {
         if (slot == nullptr) return E_POINTER;
@@ -1222,7 +1235,7 @@ private:
 
             // lpVerbW 是 NULL 时不能落到下标分支：LOWORD(NULL) 等于 0，会被当成「压缩」，
             // 于是点「解压」也压缩。调用方置了 Unicode 位却只填了 ANSI 的 lpVerb 时就是这种形态，
-            // 这里改按 lpVerb 判，两者都拿不到有效槽位就失败关闭。
+            // 这里改按 lpVerb 解码；两者都为空时按槽位 0 解码，执行前还要核对该槽位是否已授予。
             if (infoEx->lpVerbW == nullptr) return FindAnsiCommandSlot(info->lpVerb, slot);
 
             if (!IS_INTRESOURCE(infoEx->lpVerbW))
@@ -1254,10 +1267,10 @@ private:
     // 注意：这里**不能**把 nullptr 当成「无效命令」。在 ANSI 形态下，调用方就是用
     // lpVerb = MAKEINTRESOURCE(0) 来表示「第 0 项」，而 MAKEINTRESOURCE(0) 的值
     // 恰好等于 nullptr —— 索引 0 与空指针在 Win32 的这套编码里本来就无法区分。
-    // 于是 lpVerb == NULL 的唯一合理含义就是「压缩」，这是菜单项 0 的正常调用，
-    // 不是「调用方什么都没给」。真正的失败关闭发生在 Unicode 分支：那里
-    // lpVerbW 与 lpVerb 都为空时按第 0 项处理同样是既定语义，而字符串谓词无法
-    // 匹配到任何槽位时才返回 E_FAIL（见 FindCommandSlot）。
+    // 所以 ANSI 的 lpVerb == NULL 按第 0 项（压缩）解码；Unicode 的 lpVerbW 为空时
+    // 也回退到这条 ANSI 路径。两条路径都拒绝未知谓词和越界下标，
+    // ANSI 转换也可能失败。即使解码成功，InvokeCommand 仍须通过
+    // ResolveCommandSlot 核对实际获授的槽位。
     HRESULT FindAnsiCommandSlot(LPCSTR verb, UINT *slot)
     {
         if (!IS_INTRESOURCE(verb))
@@ -1342,8 +1355,7 @@ public:
 
     STDMETHODIMP LockServer(BOOL lock) override
     {
-        if (lock) InterlockedIncrement(&g_lockCount);
-        else InterlockedDecrement(&g_lockCount);
+        ChangeActivity(g_lockCount, lock ? 1 : -1);
         return S_OK;
     }
 
@@ -1352,11 +1364,11 @@ private:
 };
 
 
-// 注册表写入集中在这一处，成功与否用返回值表达，调用方据此决定是否上报注册失败。
+// DllSetLanguage 用此函数写 HKCU 的语言值，按返回值报告成败。
 //
-// 一律带 KEY_WOW64_64KEY：组件是 x64 的，注册表写点必须落在 64 位视图里。
-// 否则 32 位进程调用 DllRegisterServer 时会被重定向到 Wow6432Node，
-// 64 位资源管理器去正规视图里找 CLSID 自然找不到，菜单静默消失。
+// 这里显式选择 64 位视图，与 ReadLanguageFromRegistry 一致。
+// 机器级 COM、挂载点与 Approved 登记不走此函数，而由 Registration 和 ProductKey
+// 在事务内访问 HKLM 的 64 位视图，供 64 位资源管理器使用。
 bool WriteStringValue(HKEY root, const wchar_t *path, const wchar_t *name, const wchar_t *value)
 {
     HKEY key = nullptr;
@@ -1371,153 +1383,279 @@ bool WriteStringValue(HKEY root, const wchar_t *path, const wchar_t *name, const
     return result == ERROR_SUCCESS;
 }
 
-// 递归删除要自下而上：先清空子键再删自己，否则 RegDeleteKey 会因为还有子键而失败。
-// 返回 true 表示「已删除或本来就不存在」，false 表示「存在但删不掉」。
-bool DeleteKeyTree(HKEY root, const wchar_t *path)
+// 仅在注册/注销时使用此约束；运行期仍按已登记路径、同目录回退的顺序查找。
+// 只接受规范本地绝对路径（包括长路径形式），不猜相对目录、设备名、UNC 或 ADS。
+bool LocalPath(const std::wstring &path)
 {
-    HKEY key = nullptr;
-    LONG openResult = RegOpenKeyExW(root, path, 0, KEY_WRITE | KEY_READ | KEY_WOW64_64KEY, &key);
-    // 键本来就不存在等于「已经注销」，按成功处理；打不开（权限等）才是失败。
-    if (openResult == ERROR_FILE_NOT_FOUND) return true;
-    if (openResult != ERROR_SUCCESS) return false;
-
-    {   // 子键名最长 255 字符，缓冲留 256 并每轮复位长度：RegEnumKeyEx 失败时会
-        // 把需要的长度写回 subNameChars，不复位会让下一轮带着错误长度继续枚举。
-        wchar_t subName[256];
-        while (true)
-        {
-            DWORD subNameChars = 256;
-            LONG enumerated = RegEnumKeyExW(key, 0, subName, &subNameChars, nullptr, nullptr, nullptr, nullptr);
-            if (enumerated == ERROR_NO_MORE_ITEMS) break;
-
-            // ERROR_MORE_DATA 表示名字比缓冲长。本产品不会创建这种子键，但也不能就此
-            // 当成「枚举结束」：那样后面的子键全被漏掉，父键必然删不掉，
-            // 注销就退化成一次没人知道的半清理。按失败处理，把问题暴露出去。
-            if (enumerated != ERROR_SUCCESS)
-            {
-                RegCloseKey(key);
-                return false;
-            }
-
-            // 递归失败必须立刻停下：删不掉的子键仍然是索引 0 的那个子键，
-            // 继续下一轮会取到同一个名字、再递归一次 —— 在权限不足或键被占用时
-            // 这就是一个不会结束的循环，最终只能靠调用方的超时把整个进程杀掉。
-            if (!DeleteKeyTree(root, (std::wstring(path) + L"\\" + subName).c_str()))
-            {
-                RegCloseKey(key);
-                return false;
-            }
-        }
-    }
-
-    RegCloseKey(key);
-    LONG deleteResult = RegDeleteKeyExW(root, path, KEY_WOW64_64KEY, 0);
-    return deleteResult == ERROR_SUCCESS || deleteResult == ERROR_FILE_NOT_FOUND;
-}
-
-bool DeleteRegValueWithoutWriteAccess(HKEY root, const wchar_t *subKeyPath, const wchar_t *valueName);
-
-// 只删值不删键：值可能被别的组件共用，键本身留给后续注册继续使用。
-// 返回值要能区分「本来就没有」与「有但删不掉」：前者是正常的注销结果，后者必须上报，
-// 否则会留下一个 Approved 项指向已不存在的组件。
-//
-// 这里**不能**只凭「打不开写权限」就判失败：Approved 键的写权限只给管理员，
-// 普通账户注销时连打开都会拿到 ERROR_ACCESS_DENIED，而那个值其实压根不存在 ——
-// 把这种情况报成失败，会让本来干净的系统被谎报为「注销不干净」。
-bool DeleteRegValue(HKEY root, const wchar_t *subKeyPath, const wchar_t *valueName)
-{
-    HKEY key = nullptr;
-    // 与写入侧对齐：写入一律带 KEY_WOW64_64KEY，删除也必须落在 64 位视图里。
-    LONG openResult = RegOpenKeyExW(root, subKeyPath, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &key);
-
-    // 键不存在，值自然也不存在，按成功处理。
-    if (openResult == ERROR_FILE_NOT_FOUND) return true;
-
-    if (openResult == ERROR_ACCESS_DENIED) return DeleteRegValueWithoutWriteAccess(root, subKeyPath, valueName);
-
-    if (openResult != ERROR_SUCCESS) return false;
-
-    LONG deleteResult = RegDeleteValueW(key, valueName);
-    RegCloseKey(key);
-
-    return deleteResult == ERROR_SUCCESS || deleteResult == ERROR_FILE_NOT_FOUND;
-}
-
-// 没有写权限时的退路：只确认「这个值到底在不在」。
-// 键本身在 HKLM 下，读权限是敞开的；读得到就足以判断，读不到就如实报失败。
-bool DeleteRegValueWithoutWriteAccess(HKEY root, const wchar_t *subKeyPath, const wchar_t *valueName)
-{
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(root, subKeyPath, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) return false;
-
-    LONG queryResult = RegQueryValueExW(key, valueName, nullptr, nullptr, nullptr, nullptr);
-    RegCloseKey(key);
-
-    // 读得到「没有这个值」：本来就不存在，无需删除，这算成功。
-    if (queryResult == ERROR_FILE_NOT_FOUND) return true;
-
-    // 值确实在，却没有写权限删它 —— 这才是真正的失败。
-    return false;
-}
-
-// 挂载点是产品的注册契约：文件、文件夹、Folder 三类，缺一个都算失败。
-// 不注册 Directory\Background：文件夹空白处没有选中项，压缩/解压无从谈起。
-// 注册时三个挂载点必须**全部**写入成功，注销时必须**全部**清除干净，缺一个都算失败。
-bool RegisterHandlers(bool set)
-{
-    static const wchar_t *kTypes[] = {L"*", L"Directory", L"Folder"};
-    const int kTypeCount = static_cast<int>(sizeof(kTypes) / sizeof(kTypes[0]));
-
-    wchar_t clsid[64];
-    FormatClassId(clsid, 64);
-
-    int succeeded = 0;
-    for (const wchar_t *type : kTypes)
+    const size_t drive = path.compare(0, 4, L"\\\\?\\") == 0 ? 4 : 0;
+    if (path.size() < drive + 4 || path.size() > 32767 || path[drive + 1] != L':' ||
+        path[drive + 2] != L'\\' || path.find_first_of(L"/\":*?<>|", drive + 2) != std::wstring::npos ||
+        !((path[drive] >= L'A' && path[drive] <= L'Z') || (path[drive] >= L'a' && path[drive] <= L'z')))
+        return false;
+    for (size_t start = drive + 3; start < path.size(); )
     {
-        std::wstring path = std::wstring(L"Software\\Classes\\")
-            + type + L"\\shellex\\ContextMenuHandlers\\" + kHandlerKeyName;
-        if (set)
-        {
-            if (WriteStringValue(kMachineClasses, path.c_str(), nullptr, clsid))
-            {
-                succeeded++;
-            }
-            else
-            {
-                OutputDebugStringW(L"Auto7z: 菜单挂载点写入失败\r\n");
-            }
-        }
-        else
-        {
-            if (DeleteKeyTree(kMachineClasses, path.c_str()))
-            {
-                succeeded++;
-            }
-            else
-            {
-                OutputDebugStringW(L"Auto7z: 菜单挂载点删除失败\r\n");
-            }
-        }
+        auto end = path.find(L'\\', start);
+        if (end == std::wstring::npos) end = path.size();
+        if (end == start || path[end - 1] == L'.' || path[end - 1] == L' ') return false;
+        start = end + 1;
     }
-
-    return succeeded == kTypeCount;
+    return path.back() != L'\\';
 }
 
-}
-
-
-void ReleaseCachedGdiObjects()
+std::wstring Parent(const std::wstring &path)
 {
-    if (g_mainIconCache != nullptr)
+    return path.substr(0, path.find_last_of(L'\\') + 1);
+}
+
+bool IsDllPath(const std::wstring &path)
+{
+    return LocalPath(path) && _wcsicmp(path.c_str() + Parent(path).size(), L"Auto7zShell.dll") == 0;
+}
+
+bool IsExePath(const std::wstring &path)
+{
+    return LocalPath(path) && _wcsicmp(path.c_str() + path.size() - 4, L".exe") == 0;
+}
+
+// 路径必须与系统解析到的文件一致；拒绝链接/别名、目录及不明身份。
+// 在整个事务中持有只共享读的文件句柄，不能只检查名字或一次 GetFileAttributes。
+struct PinnedFile
+{
+    HANDLE file = INVALID_HANDLE_VALUE;
+    PinnedFile() = default;
+    PinnedFile(const PinnedFile &) = delete;
+    PinnedFile &operator=(const PinnedFile &) = delete;
+    ~PinnedFile() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+
+    bool Open(const std::wstring &path)
     {
-        DestroyIcon(g_mainIconCache);
-        g_mainIconCache = nullptr;
+        file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        BY_HANDLE_FILE_INFORMATION info = {};
+        if (file == INVALID_HANDLE_VALUE || GetFileType(file) != FILE_TYPE_DISK ||
+            !GetFileInformationByHandle(file, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+        const std::wstring expected = path.compare(0, 4, L"\\\\?\\") == 0 ? path : L"\\\\?\\" + path;
+        std::vector<wchar_t> finalPath(expected.size() + 1);
+        DWORD n = GetFinalPathNameByHandleW(file, finalPath.data(), static_cast<DWORD>(finalPath.size()),
+                                            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        return n == expected.size() && CompareStringOrdinal(expected.c_str(), -1, finalPath.data(), -1, TRUE) == CSTR_EQUAL;
     }
-    if (g_mainMenuBitmapCache != nullptr)
+};
+
+// 允许用户改名，但只认本产品的两种主入口，不接受看门狗、目录或任意邻近 EXE。
+// 版本资源是部署身份检查，不是数字签名；安装目录本身必须可信。
+bool IsProductEntry(const std::wstring &path)
+{
+    DWORD kind = 0, ignored = 0;
+    if (!GetBinaryTypeW(path.c_str(), &kind) || kind != SCS_64BIT_BINARY) return false;
+    DWORD size = GetFileVersionInfoSizeW(path.c_str(), &ignored);
+    if (!size || size > 1024 * 1024) return false;
+    std::vector<BYTE> data(size);
+    if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data())) return false;
+    struct Translation { WORD language, codePage; };
+    void *raw = nullptr;
+    UINT bytes = 0;
+    if (!VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation", &raw, &bytes) ||
+        !raw || bytes < sizeof(Translation)) return false;
+    const auto &translation = *static_cast<const Translation *>(raw);
+    auto matches = [&](LPCWSTR field, LPCWSTR expected) {
+        wchar_t key[96];
+        if (FAILED(StringCchPrintfW(key, 96, L"\\StringFileInfo\\%04x%04x\\%s",
+                                    translation.language, translation.codePage, field))) return false;
+        void *value = nullptr;
+        UINT chars = 0;
+        return VerQueryValueW(data.data(), key, &value, &chars) && value && chars == wcslen(expected) + 1 &&
+               !memcmp(value, expected, chars * sizeof(wchar_t));
+    };
+    return matches(L"ProductName", L"Auto7z_WPF") &&
+           (matches(L"OriginalFilename", kMainExeName) || matches(L"OriginalFilename", kGuiExeName));
+}
+
+// 登记、按归属注销和旧导出共用同一组事务键；拒绝退到非事务式的先查后删。
+struct RegistrationTransaction
+{
+    HANDLE tx = CreateTransaction(nullptr, nullptr, 0, 0, 0, 0, nullptr);
+    RegistrationTransaction() = default;
+    RegistrationTransaction(const RegistrationTransaction &) = delete;
+    RegistrationTransaction &operator=(const RegistrationTransaction &) = delete;
+    ~RegistrationTransaction()
     {
-        DeleteObject(g_mainMenuBitmapCache);
-        g_mainMenuBitmapCache = nullptr;
+        if (tx == INVALID_HANDLE_VALUE) return;
+        RollbackTransaction(tx);
+        CloseHandle(tx);
     }
+    HRESULT Commit()
+    {
+        if (!CommitTransaction(tx)) return SELFREG_E_CLASS;
+        CloseHandle(tx);
+        tx = INVALID_HANDLE_VALUE;
+        return S_OK;
+    }
+};
+
+struct Slot
+{
+    LPCWSTR name;
+    std::wstring expected;
+    std::wstring actual;
+    bool present = false;
+    Slot(LPCWSTR n, const std::wstring &v) : name(n), expected(v) {}
+
+    bool Read(HKEY key)
+    {
+        DWORD type = 0, bytes = 0;
+        LONG status = RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes);
+        if (status == ERROR_FILE_NOT_FOUND) return true;
+        if (status != ERROR_SUCCESS || type != REG_SZ || bytes < 2 * sizeof(wchar_t) ||
+            bytes > 32768 * sizeof(wchar_t) || bytes % sizeof(wchar_t)) return false;
+        std::vector<wchar_t> data(bytes / sizeof(wchar_t));
+        DWORD size = bytes;
+        if (RegQueryValueExW(key, name, nullptr, &type, reinterpret_cast<BYTE *>(data.data()), &size) != ERROR_SUCCESS ||
+            type != REG_SZ || size != bytes || data.back() || wcslen(data.data()) + 1 != data.size()) return false;
+        present = true;
+        actual.assign(data.data());
+        return expected.empty() || expected == actual;
+    }
+};
+
+struct ProductKey
+{
+    std::wstring path;
+    std::vector<Slot> slots;
+    bool present = false;
+    DWORD children = 0;
+    ProductKey(const std::wstring &p, std::initializer_list<Slot> s) : path(p), slots(s) {}
+
+    bool Inspect(HKEY root, HANDLE tx, bool shared = false)
+    {
+        ScopedRegistryKey key;
+        LONG status = RegOpenKeyTransactedW(root, path.c_str(), REG_OPTION_OPEN_LINK,
+            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key.value, tx, nullptr);
+        if (status == ERROR_FILE_NOT_FOUND) return true;
+        if (status != ERROR_SUCCESS) return false;
+        DWORD values = 0;
+        if (RegQueryInfoKeyW(key.value, nullptr, nullptr, nullptr, &children, nullptr, nullptr,
+                            &values, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) return false;
+        DWORD found = 0;
+        for (auto &slot : slots)
+        {
+            if (!slot.Read(key.value)) return false;
+            if (slot.present) ++found;
+        }
+        present = !shared || found != 0;
+        // Approved 是共享键，只认精确值名。其余私有键出现未知值一律不动。
+        return shared || values == found;
+    }
+
+    bool Complete() const
+    {
+        for (const auto &slot : slots) if (!slot.present) return false;
+        return present;
+    }
+
+    bool Write(HKEY root, HANDLE tx) const
+    {
+        ScopedRegistryKey key;
+        if (RegCreateKeyTransactedW(root, path.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &key.value, nullptr, tx, nullptr) != ERROR_SUCCESS) return false;
+        for (const auto &slot : slots)
+        {
+            if (slot.expected.empty() || RegSetValueExW(key.value, slot.name, 0, REG_SZ,
+                    reinterpret_cast<const BYTE *>(slot.expected.c_str()),
+                    static_cast<DWORD>((slot.expected.size() + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) return false;
+        }
+        return true;
+    }
+
+    bool Remove(HKEY root, HANDLE tx, bool shared = false) const
+    {
+        if (!present) return true;
+        // 使用同一事务再次核对即将删除的键。私有键逐叶移除；绝不枚举递归删树。
+        ProductKey now = *this;
+        now.present = false;
+        for (auto &slot : now.slots) { slot.expected = slot.actual; slot.present = false; }
+        if (!now.Inspect(root, tx, shared) || !now.present || (!shared && now.children)) return false;
+        for (size_t i = 0; i < slots.size(); ++i)
+            if (now.slots[i].present != slots[i].present) return false;
+        if (!shared) return RegDeleteKeyTransactedW(root, path.c_str(), KEY_WOW64_64KEY, 0, tx, nullptr) == ERROR_SUCCESS;
+        ScopedRegistryKey key;
+        return RegOpenKeyTransactedW(root, path.c_str(), REG_OPTION_OPEN_LINK, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                   &key.value, tx, nullptr) == ERROR_SUCCESS && RegDeleteValueW(key.value, slots[0].name) == ERROR_SUCCESS;
+    }
+};
+
+struct Registration
+{
+    wchar_t clsid[64] = {};
+    static std::wstring ClassPath(wchar_t *id)
+    {
+        FormatClassId(id, 64);
+        return std::wstring(kClassesPrefix) + L"CLSID\\" + id;
+    }
+    ProductKey klass{ClassPath(clsid), {{nullptr, kClassName}}};
+    ProductKey inproc{klass.path + L"\\InprocServer32", {{nullptr, L""}, {L"ThreadingModel", L"Apartment"}}};
+    ProductKey main{GetMainExeValueKey(), {{L"MainExePath", L""}}};
+    ProductKey approved{L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved", {{clsid, kClassName}}};
+    std::vector<ProductKey> handlers;
+    Registration()
+    {
+        for (LPCWSTR type : {L"*", L"Directory", L"Folder"})
+            handlers.push_back({std::wstring(kClassesPrefix) + type + L"\\shellex\\ContextMenuHandlers\\" + kHandlerKeyName,
+                                {{nullptr, clsid}}});
+    }
+    Registration(const Registration &) = delete;
+    Registration &operator=(const Registration &) = delete;
+    const std::wstring &Dll() const { return inproc.slots[0].actual; }
+    const std::wstring &Exe() const { return main.slots[0].actual; }
+
+    bool Inspect(HANDLE tx)
+    {
+        if (!klass.Inspect(HKEY_LOCAL_MACHINE, tx) || !inproc.Inspect(HKEY_LOCAL_MACHINE, tx) ||
+            !main.Inspect(HKEY_LOCAL_MACHINE, tx) || !approved.Inspect(HKEY_LOCAL_MACHINE, tx, true) ||
+            klass.children != static_cast<DWORD>(inproc.present + main.present) || inproc.children || main.children ||
+            (!Dll().empty() && !IsDllPath(Dll())) || (!Exe().empty() && !IsExePath(Exe()))) return false;
+        for (auto &handler : handlers)
+            if (!handler.Inspect(HKEY_LOCAL_MACHINE, tx) || handler.children) return false;
+        return true;
+    }
+
+    bool Empty() const
+    {
+        for (const auto &handler : handlers) if (handler.present) return false;
+        return !klass.present && !inproc.present && !main.present && !approved.present;
+    }
+
+    bool Complete() const
+    {
+        for (const auto &handler : handlers) if (!handler.Complete()) return false;
+        return klass.Complete() && inproc.Complete() && main.Complete() && approved.Complete();
+    }
+
+    bool Write(HANDLE tx, const std::wstring &dll, const std::wstring &exe)
+    {
+        main.slots[0].expected = exe;
+        inproc.slots[0].expected = dll;
+        if (!klass.Write(HKEY_LOCAL_MACHINE, tx) || !main.Write(HKEY_LOCAL_MACHINE, tx) ||
+            !inproc.Write(HKEY_LOCAL_MACHINE, tx) || !approved.Write(HKEY_LOCAL_MACHINE, tx)) return false;
+        for (const auto &handler : handlers) if (!handler.Write(HKEY_LOCAL_MACHINE, tx)) return false;
+        return true;
+    }
+
+    bool Remove(HANDLE tx) const
+    {
+        for (const auto &handler : handlers) if (!handler.Remove(HKEY_LOCAL_MACHINE, tx)) return false;
+        return approved.Remove(HKEY_LOCAL_MACHINE, tx, true) && main.Remove(HKEY_LOCAL_MACHINE, tx) &&
+               inproc.Remove(HKEY_LOCAL_MACHINE, tx) && klass.Remove(HKEY_LOCAL_MACHINE, tx);
+    }
+};
+
+}
+
+void ReleaseCachedGdiObjects(HICON icon, HBITMAP bitmap)
+{
+    if (icon != nullptr) DestroyIcon(icon);
+    if (bitmap != nullptr) DeleteObject(bitmap);
 }
 
 // DllMain 只存模块句柄并关掉线程通知，不做任何可能死锁的活。
@@ -1550,136 +1688,147 @@ extern "C" HRESULT STDAPICALLTYPE DllGetClassObject(REFCLSID classId, REFIID int
     return result;
 }
 
-// 对象引用、锁计数与待交接句柄都归零才允许卸载，缺一项都会让下次右键找不到已加载的组件。
+// 对象引用、锁计数和待交接计数都归零才可能卸载；释放缓存后还要复核活动状态。
 extern "C" HRESULT STDAPICALLTYPE DllCanUnloadNow()
 {
-    bool idle = ReadLong(&g_refCount) == 0
-             && ReadLong(&g_lockCount) == 0
-             && ReadLong(&g_pendingHandoffs) == 0;
+    HICON icon;
+    HBITMAP bitmap;
+    {
+        ActivityGuard guard;
+        if (g_releasingCache || !IsIdleLocked()) return S_FALSE;
+        if (!g_mainIconCache && !g_mainMenuBitmapCache) return S_OK;
+        g_releasingCache = true;
+        icon = g_mainIconCache;
+        bitmap = g_mainMenuBitmapCache;
+        g_mainIconCache = nullptr;
+        g_mainMenuBitmapCache = nullptr;
+    }
 
-    if (idle) ReleaseCachedGdiObjects();
-    return idle ? S_OK : S_FALSE;
+    // 销毁期间的新对象只能取得新缓存；并发卸载查询不得抢先报告空闲。
+    ReleaseCachedGdiObjects(icon, bitmap);
+    ActivityGuard guard;
+    g_releasingCache = false;
+    return IsIdleLocked() && !g_mainIconCache && !g_mainMenuBitmapCache ? S_OK : S_FALSE;
 }
 
-// 注册要写 CLSID、Approved 列表与三个挂载点；任何一步失败都整次按失败上报。
-// 全部落在 HKLM\Software\Classes 之下（见 kMachineHive 的说明），不用 HKCR。
-extern "C" HRESULT STDAPICALLTYPE DllRegisterServer() try
+// DllInstall 的完整路径由本次授权显式提供；无参注册只能使用本安装可证明的入口。
+// 对可能损坏的旧登记，显式 -r 可修复入口；无参注册不猜同一 DLL 的改名目标。
+namespace {
+enum class Change { Register, RemoveOwn, RemoveProduct, SetEntry, RemoveEntry };
+
+HRESULT ChangeRegistration(Change change, LPCWSTR requested)
 {
-    // **动态缓冲（BUG-05）。** 早先是
-    //     wchar_t dllPath[MAX_PATH];
-    //     DWORD n = GetModuleFileNameW(g_module, dllPath, MAX_PATH);
-    //     if (n == 0 || n >= MAX_PATH) return SELFREG_E_CLASS;
-    // 组件被装到超过 260 字符的路径时，注册**整体失败**，
-    // 而且失败原因（路径太长）完全不可见 —— 用户只看到「注册没成功」。
-    std::wstring dllPath;
+    const std::wstring dll = ModulePath();
+    PinnedFile module, entry;
+    if (!IsDllPath(dll) || !module.Open(dll)) return SELFREG_E_CLASS;
+    RegistrationTransaction txn;
+    if (txn.tx == INVALID_HANDLE_VALUE) return SELFREG_E_CLASS;
+    Registration old;
+    if (!old.Inspect(txn.tx)) return SELFREG_E_CLASS;
+
+    const bool remove = change == Change::RemoveOwn || change == Change::RemoveProduct;
+    if (remove && old.Empty()) return change == Change::RemoveOwn ? S_FALSE : S_OK;
+    if (change == Change::RemoveProduct)
     {
-        DWORD capacity = MAX_PATH;
-        bool ok = false;
-        for (int attempt = 0; attempt < 8 && !ok; attempt++)
+        // 允许用户明确卸载另一目录或已移走的产品；不猜混装、陌生键和值的归属。
+        if (!old.Dll().empty() && !old.Exe().empty() && Parent(old.Dll()) != Parent(old.Exe()))
+            return SELFREG_E_CLASS;
+    }
+    else if (change == Change::RemoveEntry)
+    {
+        if (!old.main.present) return S_OK;
+        if (old.Dll() != dll || (!old.Exe().empty() && Parent(old.Exe()) != Parent(dll)) ||
+            !old.main.Remove(HKEY_LOCAL_MACHINE, txn.tx)) return SELFREG_E_CLASS;
+        return txn.Commit();
+    }
+    else
+    {
+        std::wstring exe;
+        if (requested) exe = requested;
+        else if (change == Change::Register)
         {
-            std::vector<wchar_t> buffer(capacity, L'\0');
-            DWORD length = GetModuleFileNameW(g_module, &buffer[0], capacity);
-
-            if (length == 0) break;
-
-            if (length < capacity)
+            // 独立 regsvr32 不从另一安装继承路径。已有同 DLL 的自定义入口须重新验明；
+            // 孤立路径、同目录改名目标失效/混装时，要求从目标主程序显式 -r。
+            if (!old.Exe().empty() && old.Dll() != dll)
             {
-                dllPath.assign(&buffer[0], length);
-                ok = true;
-                break;
+                if (old.Dll().empty()) return SELFREG_E_CLASS;
+                // 仅大小写或长路径前缀不同不能证明是另一安装，也不能证明同一文件。
+                // 两条 DLL 路径均已通过 IsDllPath；有歧义或比较失败时要求显式 -r。
+                auto withoutPrefix = [](const std::wstring &path) {
+                    return path.c_str() + (path.compare(0, 4, L"\\\\?\\") == 0 ? 4 : 0);
+                };
+                const int order = CompareStringOrdinal(withoutPrefix(old.Dll()), -1, withoutPrefix(dll), -1, TRUE);
+                if (order != CSTR_LESS_THAN && order != CSTR_GREATER_THAN) return SELFREG_E_CLASS;
             }
-
-            if (capacity > 0x10000) break;
-            capacity *= 2;
+            exe = old.Dll() == dll && !old.Exe().empty() ? old.Exe() : Parent(dll) + kMainExeName;
         }
+        if (!IsExePath(exe) || Parent(exe) != Parent(dll) || !entry.Open(exe) || !IsProductEntry(exe))
+            return E_INVALIDARG;
+        if (change == Change::RemoveOwn)
+        {
+            if (!old.Complete() || old.Dll() != dll || old.Exe() != exe)
+                return HRESULT_FROM_WIN32(ERROR_NOT_OWNER);
+        }
+        else if (change == Change::SetEntry)
+        {
+            if (old.Dll() != dll) return SELFREG_E_CLASS;
+            old.main.slots[0].expected = exe;
+            if (!old.main.Write(HKEY_LOCAL_MACHINE, txn.tx)) return SELFREG_E_CLASS;
+        }
+        else if (!old.Write(txn.tx, dll, exe)) return SELFREG_E_CLASS;
 
-        if (!ok || dllPath.empty()) return SELFREG_E_CLASS;
+        if (!remove)
+        {
+            Registration check;
+            if (!check.Inspect(txn.tx) || check.Dll() != dll || check.Exe() != exe ||
+                (change == Change::Register && !check.Complete())) return SELFREG_E_CLASS;
+            return txn.Commit();
+        }
     }
 
-    wchar_t clsid[64];
-    FormatClassId(clsid, 64);
-
-    std::wstring classPath = std::wstring(kClassesPrefix) + L"CLSID\\" + clsid;
-    if (!WriteStringValue(kMachineHive, classPath.c_str(), nullptr, kClassName))
-        return SELFREG_E_CLASS;
-
-    std::wstring inprocPath = classPath + L"\\InprocServer32";
-    if (!WriteStringValue(kMachineHive, inprocPath.c_str(), nullptr, dllPath.c_str()))
-        return SELFREG_E_CLASS;
-
-    // ThreadingModel 写失败同样是注册失败：缺了它 COM 会假设 Single，
-    // 而本组件是 Apartment，行为会悄悄变成每次调用都走主线程。
-    if (!WriteStringValue(kMachineHive, inprocPath.c_str(), L"ThreadingModel", L"Apartment"))
-        return SELFREG_E_CLASS;
-
-    if (!WriteStringValue(HKEY_LOCAL_MACHINE,
-                          L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
-                          clsid, kClassName))
-    {
-        return SELFREG_E_CLASS;
-    }
-
-    if (!RegisterHandlers(true)) return SELFREG_E_CLASS;
-
-    std::wstring exePath;
-    if (GetMainExePath(exePath))
-    {
-        // 登记主程序路径失败不影响「菜单能不能用」——LaunchAuto7z 会用 dll 同目录回退，
-        // 所以这里只记调试输出，不把整次注册判死。
-        if (!WriteStringValue(kMachineHive, GetMainExeValueKey().c_str(), L"MainExePath", exePath.c_str()))
-            OutputDebugStringW(L"Auto7z: 主程序路径登记失败，将回退到 dll 同目录查找\r\n");
-    }
-
-    return S_OK;
+    Registration check;
+    if (!old.Remove(txn.tx) || !check.Inspect(txn.tx) || !check.Empty()) return SELFREG_E_CLASS;
+    return txn.Commit();
 }
-catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
-catch (...) { return E_FAIL; }
 
-// 注销的顺序与注册相反：先摘挂载点再删 CLSID，避免中途失败留下指向不存在组件的菜单。
-// 返回值如实反映处理结果，不再恒为 S_OK —— 删不掉却报成功，调用方会以为系统已经干净。
-//
-// 这里**每一**步的返回值都参与最终判定。早先只检查了挂载点：挂载点删干净、
-// 但 CLSID 或 Approved 项删不掉时依旧返回 S_OK，调用方拿到 0 就报告「已注销」，
-// 而注册表里还留着指向本组件的残留 —— 这正是本轮要消灭的「虚假成功」。
-extern "C" HRESULT STDAPICALLTYPE DllUnregisterServer() try
+HRESULT ApplyRegistration(Change change, LPCWSTR requested = nullptr) try
 {
-    // 三项都跑完再下结论，不短路：注销是「尽量清干净」的操作，
-    // 因为前一项失败就跳过后面几项，会让残留比实际需要的更多。
-    bool mountsCleared = RegisterHandlers(false);
-
-    wchar_t clsid[64];
-    FormatClassId(clsid, 64);
-
-    std::wstring classPath = std::wstring(kClassesPrefix) + L"CLSID\\" + clsid;
-    bool inprocCleared = DeleteKeyTree(kMachineHive, (classPath + L"\\InprocServer32").c_str());
-    bool classCleared = DeleteKeyTree(kMachineHive, classPath.c_str());
-    bool approvedCleared = DeleteRegValue(HKEY_LOCAL_MACHINE,
-                                          L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Shell Extensions\\Approved",
-                                          clsid);
-
-    if (!mountsCleared || !inprocCleared || !classCleared || !approvedCleared)
-    {
-        // 留下可追踪的记录：调用方只能看到 SELFREG_E_CLASS，分不清是哪一项卡住的。
-        OutputDebugStringW(L"Auto7z: 注销未完全成功（挂载点/CLSID/InprocServer32/Approved 至少一项清理失败）\r\n");
-        return SELFREG_E_CLASS;
-    }
-
-    return S_OK;
+    return ChangeRegistration(change, requested);
 }
 catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
 catch (...) { return E_FAIL; }
+}
 
-// 主程序把自身路径写进登记项，外壳扩展启动子进程时优先用它，便携拷贝也能跟着走。
-extern "C" HRESULT STDAPICALLTYPE DllSetMainExePath(LPCWSTR path) try
+// 同时供主程序直接调用和 regsvr32 /n [/u] /i:"..." 调用。该操作本身不提权。
+extern "C" HRESULT STDAPICALLTYPE DllInstall(BOOL install, LPCWSTR command)
 {
-    if (path == nullptr || *path == L'\0') return E_INVALIDARG;
-
-    if (!WriteStringValue(kMachineHive, GetMainExeValueKey().c_str(), L"MainExePath", path))
-        return SELFREG_E_CLASS;
-    return S_OK;
+    if (!command || !*command) return E_INVALIDARG;
+    if (!install && wcscmp(command, L"Auto7z.UnregisterProduct") == 0)
+        return ApplyRegistration(Change::RemoveProduct);
+    return ApplyRegistration(install ? Change::Register : Change::RemoveOwn, command);
 }
-catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
-catch (...) { return E_FAIL; }
+
+extern "C" HRESULT STDAPICALLTYPE DllRegisterServer()
+{
+    return ApplyRegistration(Change::Register);
+}
+
+extern "C" HRESULT STDAPICALLTYPE DllUnregisterServer()
+{
+    return ApplyRegistration(Change::RemoveProduct);
+}
+
+// 保留旧版 ABI；不允许延迟到达的旧安装单独覆盖/清除另一安装的新入口。
+extern "C" HRESULT STDAPICALLTYPE DllSetMainExePath(LPCWSTR path)
+{
+    if (!path || !*path) return E_INVALIDARG;
+    return ApplyRegistration(Change::SetEntry, path);
+}
+
+extern "C" HRESULT STDAPICALLTYPE DllRemoveMainExePath()
+{
+    return ApplyRegistration(Change::RemoveEntry);
+}
 
 // 语言值写在 HKCU，组件下次建菜单时按它挑字符串资源。
 extern "C" HRESULT STDAPICALLTYPE DllSetLanguage(LPCWSTR language)
@@ -1691,34 +1840,3 @@ extern "C" HRESULT STDAPICALLTYPE DllSetLanguage(LPCWSTR language)
 
     return S_OK;
 }
-
-// 清掉登记项与它所在的键：留着空键会让后续查询读到空路径。
-//
-// 返回值必须如实反映：「删不掉却报 S_OK」正是 DllUnregisterServer 上方注释
-// 批评的那种虚假成功 —— 调用方拿到 0 就报告「已清理」，而注册表里还留着
-// 一个指向旧主程序的 MainExePath，下次右键仍会去启动那个已经不存在的 exe。
-//
-// 两步分开判：值的删除走 DeleteRegValue（它区分「本来就没有」与「删不掉」），
-// 键的删除单独判 —— 键里可能还有别的值，删不掉不算致命，但同样要如实报出来。
-extern "C" HRESULT STDAPICALLTYPE DllRemoveMainExePath() try
-{
-    std::wstring valuePath = GetMainExeValueKey();
-
-    bool valueGone = DeleteRegValue(kMachineHive, valuePath.c_str(), L"MainExePath");
-
-    // 键删不掉可能是「里面还有别的值」或「根本没权限」，两种都不该报成功：
-    // 前者说明我们留下了残骸，后者说明我们连状态都清不干净。
-    // ERROR_FILE_NOT_FOUND 视为成功（键本来就不存在）。
-    LONG keyResult = RegDeleteKeyExW(kMachineHive, valuePath.c_str(), KEY_WOW64_64KEY, 0);
-    bool keyGone = (keyResult == ERROR_SUCCESS || keyResult == ERROR_FILE_NOT_FOUND);
-
-    if (!valueGone || !keyGone)
-    {
-        OutputDebugStringW(L"Auto7z: 清理主程序路径登记未完全成功（值或键删除失败）\r\n");
-        return SELFREG_E_CLASS;
-    }
-
-    return S_OK;
-}
-catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
-catch (...) { return E_FAIL; }
