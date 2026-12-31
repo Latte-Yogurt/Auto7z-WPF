@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Text.RegularExpressions;
 
 class Case
 {
@@ -11,6 +12,25 @@ class Case
 
 class JsonRoundTripProbe
 {
+    // Independent lexical oracle for this flat, ASCII-keyed fixture. Consume
+    // entire strings so an escaped quote/key inside a value cannot match.
+    static bool HasToken(string json, string key, string expected)
+    {
+        const string member = @"\G\s*""(?<key>[a-zA-Z]+)""\s*:\s*(?<value>""(?:[^""\\]|\\.)*""|true|false|-?(?:0|[1-9][0-9]*))\s*(?<end>[,}])";
+        var names = new HashSet<string>();
+        var match = Regex.Match(json, @"\A\s*\{");
+        var pattern = new Regex(member);
+        bool found = false;
+        while (match.Success)
+        {
+            match = pattern.Match(json, match.Index + match.Length);
+            if (!match.Success || !names.Add(match.Groups["key"].Value)) return false;
+            if (match.Groups["key"].Value == key) found = match.Groups["value"].Value == expected;
+            if (match.Groups["end"].Value == "}")
+                return found && json.Substring(match.Index + match.Length).Trim().Length == 0;
+        }
+        return false;
+    }
     static int problems = 0;
     static void Check(string name, bool ok, string detail)
     {
@@ -20,7 +40,7 @@ class JsonRoundTripProbe
 
     static int Main(string[] a)
     {
-        if (a.Length < 2) { Console.WriteLine("usage: jsonrt.exe <Auto7z.exe> <workdir>"); return 2; }
+        if (a.Length != 1) { Console.WriteLine("usage: jsonrt.exe <Auto7z.exe>"); return 2; }
         AppDomain.CurrentDomain.AssemblyResolve += delegate(object s, ResolveEventArgs e)
         {
             string simple = new AssemblyName(e.Name).Name;
@@ -28,10 +48,20 @@ class JsonRoundTripProbe
             return File.Exists(p) ? Assembly.LoadFrom(p) : null;
         };
         Assembly asm = Assembly.LoadFrom(a[0]);
-        Type t = asm.GetType("Auto7z_WPF.Services.JsonConfig");
-        MethodInfo build = t.GetMethod("Build");
-        MethodInfo parse = t.GetMethod("Parse");
-        MethodInfo writeFile = t.GetMethod("WriteFile");
+        // In-memory codec only. Publication is a ConfigService transaction, not a JSON operation.
+        Type t = asm.GetType("Auto7z_WPF.Services.JsonConfig", true);
+        const BindingFlags api = BindingFlags.Public | BindingFlags.Static;
+        MethodInfo build = t.GetMethod("Build", api, null, new Type[] {
+            typeof(IReadOnlyList<KeyValuePair<string, string>>), typeof(IReadOnlyList<bool>) }, null);
+        MethodInfo parse = t.GetMethod("Parse", api, null, new Type[] { typeof(string) }, null);
+        if (build == null || build.ReturnType != typeof(string)
+            || parse == null || parse.ReturnType != typeof(Dictionary<string, string>))
+        {
+            Console.Error.WriteLine("!! Missing public JSON codec contract");
+            return 1;
+        }
+        Check("no parallel JSON publishing API", t.GetMember("WriteFile", api | BindingFlags.Instance
+            | BindingFlags.NonPublic).Length == 0, "");
 
         Console.WriteLine("=== Strict JSON grammar (configuration recovery gate) ===");
         foreach (string number in new[] { "0", "-0", "1", "-19", "0.25", "-12.50", "1e3", "1E+3", "-1.25e-3" })
@@ -55,6 +85,7 @@ class JsonRoundTripProbe
         cases.Add(new Case("Tab", "a\tb", false));
         cases.Add(new Case("Number", "2000", false));
         cases.Add(new Case("NegNumber", "-42", false));
+        cases.Add(new Case("LeadingZero", "007", false));
         cases.Add(new Case("BoolTrue", "True", true));
         cases.Add(new Case("BoolFalse", "False", true));
         cases.Add(new Case("Empty", "", false));
@@ -71,12 +102,23 @@ class JsonRoundTripProbe
         string json = (string)build.Invoke(null, new object[] { entries, bools });
         Console.WriteLine("--- generated JSON ---");
         Console.WriteLine(json);
+        foreach (var sample in new[] { new Case("Number", "2000", false), new Case("NegNumber", "-42", false) })
+        {
+            string field = "\"" + sample.Key + "\":";
+            Check(sample.Key + " stays unquoted", HasToken(json, sample.Key, sample.Val), "raw token");
+            Check(sample.Key + " rejects quoted", !HasToken("{" + field + "\"" + sample.Val + "\"}", sample.Key, sample.Val), "");
+            Check(sample.Key + " rejects duplicate", !HasToken("{" + field + sample.Val + "," + field + sample.Val + "}", sample.Key, sample.Val), "");
+            Check(sample.Key + " rejects missing", !HasToken("{\"Other\":" + sample.Val + "}", sample.Key, sample.Val), "");
+        }
+        Check("leading zero remains text", HasToken(json, "LeadingZero", "\"007\""), "raw token");
 
+        Check("bool tokens stay unquoted", HasToken(json, "BoolTrue", "true") && HasToken(json, "BoolFalse", "false"), "");
         Dictionary<string, string> back = parse.Invoke(null, new object[] { json }) as Dictionary<string, string>;
         Check("Parse can read back what Build wrote", back != null, "");
 
         if (back != null)
         {
+            Check("exact key count", back.Count == cases.Count, "");
             foreach (Case c in cases)
             {
                 string got;
@@ -88,7 +130,7 @@ class JsonRoundTripProbe
                 }
                 else if (c.Key == "Number" || c.Key == "NegNumber")
                 {
-                    Check("number " + c.Key + " stays unquoted", got == c.Val, "expect " + c.Val + " got " + got);
+                    Check("number " + c.Key + " round trip", got == c.Val, "expect " + c.Val + " got " + got);
                 }
                 else
                 {
@@ -96,31 +138,6 @@ class JsonRoundTripProbe
                 }
             }
         }
-
-        Console.WriteLine("");
-        Console.WriteLine("=== WriteFile boundary ===");
-        string work = a[1];
-        Directory.CreateDirectory(work);
-        string allowed = Path.Combine(work, "allowed");
-        Directory.CreateDirectory(allowed);
-
-        string good = Path.Combine(allowed, "ok.json");
-        try { writeFile.Invoke(null, new object[] { good, "{}", allowed }); Check("inside root writable", File.Exists(good), ""); }
-        catch (Exception ex) { Exception inner = ex is TargetInvocationException ? ex.InnerException : ex; Check("inside root writable", false, "threw: " + inner.Message); }
-
-        string bad = Path.Combine(work, "outside.json");
-        bool refused = false;
-        try { writeFile.Invoke(null, new object[] { bad, "{}", allowed }); }
-        catch (TargetInvocationException tie) { refused = tie.InnerException is UnauthorizedAccessException; }
-        catch { refused = true; }
-        Check("outside root refused", refused, refused ? "" : "no exception");
-        Check("outside root wrote nothing", !File.Exists(bad), "");
-
-        bool nullRefused = false;
-        try { writeFile.Invoke(null, new object[] { Path.Combine(work, "nullroot.json"), "{}", null }); }
-        catch (TargetInvocationException tie) { nullRefused = tie.InnerException is UnauthorizedAccessException; }
-        catch { nullRefused = true; }
-        Check("allowedRoot=null refused", nullRefused, "");
 
         Console.WriteLine("");
         Console.WriteLine(problems == 0 ? "PASS" : "TOTAL PROBLEMS: " + problems);

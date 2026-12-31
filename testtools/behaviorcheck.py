@@ -16,7 +16,7 @@
   BC2 D22 控制台密码必须真的写提示并读输入
   BC3 D23 命令行模式的失败必须**不**走弹窗分支
   BC4 D24 进度正则必须要求 `+` 标记（排除 7-Zip 的 `  0%` 与 `100% T`）
-  BC5 D25 右键菜单注册同步必须能被 SkipShellMenuSync 关掉
+  BC5 D25 模式提交后调用标准壳同步并另报实际结果，不允许跳过即成功
   BC6 D06 必须调用 AttachConsole(ATTACH_PARENT_PROCESS)
   BC7 D16 MessageWindow 的 Owner 必须经过 ResolveOwner 保护
   BC8 D22 控制台密码提示末尾必须有冒号（文案键带 `：`）
@@ -61,7 +61,7 @@ WATCHDOG_CS = SRC / "Services" / "WatchdogRunner.cs"
 WATCHDOG_PROJ = SRC / "Auto7z_WPF.Watchdog.csproj"
 
 # 每条：编号、维度、描述、文件名、判定
-# 判定用「字面子串包含」，不走正则 —— 源码里混着 C# 的转义（\s \+ \\），
+# 默认用「字面子串包含」，不走正则 —— 源码里混着 C# 的转义（\s \+ \\），
 # 用正则再转义一层极易出错（BC4 就踩过）。字面匹配没有这层歧义。
 CHECKS = [
     ("BC1", "D21", "拖拽判定要求「有路径 且 父进程是 explorer」",
@@ -77,12 +77,12 @@ CHECKS = [
      "CurrentRunMode == RunMode.Console"),
 
     ("BC4", "D24", "进度正则必须允许文件序号并只认 + / - 标记",
-     "Services/SevenZipService.cs",
+     "Services/CommandOutput.cs",
      r"(?:\s+\d+)?\s*[+\-]"),
 
-    ("BC5", "D25", "右键菜单注册同步必须能被 SkipShellMenuSync 关掉（仅 Debug）",
+    ("BC5", "D25", "模式提交与壳同步结果分开报告，两种构建均无跳过开关",
      "ViewModel/Auto7zViewModel.cs",
-     "if (SkipShellMenuSync) return true;"),
+     "ReportShellSyncResult"),
 
     ("BC6", "D06", "必须调用 AttachConsole(ATTACH_PARENT_PROCESS)",
      "Services/ConsoleAttach.cs",
@@ -130,20 +130,20 @@ CHECKS = [
      "GetProgressDisplayText(info.Stage, info.Percent)"),
 
     # BC14/BC15 护的是「测试工具不许动用户真实数据目录」这条边界。
-    # 起因是一次真实事故：portable 探针会递归删数据目录、还会驱动便携模式搬迁，
+    # 起因是一次真实事故：旧 portable 探针会递归删数据目录、还会驱动便携模式搬迁，
     # 不带改道变量跑一次就把用户的 %LOCALAPPDATA%\Auto7z 清掉重建了。
-    # 这两条断言保证「没改道就拒绝运行」那道闸门不会被后来的人顺手删掉。
+    # 退役入口既要保留改道前置，也要无条件阻断，不能执行旧测试的副作用。
     #
     # 路径写法：SRC 由命令行给出（默认是产品的 Auto7z_WPF 目录，变异测试会指向副本），
     # 所以 testtools 下的文件不能按 SRC 的相对路径找 —— 副本目录里没有 testtools。
     # 统一按本文件位置解析，与 SRC 无关。
-    ("BC14", "D31", "portable 探针必须要求 AUTO7Z_DATA_ROOT 改道才肯运行",
+    ("BC14", "D31", "portable 入口必须保留 AUTO7Z_DATA_ROOT 改道前置",
      str(HERE / "cs" / "portable" / "portable.cs"),
      "if (!EnsureIsolated()) return 4;"),
 
-    ("BC15", "D31", "portable 探针切换后必须核对数据目录没有落到真实位置",
+    ("BC15", "D31", "portable 入口无条件拒绝迁移，不应加载产品或操作文件系统",
      str(HERE / "cs" / "portable" / "portable.cs"),
-     "CheckNotRealData(dataDir, realData,"),
+     "BLOCKED_SAFE:"),
 
     # BC17/BC18 护的是 2.5.4 修掉的两条产物丢失路径。
     #
@@ -168,15 +168,11 @@ CHECKS = [
      "Services/LostWakeupGuard.cs",
      "if (_isWorkerAlive()) return;"),
 
-    # BC23 —— 看门狗不许在启动路径上起，只能在建锁成功之后起。
-    #
-    # 这一条是「无限递归」的结构性保证，不是风格偏好：
-    # 恢复实例（-recover）跑完 CleanupStaleTask 就退出，它永远走不到
-    # MarkTaskStarted；把 WatchdogLauncher.Start() 挪到 Application_Startup
-    # 一类的启动路径上，恢复实例也会起看门狗，环路立刻闭合。
-    # 断言盯的就是这个调用点，钉在 TaskStateService 里。
-    ("BC23", "D34", "看门狗只能在建锁成功之后启动（否则恢复实例会起看门狗，环路闭合）",
-     "Services/TaskStateService.cs",
+    # BC23 —— 两个主入口在启动时就监视，不等任务登记。-recover 先退出以断开递归；
+    # 看门狗等主进程退出才查归属锁，无锁不是失败，不拉起恢复实例。
+    # 任务登记只可补试启动时的创建失败，不能再无条件 Start。
+    ("BC23", "D34", "看门狗在恢复早退后、注入和命令行分流前启动，不在任务登记时启动",
+     "App.xaml.cs",
      "WatchdogLauncher.Start();"),
 
     # BC24 —— 看门狗拉起恢复实例时必须带上抑制变量。
@@ -216,19 +212,10 @@ CHECKS = [
      "Services/WatchdogRunner.cs",
      "if (parsed == ParseResult.NotForMe) RedirectToGui();"),
 
-    # BC28 —— 看门狗这一段不许碰任何产品类型（AppPaths / LogService / TaskStateService…）。
-    #
-    # 编译期它们同属一个程序集，编译器不会拦；靠这条静态断言拦。
-    # 理由不是洁癖：看门狗的全部意义是在「产品已经不正常」时仍然能跑。
-    # 一旦它去读 AppPaths 的数据目录、或借 LogService 写日志，
-    # 就顺带触发了那些类背后的一整条初始化链（搬迁写入闸、单实例、注册表探测），
-    # 其中任何一环被上次崩溃留在不确定状态，看门狗就跟着起不来 ——
-    # 而「起不来」恰恰是它唯一不该有的结局。
-    #
-    # 数据目录与日志目录都由命令行参数传进来，所以它确实不需要这些类。
-    ("BC28", "D34", "看门狗不许依赖产品类型（AppPaths/LogService/MigrationGate）",
+    # 命令行目录不是写入授权：只允许绑定程序核实过、确实存在的候选根。
+    ("BC28", "D34", "看门狗先验证候选根、固定并重绑日志；不加载 VM、UI 或恢复服务",
      "Services/WatchdogRunner.cs",
-     "!AppPaths."),
+     "BindDataDirectory"),
 
     # BC19/BC20 护的是 2.5.5 修的两条缺陷。
     #
@@ -267,8 +254,8 @@ CHECKS = [
     # 用户看到的正是「崩溃后残留没被删除」。
     # 断言要求：判定前必须先把组件释放出来。
     ("BC22", "D33", "完整性判定前必须先释放 7-Zip 组件（首次运行崩溃也能清理）",
-     "Services/SevenZipService.cs",
-     "EnsureComponentsQuietly();"),
+     "Services/ArchiveVerifier.cs",
+     "if (!SevenZipComponents.EnsureComponents(out _)) return ArchiveIntegrity.Unknown;"),
 
     # BC29 —— 三个 exe 各有各的图标，而且 wrapper 里那句必须在 Import 之后。
     #
@@ -292,20 +279,121 @@ CHECKS = [
      "Auto7z_WPF.csproj",
      "<ApplicationIcon>Yoimiya.ico</ApplicationIcon>"),
 
-    # BC30 —— 看门狗只往问题日志里写。
-    #
-    # 缺陷现场（实测回归）：看门狗最初每次任务都往**常规**日志写一行「开始监视」。
-    # 而产品的日志阈值由 ErrorLevel 配置管辖，看门狗读不到那份配置（见 BC28），
-    # 于是 `ErrorLevel=Error` 时常规日志里凭空多出 [INFO] 行 ——
-    # behavioral_check 的「ErrorLevel=Error 时日志里不出现 [INFO]」当场变红。
-    # 那条用例守的是「ErrorLevel 到底生效没有」，是真契约，不能让兜底组件绕过它。
-    #
-    # 所以规则简化成：看门狗只在真的有事发生时说话，而且只说问题。
-    # 每跑完一个正常任务就静默退场，一行都不写。
-    ("BC30", "D34", "看门狗只写问题日志（不许污染常规日志的级别契约）",
+    ("BC33", "CLI", "显式帮助优先于 GUI 拖放路径，不能把帮助请求交给任务队列",
+     "App.xaml.cs",
+     "bool shellMenuSemantics = !help && (fromShell || dragAndDrop);"),
+
+    # 实际等级和文件增量由进程对照检查；静态检查不把拼文件名当成分流证据。
+    ("BC30", "D34", "中继和看门狗用标准 WriteLog 和真实严重度，不自行过滤或写日志",
      "Services/WatchdogRunner.cs",
-     "Auto7z_Issue_"),
+     "WriteLog"),
 ]
+
+
+def shell_sync(text):
+    # 静态守卫，不实际注册。常规同模式早退不是同步成功；已切换仍须单报失败。
+    source = re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"', ' ', text, flags=re.S)
+    if 'SkipShellMenuSync' in source:
+        return False
+
+    def method(header):
+        found = re.findall(header + r'\s*\{(.*?)^        \}', source, re.M | re.S)
+        return re.sub(r'\s+', '', found[0]) if len(found) == 1 else ''
+
+    mode = method(r'public bool SetPortableMode\(bool portable\)')
+    report = method(r'private void ReportShellSyncResult\(bool portable, bool shellSyncOk\)')
+    required = ('using(MigrationGate.SuspendWrites()){',
+                'boolmoved=portable?DataDirectoryMover.MoveToPortable():DataDirectoryMover.MoveToLocal();',
+                'if(!moved){', 'ReportError(message);returnfalse;}',
+                '_isPortable=portable;AppPaths.IsPortable=portable;LogService.ResetLogFiles();',
+                'if(portableRootNotEmpty!=null){', 'portableRootNotEmpty));returnfalse;}',
+                'boolshellSyncOk=portable?ShellRegistrationService.UnregisterWithElevation():'
+                'ShellRegistrationService.RegisterWithElevation();ReportShellSyncResult(portable,shellSyncOk);returntrue;')
+    offsets = [mode.find(token) for token in required]
+    return (offsets[0] >= 0 and offsets == sorted(set(offsets)) and mode.endswith(required[-1])
+            and mode.startswith('if(portable==_isPortable)returntrue;') and mode.count('returntrue;') == 2
+            and mode.count('ShellRegistrationService.') == 2 and '#if' not in mode
+            and report == 'if(shellSyncOk)return;_logService.WriteLog(portable?:,LogService.ErrorLevel.Warning);')
+
+
+def portable_blocked(text):
+    # 钉住退役入口完整形状，包括 Main 外的字段初始化，不能仅凭有一行 return 判安全。
+    source = re.sub(r'(?m)^\s*//[^\n]*', '', text)
+    source = re.sub(r'\s+', '', source)
+    return bool(re.fullmatch(
+        r'usingSystem;usingSystem\.IO;classPortable\{staticboolEnsureIsolated\(\)\{'
+        r'stringroot=Environment\.GetEnvironmentVariable\("AUTO7Z_DATA_ROOT"\);'
+        r'return!string\.IsNullOrWhiteSpace\(root\)&&Path\.IsPathRooted\(root\);\}'
+        r'staticintMain\(\)\{Console\.Error\.WriteLine\("BLOCKED_SAFE:[^"\\]*"\);'
+        r'if\(!EnsureIsolated\(\)\)return4;return6;\}\}', source))
+
+
+def watchdog_root(text):
+    source = re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"', '', text, flags=re.S)
+    binding = re.search(r'private static void BindDataDirectory\(string directory\)\s*\{.*?^        \}',
+                        source, re.S | re.M)
+    if not binding:
+        return False
+    outer = re.sub(r'\s+', '', source[:binding.start()] + source[binding.end():])
+    body = re.sub(r'\s+', '', binding[0])
+    required = ('_log=null;', 'Path.Combine(AppPaths.GetPortableRootDirectory(),AppPaths.DataFolderName)',
+                'Path.Combine(AppPaths.GetLocalRootDirectory(),AppPaths.DataFolderName)',
+                'boolisPortable=string.Equals(directory,portable,StringComparison.OrdinalIgnoreCase);',
+                'if(!isPortable&&!string.Equals(directory,local,StringComparison.OrdinalIgnoreCase))return;',
+                'using(DataFileGuard.PinExistingDirectory(directory))', 'AppPaths.IsPortable=isPortable;',
+                'LogService.ResetLogFiles();', '_log=newLogService();')
+    offsets = [body.find(token) for token in required]
+    return (offsets[0] >= 0 and offsets == sorted(set(offsets)) and body.count('AppPaths.') == 5
+            and 'AppPaths.' not in outer and '_log=' not in outer
+            and 'BindDataDirectory(options.DataDirectory);RecordStart(options);' in outer
+            and 'BindDataDirectory(owned.DataDirectory);_log?.WriteLog(' in outer
+            and 'BindDataDirectory(directory);if(' in outer
+            and not re.search(r'\b(?:ConfigService|TaskStateService|MigrationGate|SingleInstanceService|Auto7zViewModel|'
+                              r'ShellRegistrationService|System\.Windows|Directory\.CreateDirectory)\b', source))
+
+
+def watchdog_writes(runner):
+    launcher = SRC / 'Services' / 'WatchdogLauncher.cs'
+    if not launcher.is_file():
+        return False
+    # 保留事件与环境值字面量；注释不能充当调用证据。
+    def compact(s):
+        return re.sub(r'\s+', '', re.sub(r'//[^\n]*|/\*.*?\*/', '', s, flags=re.S))
+
+    dog, relay = compact(runner), compact(launcher.read_text(encoding='utf-8'))
+    bypass = (r'SUPPRESS_INFO|ShouldSuppressInfo|ReadLogLevelConfig|MinLogLevel|ConfigFileReader|ConfigService|'
+              r'WriteDiagnostic|AppendLogLine|OpenLog\(|"Auto7z_|\.log"|StreamWriter|FileAccess\.(?:Write|ReadWrite)|'
+              r'FileMode\.(?:Append|Create|OpenOrCreate)|File\.(?:Append|Write|Create|OpenWrite)|Trace\.|Debug\.|'
+              r'\[(?:INFO|WARNING|ERROR)\]')
+    if re.search(bypass, dog + relay):
+        return False
+    events = re.findall(r'_log\?\.WriteLog\("WD\.([A-Z_]+)[^;]*?,LogService\.ErrorLevel\.(\w+)\);', dog)
+    expected = [('START', 'Info'), ('EXIT', 'Info'), ('EXIT', 'Info')] + [
+        (code, 'Warning') for code in ('UNKNOWN', 'OWNED', 'RECOVER', 'RECOVER_FAILED', 'NO_LOCK')]
+    return (sorted(events) == sorted(expected) and dog.count('.WriteLog(') == len(expected)
+            and relay.count('.WriteLog(') == 2 and 'newLogService().WriteLog(message,level);' in relay
+            and re.search(r'voidRecordRelay\([^{}]*\)\{try\{stringmessage=string\.Format\([^;]*"WD\.RELAY'
+                          r'[^;]*;newLogService\(\)\.WriteLog\(message,LogService\.ErrorLevel\.Info\);', relay)
+            and all('Log("WD.' + code in relay for code in ('MISSING', 'TIMEOUT', 'FAILED'))
+            and not re.search(r'Log\("WD\.[^;]*,LogService\.ErrorLevel\.(?!Warning)', relay))
+
+
+def watchdog_starts_at_startup(app, call):
+    # 同一条断言核对两个文件和实际次序；忽略注释、字符串及换行排版。
+    def code(text):
+        text = re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"', '', text, flags=re.S)
+        return re.sub(r'\s+', '', text)
+
+    task = SRC / 'Services' / 'TaskStateService.cs'
+    if not task.is_file() or call in code(task.read_text(encoding='utf-8')):
+        return False
+    app = code(app)
+    startup = app.partition('voidApplication_Startup(')[2].partition('privatevoid')[0]
+    guard = 'if(recover){TaskStateService.CleanupStaleTask();RunRecoveryOnly();return;}'
+    armed = startup.find(call)
+    return (app.count(call) == 1 and guard + call in startup
+            and 0 <= startup.find('AppPaths.IsPortable=') < startup.find('LogService.ResetLogFiles();') < startup.find(guard)
+            and armed < startup.find('if(feedPaths!=null)') < startup.find('RunConsolePipeline('))
 
 
 def main():
@@ -325,6 +413,10 @@ def main():
             failed.append((code, dim, desc, "文件不存在"))
             continue
         text = f.read_text(encoding="utf-8", errors="replace")
+        if rel == "ViewModel/Auto7zViewModel.cs":
+            # 正、反向约束都要覆盖同一类型的所有 partial 文件。
+            for part in sorted(f.parent.glob("Auto7zViewModel.*.cs")):
+                text += "\n" + part.read_text(encoding="utf-8", errors="replace")
 
         # 以 "!" 开头的 pattern 表示「该字面必须**不存在**」（反向断言）。
         # BC16 用它守住「两态重载不许回来」：正向断言只能证明某个写法在，
@@ -339,11 +431,30 @@ def main():
                 failed.append((code, dim, desc, "禁止的字面仍然存在"))
             continue
 
-        if pattern in text:
+        if code == 'BC5':
+            matched = shell_sync(text)
+        elif code == 'BC15':
+            matched = portable_blocked(text)
+        elif code == 'BC23':
+            matched = watchdog_starts_at_startup(text, pattern)
+        elif code == 'BC28':
+            matched = watchdog_root(text)
+        elif code == 'BC30':
+            matched = watchdog_writes(text)
+        else:
+            matched = pattern in text
+        if matched:
             print("  ✓  %-4s %-5s %s" % (code, dim, desc))
         else:
             print("  !! %-4s %-5s %s" % (code, dim, desc))
-            print("        %s 里找不到字面：%s" % (rel, pattern))
+            if code in ('BC5', 'BC15'):
+                print('        请核对同步结果、失败告警和旧测试入口的阻断契约')
+            elif code == 'BC23':
+                print("        请核对 Application_Startup 的恢复早退、启动顺序与 TaskStateService 调用点")
+            elif code in ('BC28', 'BC30'):
+                print("        请核对看门狗根绑定、事件级别及中继和监视器的写入路径")
+            else:
+                print("        %s 里找不到字面：%s" % (rel, pattern))
             failed.append((code, dim, desc, "关键判断缺失"))
 
     print()

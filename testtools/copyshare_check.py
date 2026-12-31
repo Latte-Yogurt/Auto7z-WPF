@@ -52,6 +52,10 @@ E.  运行时：临时文件确实落在目标目录内（同卷，File.Replace 
 只要它写在 using 外面。真正决定有没有窗口的是**它相对于 using 闭合的位置**。
 所以这里做括号配对求 using 的闭合点，再比下标。
 """
+# 2026-12-31 DL-43: 以下保留旧用例与反例作历史依据，不是可用驱动。
+# 在导入、准备目录和启动子进程之前硬阻断；切勿换用私有 Core 或伪造锁/凭据。
+raise SystemExit("BLOCKED_SAFE: retired private migration probe; fresh isolated public-transaction driver required")
+
 import json
 import os
 import subprocess
@@ -384,7 +388,7 @@ def main():
         # （句柄内无法删源、窗口重现）也 PASS。
         #
         # 现在两处都改成验实现细节：
-        body_copy = extract_method(body, "private static void CopyOneFile(")
+        body_copy = extract_method(body, "private static void CopyOneFileCore(")
         if body_copy is None:
             check("A'1 能定位 CopyOneFile 方法体", False, "方法签名变了")
         else:
@@ -422,11 +426,12 @@ def main():
         # ================= A'' 两阶段：先复制后清理（P1-2）=================
         print("\n【A''】整棵目录迁移必须是「先完整复制、再清理源」")
         check("A''1 CopyThenDeleteSource 先调 CopyTree（只复制）",
-              "CopyTree(sourceDirectory, targetDirectory);" in body)
+              "CopyTree(sourceDirectory, targetDirectory, copied);" in body)
         check("A''2 复制与清理是两次独立调用（清理在复制之后）",
-              body.find("CopyTree(sourceDirectory, targetDirectory);")
-              < body.find("DeleteSourceTree(sourceDirectory, sourceDirectory, targetDirectory);")
-              and body.find("DeleteSourceTree(sourceDirectory, sourceDirectory, targetDirectory);") > 0)
+              body.find("CopyTree(sourceDirectory, targetDirectory, copied);")
+              < body.find("!CopiedFilesUnchanged(copied)")
+              < body.find("DeleteSourceTree(sourceDirectory, sourceDirectory, targetDirectory, copied);")
+              and body.find("DeleteSourceTree(sourceDirectory, sourceDirectory, targetDirectory, copied);") > 0)
         check("A''3 CopyTree 内部不再删源文件（只复制）",
               extract_method(body, "private static void CopyTree(") is not None
               and "File.Delete(" not in extract_method(body, "private static void CopyTree("),

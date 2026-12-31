@@ -211,7 +211,7 @@ def run(cmd, cwd, data_root, timeout=240):
 def find_output(root, exts, exclude):
     """在 root 下找指定后缀的产物，排除 exclude 子树。
 
-    用 startswith 而不是精确后缀集合：tar 格式在 Zstd 开启时产出的是
+    按候选后缀逐个做 endswith 匹配。tar 格式在 Zstd 开启时产出的是
     「.tar.zst」而不是「.tar」，只匹配 .tar 会漏检（实测踩到过）。
     """
     found = []
@@ -314,8 +314,8 @@ def test_format(ext_list, label):
 def test_special_paths():
     """带特殊字符的真实文件路径能否正确压缩解压。
 
-    这条直接对应报告 §三-1「路径中有空格 / 中文 / 括号 / 路径以反斜杠结尾」。
-    只要 Quote() 有任何一处漏翻，这里就会失败。
+    本例验证含空格、中文、括号和加号的目录与文件名能否往返。
+    路径末尾的反斜杠另见 Quote 反射用例表，不由本例覆盖。
     """
     base = Path(tempfile.mkdtemp(prefix="Auto7zTest_spec_"))
     try:

@@ -29,6 +29,8 @@ r"""测试套件的入口引导：在**导入配置工具之前**把产品数据
 """
 import os
 import shutil
+import stat
+import re
 from pathlib import Path
 
 # 与 config_guard.DATA_ROOT_ENV 一致。这里各自写一份而不是 import：
@@ -40,18 +42,74 @@ MARKER = "Auto7zTest_data"
 
 
 def isolated_root(suite):
-    """算出（不创建）某个套件的隔离数据根目录。"""
-    return Path(os.environ.get("TEMP", r"C:\Windows\Temp")) / MARKER / str(suite)
+    """仅接受单段套件名；不允许驱动器、路径分隔符、设备名或尾点。"""
+    temp = Path(os.environ.get("TEMP", ""))
+    name = str(suite)
+    if (not temp.is_absolute() or ".." in temp.parts or suite is None
+            or not re.fullmatch(r"[\w-][\w.-]*", name) or name.endswith(".")
+            or (os.path.isreserved(name) if hasattr(os.path, "isreserved") else Path(name).is_reserved())):
+        raise RuntimeError("TEMP 或套件名无效: %s / %s" % (temp, name))
+    return temp / MARKER / name
+
+
+def _plain(path, *, optional=False, directory=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return False
+        raise
+    if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+            or (directory and not stat.S_ISDIR(info.st_mode))):
+        raise RuntimeError("拒绝链接、重解析点或异常目录: %s" % path)
+    return True
+
+
+def _check_root(root, *, create=False):
+    if root != isolated_root(root.name):
+        raise RuntimeError("拒绝非标准套件路径: %s" % root)
+    temp = root.parent.parent
+    for parent in (*reversed(temp.parents), temp):
+        _plain(parent, directory=True)
+    expected = temp.resolve(strict=True) / MARKER / root.name
+    for path in (root.parent, root):
+        if not _plain(path, optional=create, directory=True):
+            path.mkdir()  # 并发抢建时直接失败，不接管既有路径
+            _plain(path, directory=True)
+    if root.resolve(strict=True) != expected:
+        raise RuntimeError("套件根解析越界: %s" % root)
 
 
 def _assert_safe(path):
-    """删除前确认目标确实是受控临时目录：在 %TEMP% 之下、且路径带标记串。"""
-    temp = Path(os.environ.get("TEMP", r"C:\Windows\Temp")).resolve()
-    target = path.resolve()
-    if not str(target).lower().startswith(str(temp).lower()):
-        raise RuntimeError("拒绝删除 %%TEMP%% 之外的目录: %s" % target)
-    if MARKER not in target.parts:
-        raise RuntimeError("拒绝删除不带标记串的目录: %s" % target)
+    root = Path(path)
+    def scan_error(exc):
+        raise exc
+    try:
+        _check_root(root)
+        for base, dirs, files in os.walk(root, followlinks=False, onerror=scan_error):
+            for name in dirs + files:
+                _plain(Path(base) / name)
+    except OSError as exc:
+        raise RuntimeError("无法检查目标树，拒绝删除: %s (%s)" % (root, exc)) from exc
+
+
+def _prepare_root(suite, reset=False):
+    root = isolated_root(suite)
+    _check_root(root, create=True)
+    _assert_safe(root)
+    if reset and any(root.iterdir()):
+        # 只重置本工具写过归属标记的套件；不接管旧版非空目录。
+        owner = root / ".auto7z-test-suite"
+        if not owner.is_file() or owner.read_bytes() != root.name.encode():
+            raise RuntimeError("缺少匹配的套件归属标记，拒绝重置: %s" % root)
+        shutil.rmtree(str(root))
+        root.mkdir()  # 未删净或被并发重建都会失败
+        _check_root(root)
+    if not any(root.iterdir()):
+        with (root / ".auto7z-test-suite").open("xb") as f:
+            f.write(root.name.encode())
+    _plain(root / "Auto7z", optional=True, directory=True)
+    return root
 
 
 def isolate_data_root(suite, reset=True):
@@ -66,13 +124,9 @@ def isolate_data_root(suite, reset=True):
     就要 `set_cfg(...)` 直接写配置，父目录不存在会抛 FileNotFoundError。
     预先建一个空目录不会改变产品行为 —— 它本来就会在启动时创建这个目录。
     """
-    root = isolated_root(suite)
-
-    if reset and root.exists():
-        _assert_safe(root)
-        shutil.rmtree(str(root), ignore_errors=True)
-
-    (root / "Auto7z").mkdir(parents=True, exist_ok=True)
+    root = _prepare_root(suite, reset)
+    (root / "Auto7z").mkdir(exist_ok=True)
+    _plain(root / "Auto7z", directory=True)
     os.environ[DATA_ROOT_ENV] = str(root)
     return root
 
@@ -84,11 +138,11 @@ def child_env(suite=None, base=None):
     「嵌套调用的互斥体继承」和「数据目录隔离」两件事。
     """
     env = dict(base) if base is not None else os.environ.copy()
-    if env.get(DATA_ROOT_ENV):
-        return env
-
-    root = isolated_root(suite) if suite else Path(env.get(DATA_ROOT_ENV, ""))
-    if suite:
-        root.mkdir(parents=True, exist_ok=True)
+    if suite is not None:
+        # 显式 suite 表示调用方要求独立 root，必须覆盖父进程继承的 root；
+        # 否则 crashrecover/splitvol 会悄悄写回 regress/systemtest 根。
+        root = _prepare_root(suite)
         env[DATA_ROOT_ENV] = str(root)
+    elif env.get(DATA_ROOT_ENV):
+        return env
     return env

@@ -51,6 +51,7 @@ r"""看门狗（Auto7zWatchdog.exe）专项测试。
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -63,6 +64,7 @@ sys.dont_write_bytecode = True
 from projectpaths import project_root  # noqa: E402
 from product_naming import is_product_dir_name  # noqa: E402
 from safe_ops import SafeTemp, safe_rmtree  # noqa: E402
+import log_evidence as logs  # noqa: E402
 
 # 数据目录改道必须早于 config_guard 导入（理由见 test_env 的模块文档）。
 from test_env import isolate_data_root
@@ -275,33 +277,21 @@ def dir_files(d):
     return out
 
 
-def read_issue_log():
-    """读问题日志全文。看门狗只往这一份里写（见产品 README）。"""
-    logs = LOCAL / "Logs"
-    if not logs.is_dir():
-        return ""
-    text = []
-    for p in sorted(logs.glob("*Issue*.log")):
-        try:
-            text.append(p.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
+def recovery_chain(rows, pid):
+    """The relay, confirmed start, ownership and recovery request must describe this same target."""
+    actual, contexts = [], set()
+    for level, text in rows:
+        if 'WD.' not in text:
             continue
-    return "\n".join(text)
-
-
-def read_normal_log():
-    logs = LOCAL / "Logs"
-    if not logs.is_dir():
-        return ""
-    text = []
-    for p in sorted(logs.glob("Auto7z_*.log")):
-        if "Issue" in p.name:
-            continue
-        try:
-            text.append(p.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            continue
-    return "\n".join(text)
+        event = re.fullmatch(r'WD\.([A-Z_]+) (trace=[0-9a-f]{32} targetPid=' + str(pid)
+                             + r' targetUtc=[0-9T:.-]+Z) (.+)', text)
+        if not event or (event[1] == 'RECOVER' and not (event[3].startswith('launcher=provided ')
+                                                        and event[3].endswith(' -recover'))):
+            return False
+        actual.append((level, event[1]))
+        contexts.add(event[2])
+    return len(contexts) == 1 and sorted(actual) == [
+        ('INFO', 'RELAY'), ('INFO', 'START'), ('WARNING', 'OWNED'), ('WARNING', 'RECOVER')]
 
 
 # ---------------------------------------------------------------------------
@@ -439,16 +429,8 @@ def scenario_c(res, app):
     clean_state()
     kill_all_products()
 
-    # **把日志目录整个清掉。**
-    #
-    # 前面几个场景（尤其是 A3 临时改名看门狗）会在同一个数据目录里留下日志。
-    # 不清的话，「常规日志里有没有 INFO」这条断言测的其实是**前面场景**的
-    # 输出，与本场景无关 —— 本轮实测就是这么红的：C5 看到 272 字符，
-    # 全部来自 A 场景；C6 看到的问题日志来自 A3 的「未找到 Auto7zWatchdog.exe」。
-    # 断言本身是对的，但对象错了。
-    logs = LOCAL / "Logs"
-    if logs.is_dir():
-        safe_rmtree(logs)
+    # 不清场：同名旧文件必须原样保留，只验本轮字节增量。
+    baseline = logs.snapshot_logs(LOCAL)
 
     # ErrorLevel 设成最高：常规日志里本来就不该有任何 INFO。
     set_cfg(ErrorLevel="Error")
@@ -468,27 +450,12 @@ def scenario_c(res, app):
     leftover = product_dirs(work)
     res.add("C4 正常完成后产物目录保留", len(leftover) == 1, "%d 个" % len(leftover))
 
-    # 关键：看门狗不许往常规日志里写任何一行。
-    #
-    # 判据只认**看门狗自己的话**（"看门狗"这个前缀），不认「有没有 [INFO]」。
-    #
-    # 为什么不能一刀切地说「ErrorLevel=Error 就不许有任何 INFO」：
-    # 产品在**启动路径**上有一批 INFO 是跑在配置读出来**之前**的 ——
-    # 比如「崩溃恢复开始」「分卷大小设为 0」这两条，它们发生的时候
-    # ErrorLevel 还没从 Auto7z.json 里读出来，日志器用的是默认阈值。
-    # 那是产品自己的既有行为，与看门狗无关；拿它来断言看门狗会让这条用例
-    # 变成「测别的东西」（本轮实测：C5 红在 272 字符上，全是产品的启动行）。
-    #
-    # 真正要守住的是：**看门狗一行都不许往这个文件里写。**
-    normal = read_normal_log()
-    res.add("C5 看门狗没往常规日志写任何一行",
-            "看门狗" not in normal,
-            "常规日志%d字符，含看门狗=%s" % (len(normal), "看门狗" in normal))
-    # 正常路径上也不该往问题日志写东西。
-    issue = read_issue_log()
-    res.add("C6 正常路径不产生看门狗问题日志",
-            "看门狗" not in issue,
-            "问题日志%d字符，含看门狗=%s" % (len(issue), "看门狗" in issue))
+    after = logs.snapshot_logs(LOCAL)
+    res.add("C5 Error 档所有来源均无常规增量",
+            {k: v for k, v in baseline.items() if '_Issue_' not in k} ==
+            {k: v for k, v in after.items() if '_Issue_' not in k})
+    rows = logs.log_delta(baseline, after, 'Error')
+    res.add("C6 正常成功路径也没有新增问题日志", not rows, "增量 %d 条" % len(rows))
 
 
 # ---------------------------------------------------------------------------
@@ -509,9 +476,7 @@ def scenario_d(res, app):
     clean_state()
     kill_all_products()
 
-    logs = LOCAL / "Logs"
-    if logs.is_dir():
-        safe_rmtree(logs)
+    baseline = logs.snapshot_logs(LOCAL)
 
     # **必须分卷。**
     #
@@ -578,6 +543,7 @@ def scenario_d(res, app):
             return
 
         before = dir_files(outdir)
+        task = logs.capture_task(LOCAL)
         res.add("D1 强杀前已有残片写在盘上", len(before) > 0,
                 "%d 个文件：%s" % (len(before),
                                    ", ".join(Path(f).name for f in before[:3])))
@@ -606,13 +572,10 @@ def scenario_d(res, app):
                 wait_until(lambda: len(watchdog_procs()) == 0, timeout=60),
                 "残留=%s" % (watchdog_procs() or "无"))
 
-        # 清理动作必须留痕 —— 用户在反馈里能交上来的就是这份问题日志。
-        issue = read_issue_log()
-        res.add("D5 看门狗的动作写进了问题日志",
-                "看门狗" in issue and "终止" in issue,
-                "问题日志%d字符" % len(issue))
-        res.add("D6 日志里带上了被清理的目录路径",
-                outdir.name in issue, "查找=%s" % outdir.name)
+        rows = logs.log_delta(baseline, logs.snapshot_logs(LOCAL), 'Info')
+        res.add("D5 本次中继、监视、锁匹配与恢复请求同 trace 且分流正确", recovery_chain(rows, proc.pid))
+        logs.check_recovery(res, "D6 同一 recoveryId 先记依据再记实际处置且目录匹配", LOCAL,
+                            baseline, outdir, task)
 
         # 恢复实例绝不常驻：它跑完就该退，进程表里不该留下 Auto7z.exe。
         res.add("D7 恢复实例跑完就退出（不常驻）",

@@ -26,6 +26,34 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 class OwnerRecoveryProbe {
+    private static bool Witness(Type service, string dir, string job, string plan, bool holdFiles)
+    {
+        Type receipt = service.Assembly.GetType("Auto7z_WPF.Services.ArchiveReceipt");
+        if (receipt == null) return false;
+        var streams = new System.Collections.Generic.List<FileStream>();
+        try
+        {
+            if (holdFiles)
+            {
+                foreach (string file in Directory.GetFiles(dir))
+                {
+                    if (Path.GetFileName(file) != ".auto7z-owner")
+                        streams.Add(new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete));
+                }
+            }
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            object record = Activator.CreateInstance(receipt, flags, null, new object[] { Path.Combine(dir, ".auto7z-owner"), job, plan }, null);
+            using (var writer = System.Diagnostics.Process.GetCurrentProcess())
+                receipt.GetMethod("Observe", flags).Invoke(record, new object[] { writer });
+        }
+        finally
+        {
+            foreach (var stream in streams) stream.Dispose();
+        }
+        string[] lines = File.ReadAllLines(Path.Combine(dir, ".auto7z-owner"));
+        return lines.Length == 4 && lines[3].StartsWith("files-v1:", StringComparison.Ordinal);
+    }
+
  static Type S;
  static object Call(string name, BindingFlags flags, params object[] args) {
   return S.GetMethod(name, flags).Invoke(null, args);
@@ -57,9 +85,10 @@ class OwnerRecoveryProbe {
 
    string locked=Path.Combine(data,"locked_压缩文件_1234567890abcdef");
    Directory.CreateDirectory(locked);
-   File.WriteAllText(Path.Combine(locked,".auto7z-owner"),"job123\n",new UTF8Encoding(false));
-   string payload=Path.Combine(locked,"payload.bin"); File.WriteAllText(payload,"payload");
-   object failedDelete;
+   File.WriteAllText(Path.Combine(locked,".auto7z-owner"),"job123\n2026-12-16T00:00:00Z\narchive:payload.7z\n",new UTF8Encoding(false));
+   string payload=Path.Combine(locked,"payload.7z.002"); File.WriteAllText(payload,"payload");
+   if(!Witness(S,locked,"job123","payload.7z",true)) throw new Exception("Missing writer receipt");
+    object failedDelete;
    using(var hold=new FileStream(payload,FileMode.Open,FileAccess.Read,FileShare.None)) {
     failedDelete=Call("DeleteOutputDirectory",BindingFlags.NonPublic|BindingFlags.Static,locked,"job123");
    }

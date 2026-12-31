@@ -4,8 +4,8 @@ r"""测试用的配置隔离与运行闸门。
 
 为什么需要它
 ------------
-被测程序把状态存在这几个地方，测试跑完必须原样还回去，否则下一轮测试
-（甚至用户自己跑程序）会读到一个被测试改过的配置：
+以下是产品状态位置与历史隔离风险，并非本工具的还原清单。
+测试若污染这些位置，下一轮测试或用户自己运行程序时可能读到被改过的配置：
 
   1. %LOCALAPPDATA%\Auto7z\Auto7z.json        普通模式配置
   2. <exe 目录>\.config\Auto7z\              便携模式的数据目录
@@ -16,10 +16,10 @@ r"""测试用的配置隔离与运行闸门。
 都搬到 exe 旁边。实测确认过：留一份这样的文件在那儿，之后每一条测试读到的
 都是它，而测试改的却是 %LOCALAPPDATA% 那份 —— 表现成一大片查不出原因的失败。
 
-另外，产品是单实例的，而且所有测试共用同一份配置。两个测试同时跑会互相
-改对方的配置、还会把任务交接给对方的实例（实测并行跑出的 23 项失败全是假失败）。
-`claim_checkout()` 用一个命名互斥体把这个坑堵死 —— 四个套件共用**同一个名字**
-（`Auto7zTest_shared`），因为它们驱动的是同一个单实例产品，名字不同等于没有保护。
+另外，产品是单实例的。并行测试若共用配置，可能相互覆盖；即使隔离配置，
+也可能把任务交接给对方的实例（实测并行跑出的 23 项失败全是假失败）。
+`claim_checkout()` 提供命名互斥体；驱动同一单实例产品的套件应使用同一个名字
+（默认 `Auto7zTest_shared`），不同名称之间没有互斥保护。
 
 嵌套调用要能继承，否则会把父进程锁在外面
 ------------------------------------------
@@ -37,8 +37,8 @@ r"""测试用的配置隔离与运行闸门。
     mutex = claim_checkout()
     if mutex is None: 退出（已有别的套件在跑）
 
-    guard = ConfigGuard(app_path)          # app_path 是被测 exe
-    if not guard.prepare(clear=False):     # 检测便携配置等
+    guard = ConfigGuard(app_path)          # 构造前须按下文设置当前进程的隔离数据根
+    if not guard.prepare():                # 检测便携配置等
         退出
 
     token = guard.join_chain()             # 加入配置链
@@ -53,16 +53,16 @@ r"""测试用的配置隔离与运行闸门。
     subprocess.run([sys.executable, "splitvol_test.py", "--app", app],
                    env=child_env_with_inherited_checkout())
 
-单独使用（手工清空配置，跑完还原）：
+单独使用（在已设置隔离根的环境中查看配置现状）：
 
-    python config_guard.py --app "<exe>" --clear
-    python config_guard.py --app "<exe>" --purge-portable   # 删掉 exe 旁的便携数据
+    python config_guard.py --app "<exe>" --show
+    # --clear / --purge-portable 是 BLOCKED_SAFE，不由此入口执行
 
 安全边界
 --------
-这里动的是**真实配置**，不是临时产物，所以不能套 safe_ops 的 %TEMP% 白名单。
-改用「路径必须与计算结果逐字相等」的窄校验：只认那两个算出来的绝对路径，
-不接受通配、不接受拼出来的近似路径，删除前还要确认目录里没有源码类文件。
+构造前须在当前进程设置 AUTO7Z_DATA_ROOT，指向已创建且能通过校验的
+`%TEMP%\Auto7zTest_data\<name>`。只快照和还原隔离根下的普通配置，不还原注册表。
+exe 旁存在 `.config` 就拒绝测试，不自动清理或还原便携数据。
 """
 
 import argparse
@@ -70,6 +70,7 @@ import ctypes
 import json
 import os
 import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -82,10 +83,47 @@ PORTABLE_ROOT = ".config"
 # 设成绝对路径时，产品的普通模式数据目录挂到它下面而不是 %LOCALAPPDATA%。
 DATA_ROOT_ENV = "AUTO7Z_DATA_ROOT"
 
-# 源码类扩展名：目录里有这些就说明路径是源码树而不是产品数据目录，拒绝删除。
+# _looks_like_source_tree 用于识别疑似源码树的扩展名；不作为本模块删除配置的判据。
 SOURCE_EXTS = {
     ".cs", ".py", ".cpp", ".h", ".xaml", ".csproj", ".sln", ".def", ".rc",
 }
+
+
+class SuiteDiagnostics:
+    """每个单入口套件单独计数；仅保护诊断写入，不代理业务 I/O。"""
+    def __init__(self, printer):
+        self.printer = printer
+        self.failures = 0
+
+    def _write(self, channel, *values):
+        try:
+            stream = getattr(sys, channel)
+            if stream is None:  # print(file=None) 会悄悄改用 stdout。
+                raise OSError("诊断流不可用")
+            self.printer(*values, file=stream, flush=True)
+        except Exception as fault:
+            self.failures += 1
+            return type(fault).__name__
+
+    def out(self, *values):
+        fault = self._write("stdout", *values)
+        if fault:
+            self._write("stderr", "诊断失败: stdout", fault)
+
+    def error(self, label, kind=None, *, primary=None):
+        # 只允许阶段标签和异常类型进入回退/注记，不复制异常文本、配置或业务输出。
+        values = (label,) if kind is None else (label, kind)
+        fault = self._write("stderr", *values)
+        if fault:
+            note = "诊断失败: stderr " + fault
+            if kind is not None:
+                note += "；%s %s" % (label, kind)
+            self._write("stdout", note)
+            if primary is not None and hasattr(BaseException, "add_note"):
+                try:
+                    BaseException.add_note(primary, note)
+                except Exception:  # 自定义异常可能已有不合法的 __notes__。
+                    self.failures += 1
 
 
 class ConfigGuardError(Exception):
@@ -96,19 +134,60 @@ def _norm(p):
     return Path(os.path.abspath(os.path.realpath(str(p))))
 
 
+def _plain(path, *, file=False, optional=False):
+    """先查词法路径，只有明确不存在才允许跳过。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return False
+        raise ConfigGuardError("隔离路径不存在: %s" % path)
+    except OSError as exc:
+        raise ConfigGuardError("无法核验路径: %s (%s)" % (path, exc)) from exc
+    expected = stat.S_ISREG if file else stat.S_ISDIR
+    if (not expected(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+            or (file and info.st_nlink != 1)):
+        raise ConfigGuardError("拒绝链接、重解析点或异常类型: %s" % path)
+    return True
+
+
+def _check_chain(path, *, file=False):
+    if not path.is_absolute() or ".." in path.parts:
+        raise ConfigGuardError("不是明确的绝对路径: %s" % path)
+    for parent in reversed(path.parents):
+        _plain(parent)
+    _plain(path, file=file)
+
+
+def _require_isolated_data_root():
+    root = Path(os.environ.get(DATA_ROOT_ENV, ""))
+    temp = Path(os.environ.get("TEMP", ""))
+    if (not temp.is_absolute() or root.parent != temp / ISOLATED_ROOT_NAME
+            or root.name.endswith((".", " ")) or (os.path.isreserved(root.name) if hasattr(os.path, "isreserved") else root.is_reserved())):
+        raise ConfigGuardError("未指定有效的独占数据根，拒绝使用真实配置: %s" % root)
+    _check_chain(root)
+    try:
+        if root.resolve(strict=True) != temp.resolve(strict=True) / ISOLATED_ROOT_NAME / root.name:
+            raise ConfigGuardError("数据根解析越界: %s" % root)
+    except OSError as exc:
+        raise ConfigGuardError("无法解析数据根: %s" % exc) from exc
+    return root
+
+
+def _local_path(root):
+    cfg = root / DATA_FOLDER / CONFIG_FILE
+    _plain(cfg.parent, optional=True)
+    _plain(cfg, file=True, optional=True)
+    try:
+        if cfg.resolve() != root.resolve(strict=True) / DATA_FOLDER / CONFIG_FILE:
+            raise ConfigGuardError("配置路径解析越界: %s" % cfg)
+    except OSError as exc:
+        raise ConfigGuardError("无法解析配置路径: %s" % exc) from exc
+    return cfg
+
+
 def local_config_path():
-    """产品普通模式配置文件的路径。
-
-    被测程序的数据目录由 AUTO7Z_DATA_ROOT 改道（见上面「数据目录隔离」），
-    所以这里必须读同一个变量来算路径 —— 硬编码 %LOCALAPPDATA%\\Auto7z\\Auto7z.json
-    会让快照 / 清空 / 还原全部落到用户真实的那份文件上，
-    而产品实际读写的是临时目录里那份，两边永远对不上。
-    """
-    root = os.environ.get(DATA_ROOT_ENV)
-    if root and os.path.isabs(root):
-        return _norm(Path(root) / DATA_FOLDER / CONFIG_FILE)
-
-    return _norm(Path(os.environ["LOCALAPPDATA"]) / DATA_FOLDER / CONFIG_FILE)
+    return _local_path(_require_isolated_data_root())
 
 
 def portable_data_dir(exe_path):
@@ -130,7 +209,7 @@ def _looks_like_source_tree(directory):
     return False
 
 
-# 四个套件共用同一个互斥体：产品是单实例的，两套测试同时跑会互相抢实例、
+# 驱动同一单实例产品的套件应共用同一个互斥体，否则同时跑会互相抢实例、
 # 把任务交接给对方，症状是一大片查不出原因的假失败（实测并行跑出过 23 项假失败）。
 # 只隔离「配置」是不够的 —— 互斥体也必须统一，否则两个套件仍会同时驱动产品。
 CHECKOUT_NAME = "Auto7zTest_shared"
@@ -213,8 +292,8 @@ ISOLATED_ROOT_NAME = "Auto7zTest_data"
 def isolated_data_root(name="shared"):
     """取（并确保存在）一个受控的数据根目录：%TEMP%\\Auto7zTest_data\\<name>。
 
-    每个套件用自己的子目录，套件之间不会互相覆盖配置；同一套件内的所有子进程
-    共用同一个，产品写出来的配置彼此可见（有些用例要读回上一轮写的值）。
+    不同套件应传不同的 name；同名调用会共用目录（默认 shared）。
+    需要读回上一轮配置的子进程应沿用同一个根。
     """
     root = Path(os.environ.get("TEMP", r"C:\Windows\Temp")) / ISOLATED_ROOT_NAME / name
     root.mkdir(parents=True, exist_ok=True)
@@ -237,9 +316,9 @@ class ConfigGuard(object):
 
     snapshot()  原样保留配置字节（含换行符），restore() 一对一还回去
     clear()     删掉配置，让产品下次启动重建一份默认值（这才是「清空配置」）
-    purge_portable()  删掉 exe 旁的便携数据目录
+    purge_portable()  禁止自动清理便携目录
 
-    链式用法（多个测试接着跑时用这套，不要各自还原）:
+    链式用法（先在当前进程设置已核验的隔离数据根，多个测试接着跑时统一还原）：
         guard = ConfigGuard(app)
         token = guard.join_chain()      # 第一个进来的负责记下原始配置
         try:
@@ -263,12 +342,45 @@ class ConfigGuard(object):
     CHAIN_FILE_NAME = "Auto7zTest_config_chain.json"
 
     def __init__(self, exe_path, verbose=True):
-        self.exe_path = Path(exe_path)
+        self.exe_path = Path(exe_path).absolute()
         self.exe_dir = self.exe_path.parent
-        self.local_cfg = local_config_path()
-        self.portable_dir = portable_data_dir(exe_path)
+        self.data_root = _require_isolated_data_root()
+        self.local_cfg = _local_path(self.data_root)
+        self.portable_dir = self.exe_dir / PORTABLE_ROOT / DATA_FOLDER
         self.portable_cfg = self.portable_dir / CONFIG_FILE
         self.verbose = verbose
+        self._binding = self._identity()
+        self._ticket = None
+        self._writers = []
+        self._work = None
+
+    def _identity(self):
+        _check_chain(self.exe_path, file=True)
+        binding = []
+        for path in (self.data_root, self.exe_dir, self.exe_path):
+            try:
+                info = path.stat()
+            except OSError as exc:
+                raise ConfigGuardError("无法核验目录/入口身份: %s" % exc) from exc
+            if not info.st_ino:
+                raise ConfigGuardError("无法确定目录/入口身份: %s" % path)
+            binding.append((path, info.st_dev, info.st_ino))
+        return tuple(binding)
+
+    def _check_binding(self):
+        root = _require_isolated_data_root()
+        if (root != self.data_root or self.local_cfg != _local_path(root)
+                or self.exe_dir != self.exe_path.parent or self._identity() != self._binding):
+            raise ConfigGuardError("隔离根、配置或被测副本已变化，拒绝操作")
+
+    def _portable_present(self):
+        try:
+            (self.exe_dir / PORTABLE_ROOT).lstat()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise ConfigGuardError("无法判定 exe 旁 .config: %s" % exc) from exc
+        return True
 
     # ------------------------------------------------------------ 链式会话
     @staticmethod
@@ -288,8 +400,9 @@ class ConfigGuard(object):
         绝不覆盖那份原始快照 —— 这正是旧做法出问题的根源：每个工具都"还原到自己开始那刻"，
         而那一刻往往已经是被上一个工具改过的状态，于是越还原越偏。
 
-        链文件读到损坏时按"没有链"处理并重建，不抛异常 —— 宁可多留一份快照也不要让测试跑不起来。
+        读取或 JSON 解析失败、顶层不是字典或缺 original 时按无链重建；其他错误仍可能抛出。
         """
+        self._assert_isolated_environment()
         path = self._chain_path()
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -316,6 +429,7 @@ class ConfigGuard(object):
 
     def leave_chain(self, token):
         """离开配置链。只有最后一个成员离开时才把原始配置还回去。"""
+        self._assert_isolated_environment()
         path = self._chain_path()
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -359,10 +473,10 @@ class ConfigGuard(object):
 
     # ------------------------------------------------------------ 现状描述
     def describe(self):
+        self._check_binding()
         lines = ["  普通配置: %s%s" % (self.local_cfg, "" if self.local_cfg.exists() else "（不存在）")]
-        if self.portable_cfg.exists():
-            lines.append("  !! 便携配置: %s" % self.portable_cfg)
-            lines.append("     它存在时产品判定为便携版，会完全无视普通配置 —— 必须先清掉")
+        if self._portable_present():
+            lines.append("  !! exe 旁存在 .config，拒绝测试；不读取或清理便携数据")
         return "\n".join(lines)
 
     # ------------------------------------------------------------ 自检
@@ -371,93 +485,226 @@ class ConfigGuard(object):
 
         便携配置在时会顶掉普通配置，测试改了半天其实改的是另一份。
         默认只报告并拒绝运行（静静删掉用户真实的便携数据太危险），
-        显式给 purge_portable=True 才清掉，且清前要过窄校验。
+        即使传入 purge_portable=True 也不在普通测试路径自动清掉；
+        便携标识存在时 fail-closed，危险 CLI 由 BLOCKED_SAFE 入口拒绝。
         """
-        if not self.portable_cfg.exists():
-            return True
-
-        if self.verbose:
-            print(self.describe())
-
-        if not purge_portable:
-            print("")
-            print("!! 检测到便携配置，测试会读到它而不是普通配置，结果不可信。")
-            print("   处理办法二选一：")
-            print("     python config_guard.py --app \"%s\" --purge-portable" % self.exe_path)
-            print("     或给测试脚本加 --purge-portable")
+        try:
+            self._assert_isolated_environment()
+        except ConfigGuardError as exc:
+            print("!! 配置隔离自检拒绝运行: %s" % exc)
             return False
 
-        self.purge_portable()
         return True
 
+    def _assert_isolated_environment(self):
+        self._check_binding()
+        if self._portable_present():
+            raise ConfigGuardError("exe 旁存在 .config 便携标识，拒绝运行，不自动清理")
+
     def purge_portable(self):
-        """删掉 exe 旁的便携数据目录，删前做窄校验。"""
-        target = self.portable_dir
-        if not target.exists():
-            return "便携数据目录不存在，跳过"
-
-        # 窄校验：必须是算出来的那个路径、必须真有 Auto7z.json、不能是源码树。
-        if _norm(target) != portable_data_dir(self.exe_path):
-            raise ConfigGuardError("便携目录路径与计算值不符，拒绝删除: %s" % target)
-        if not self.portable_cfg.exists():
-            raise ConfigGuardError(
-                "目录里没有 %s，不像是产品数据目录，拒绝删除: %s" % (CONFIG_FILE, target))
-        if _looks_like_source_tree(target):
-            raise ConfigGuardError("目录里有源码类文件，拒绝删除: %s" % target)
-
-        # 这里的守卫比 safe_rmtree 更严格：三重窄校验（路径必须等于计算值、
-        # 必须有 Auto7z.json、不能是源码树）已在上面逐条执行，任一条不过就 raise。
-        # 因此直接删除是安全的；加 NOQA 注释让 lifecyclecheck 的 L4 认账。
-        shutil.rmtree(str(target), ignore_errors=True)  # noqa: L4-guarded
-        if target.exists():
-            raise ConfigGuardError("没能删干净便携数据目录: %s" % target)
-
-        # 数据目录清掉后，.config 往往只剩一个空壳；留着它会让产品仍按便携版启动。
-        portable_root = target.parent
-        try:
-            if portable_root.exists() and not any(portable_root.iterdir()):
-                portable_root.rmdir()
-        except OSError:
-            pass
-
-        return "已删除便携数据目录: %s" % target
+        raise ConfigGuardError("BLOCKED_SAFE: 禁止自动清理便携目录")
 
     # ------------------------------------------------------------ 快照 / 清空
-    def snapshot(self):
+    def snapshot(self, *, strict=False):
         """原样保留配置字节。
 
         用 text 模式读会把 CRLF 折成 LF，写回去就成了另一种换行 ——
         内容虽等价，但用户的配置文件不该被测试改动任何一个字节。
         """
-        state = {
-            "local": self.local_cfg.read_bytes() if self.local_cfg.exists() else None,
-            "portable": self.portable_cfg.read_bytes() if self.portable_cfg.exists() else None,
-        }
-        return state
+        if strict:
+            if self._ticket is not None:
+                raise ConfigGuardError("上次严格快照尚未还原")
+            self._expected = self._current()
+            state = {"local": self._expected[2], "portable": None}
+            self._ticket = (state, state["local"])
+            return state
+        self._assert_isolated_environment()
+        try:
+            payload = self.local_cfg.read_bytes()
+        except FileNotFoundError:
+            payload = None
+        return {"local": payload, "portable": None}
 
     def clear(self):
-        """删掉配置，让产品重建默认值。
-
-        只删这两个确定的路径：普通配置、便携配置。不碰日志、组件与其它文件 ——
-        那些不是「配置」，删了只会让排查更困难。
-        """
-        removed = []
-        if self.local_cfg.exists():
+        """仅清理已核验隔离根的普通配置。"""
+        self._assert_isolated_environment()
+        try:
             self.local_cfg.unlink()
-            removed.append(str(self.local_cfg))
-        if self.portable_cfg.exists():
-            self.portable_cfg.unlink()
-            removed.append(str(self.portable_cfg))
-        return removed
+        except FileNotFoundError:
+            return []
+        return [str(self.local_cfg)]
 
-    # ------------------------------------------------------------ 还原
-    def restore(self, state):
-        """按快照原样还原。快照里没有（原本就不存在）的就删掉，避免留下测试产物。"""
+    def watch(self, proc):
+        """仅登记本套件直接启动的异步写入者，不按名称猜测进程归属。"""
+        if proc is not None:
+            self._writers.append(proc)
+        return proc
+
+    def require_idle(self):
+        if any(proc.poll() is None for proc in self._writers):
+            raise ConfigGuardError("配置写入进程仍在运行，保留现场")
+
+    def check_target(self, root):
+        # SafeTemp.ensure 会重置现有目录，只允许本轮新生成、尚不存在的目标。
+        _check_chain(root.parent)
+        if (root.parent != Path(os.environ["TEMP"])
+                or not root.name.startswith("Auto7zTest_") or root == self.data_root.parent):
+            raise ConfigGuardError("样本目录不属于本轮")
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            self._target = root
+            return
+        raise ConfigGuardError("样本目录已存在，拒绝重置")
+
+    def bind_work(self, root):
+        _check_chain(root)
+        info = root.stat()
+        if root != self._target or not info.st_ino:
+            raise ConfigGuardError("样本目录不匹配")
+        self._work = root, info.st_dev, info.st_ino
+        return root
+
+    def check_work(self, root):
+        _check_chain(root)
+        info = root.stat()
+        if self._work != (root, info.st_dev, info.st_ino):
+            raise ConfigGuardError("样本目录身份已变化")
+
+    def finish_work(self, keep, cleanup):
+        if self._work is None:
+            return
+        root = self._work[0]
+        self.require_idle()
+        self.check_work(root)
+        if keep:
+            return root  # 由入口统一报告，保留操作不依赖输出流。
+        self.cleanup_checked(root, cleanup)
+
+    @staticmethod
+    def cleanup_checked(root, cleanup):
+        _check_chain(root)
+        result = cleanup(root)
+        if result and "没能删干净" in result:
+            raise ConfigGuardError("临时目录清理失败")
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            return
+        raise ConfigGuardError("临时目录仍在")
+
+    @staticmethod
+    def _file_id(info):
+        if not info.st_ino or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+            raise ConfigGuardError("无法确认普通配置身份")
+        return info.st_dev, info.st_ino, info.st_mode
+
+    def _current(self):
+        """严格路径：绑定父目录、文件、权限与原字节；仅明确缺失视为无文件。"""
+        self._assert_isolated_environment()
+        path = self.local_cfg
+        try:
+            parent = path.parent.stat()
+            if not parent.st_ino:
+                raise ConfigGuardError("无法确认配置父目录身份")
+            directory = (parent.st_dev, parent.st_ino)
+            try:
+                before = path.lstat()
+            except FileNotFoundError:
+                return directory, None, None
+            identity = self._file_id(before)
+            payload = path.read_bytes()
+            after = path.lstat()
+            if (self._file_id(after) != identity or before.st_mtime_ns != after.st_mtime_ns
+                    or len(payload) != after.st_size):
+                raise ConfigGuardError("读取配置期间发生变化")
+            return directory, (identity, after.st_mtime_ns), payload
+        except OSError as exc:
+            raise ConfigGuardError("读取或核验普通配置失败") from exc
+
+    def verify_snapshot(self, state, *, restoring=False):
+        if (self._ticket is None or state is not self._ticket[0]
+                or set(state) != {"local", "portable"} or state["portable"] is not None
+                or (state["local"] is not None and type(state["local"]) is not bytes)
+                or state["local"] is not self._ticket[1]):
+            raise ConfigGuardError("不是本次完整严格快照")
+        self.require_idle()
+        current = self._current()
+        if restoring and state["local"] is None and current == (self._expected[0], None, None):
+            self._expected = current  # 原本没有且确实已不存在，不再尝试删除。
+        elif current != self._expected:
+            raise ConfigGuardError("配置身份、权限或内容已变化，拒绝覆盖未知修改")
+
+    def write_local(self, state, payload):
+        """只有此接口写入且回读成功的字节才归本轮所有。"""
+        if type(payload) is not bytes:
+            raise ConfigGuardError("需要配置原始字节")
+        self.verify_snapshot(state)
+        directory, version, current = self._expected
+        if payload == current:
+            return
+        path = self.local_cfg
+        touched = False
+        try:
+            # 禁止 wb 的提前截断；原有文件就地写，保留权限。新建必须独占。
+            with path.open("x+b" if version is None else "r+b") as stream:
+                identity = self._file_id(os.fstat(stream.fileno()))
+                if version is not None and (identity != version[0] or stream.read() != current):
+                    raise ConfigGuardError("写入前配置已变化")
+                self._assert_isolated_environment()
+                parent = path.parent.stat()
+                if ((parent.st_dev, parent.st_ino) != directory
+                        or self._file_id(path.lstat()) != identity):
+                    raise ConfigGuardError("配置路径已被替换")
+                stream.seek(0)
+                touched = True
+                if stream.write(payload) != len(payload):
+                    raise ConfigGuardError("配置短写")
+                stream.truncate()
+            observed = self._current()
+            if (observed[0] != directory or observed[1] is None
+                    or observed[1][0] != identity or observed[2] != payload):
+                raise ConfigGuardError("写入后配置身份或回读不符")
+            self._expected = observed
+        except (OSError, ConfigGuardError) as exc:
+            # 非原子写入可能留下部分内容；仅在原目录仍可信时保全原件，不自动重试覆盖。
+            if touched and state["local"] is not None:
+                try:
+                    self._assert_isolated_environment()
+                    parent = path.parent.stat()
+                    if (parent.st_dev, parent.st_ino) == directory:
+                        copy = path.with_name(path.name + ".restore-" + os.urandom(8).hex())
+                        with copy.open("xb") as out:
+                            if out.write(state["local"]) != len(state["local"]):
+                                raise ConfigGuardError("配置取证副本短写")
+                        if copy.read_bytes() != state["local"]:
+                            raise ConfigGuardError("配置取证副本回读不符")
+                except OSError as error:
+                    raise ConfigGuardError("配置写入及取证失败") from error
+            raise ConfigGuardError("配置写入或复核失败") from exc
+
+    def restore(self, state, *, strict=False):
+        if strict:
+            self.verify_snapshot(state, restoring=True)
+            if state["local"] is not None:
+                self.write_local(state, state["local"])
+            elif self._expected[1] is not None:
+                try:
+                    self.local_cfg.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    raise ConfigGuardError("删除本轮普通配置失败") from exc
+                if self._current() != (self._expected[0], None, None):
+                    raise ConfigGuardError("删除后普通配置仍存在或父目录已变化")
+            self._ticket = self._expected = None
+            return
         if state is None:
             return
-
+        self._assert_isolated_environment()
+        if state.get("portable") is not None:
+            raise ConfigGuardError("拒绝写入便携配置")
         self._restore_one(self.local_cfg, state.get("local"))
-        self._restore_one(self.portable_cfg, state.get("portable"))
 
     @staticmethod
     def _restore_one(path, payload):
@@ -477,17 +724,27 @@ class ConfigGuard(object):
 def main():
     ap = argparse.ArgumentParser(description="配置隔离：清空 / 还原被测程序的配置")
     ap.add_argument("--app", required=True, help="被测程序路径（Auto7z.exe）")
-    ap.add_argument("--clear", action="store_true", help="清空配置（产品会重建默认值）")
-    ap.add_argument("--purge-portable", action="store_true", help="删掉 exe 旁的便携数据目录")
+    ap.add_argument("--clear", action="store_true", help="已禁用：不清空配置")
+    ap.add_argument("--purge-portable", action="store_true", help="已禁用：不清理便携目录")
     ap.add_argument("--show", action="store_true", help="只看现状，不动任何东西")
     args = ap.parse_args()
+
+    # 这些参数原用于清空配置或清理便携目录，现由 BLOCKED_SAFE 拒绝；不能靠
+    # 自检把危险入口包装成安全动作。
+    if args.clear or args.purge_portable:
+        print("BLOCKED_SAFE: --clear/--purge-portable 不在此入口执行破坏性操作")
+        return 2
 
     app = Path(args.app)
     if not app.exists():
         print("找不到被测程序: %s" % app)
         return 2
 
-    guard = ConfigGuard(app)
+    try:
+        guard = ConfigGuard(app)
+    except ConfigGuardError as exc:
+        print("配置隔离自检拒绝运行: %s" % exc)
+        return 2
 
     if args.show or not (args.clear or args.purge_portable):
         print("=" * 70)

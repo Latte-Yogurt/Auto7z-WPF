@@ -55,6 +55,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from product_naming import is_product_dir_name  # noqa: E402
 from safe_ops import SafeTemp, safe_rmtree  # noqa: E402
+import log_evidence as logs  # noqa: E402
 
 # 数据目录改道必须早于 config_guard 导入（理由见 test_env 的模块文档）。
 from test_env import isolate_data_root
@@ -117,19 +118,6 @@ def read_state_retry(tries=200, delay=0.02):
         except (PermissionError, OSError, ValueError):
             time.sleep(delay)
     return None
-
-
-def read_issue_log():
-    logs = LOCAL / "Logs"
-    if not logs.is_dir():
-        return ""
-    chunks = []
-    for f in sorted(logs.glob("Auto7z_Issue_*.log")):
-        try:
-            chunks.append(f.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            continue
-    return "\n".join(chunks)
 
 
 def cleanup_state_files():
@@ -325,6 +313,7 @@ def scenario_compress_kill(res, app, name, volume_mb, size_mb, wait_mode,
     print("")
     print("=== %s ===" % label)
     work, big = prepare_scenario(name, volume_mb, size_mb)
+    baseline = logs.snapshot_logs(LOCAL)
 
     proc, outdir = capture_window(app, "-z", big, wait_mode)
     if proc is None:
@@ -360,10 +349,7 @@ def scenario_compress_kill(res, app, name, volume_mb, size_mb, wait_mode,
 
     # 清理动作必须留痕（崩溃清理删的是用户磁盘内容，必须可追溯）
     if not expect_keep:
-        log_text = read_issue_log()
-        mentioned = str(outdir).lower() in log_text.lower()
-        res.add(label + " / 清理有日志", mentioned,
-                "日志提到该目录" if mentioned else "日志里没有这次删除的记录")
+        logs.check_recovery(res, label + " / 清理依据与处置可关联且目录匹配", LOCAL, baseline, outdir, state)
 
     kill_all_7z()
 
@@ -609,11 +595,12 @@ def scenario_tmp_orphan_no_marker(res, app):
     而**标记文件自己也在被清理之列** —— 同一轮清理删掉了标记，
     下一轮就因为没有标记而拒绝清理剩下的东西，`.tmp` 因此永久留下。
 
-    修复后：没有标记时降级为「只删本程序残片、保留目录本身」。
+    没有标记时降级为「只删本程序残片」，确认空壳才收走目录。
     """
     print("")
     print("=== L: 只剩 .tmp 孤儿、无所有权标记 ===")
     cleanup_state_files()
+    baseline = logs.snapshot_logs(LOCAL)
 
     d = TEMP.path / "tmponly" / "免安装_压缩文件_JzNV0fJmsQaXkiNh"
     d.mkdir(parents=True, exist_ok=True)
@@ -646,13 +633,9 @@ def scenario_tmp_orphan_no_marker(res, app):
     res.add("L: 空目录壳也被删除", gone,
             "目录%s" % ("已删" if gone else "**仍存在**"))
 
-    # 全程必须有日志 —— 现场最难查的一点就是「一条日志都没有」
-    log_text = read_issue_log()
-    res.add("L: 清理过程有日志", bool(log_text.strip()),
-            "日志 %d 字符" % len(log_text))
-    mentioned = str(d).lower() in log_text.lower()
-    res.add("L: 日志含目录路径", mentioned,
-            "提到" if mentioned else "**未提到**")
+    res.add("L: 恢复状态和锁收尾", (read_state_retry() or {}).get('JobState') == 'done' and not LOCK_FILE.exists())
+    logs.check_recovery(res, "L: 无标记降级依据与空壳处置可关联且目录匹配", LOCAL, baseline, d,
+                        {'JobId': job, 'JobOutputDir': str(d), 'JobState': 'active'}, marked=False)
 
     cleanup_state_files()
 
@@ -666,6 +649,7 @@ def scenario_tmp_orphan_keeps_user_files(res, app):
     print("")
     print("=== M: 无标记降级清理不误删用户文件 ===")
     cleanup_state_files()
+    baseline = logs.snapshot_logs(LOCAL)
 
     d = TEMP.path / "tmpuser" / "免安装_压缩文件_JzNV0fJmsQaXkiNh"
     d.mkdir(parents=True, exist_ok=True)
@@ -701,6 +685,8 @@ def scenario_tmp_orphan_keeps_user_files(res, app):
     # 目录里还有用户文件时必须保留目录 —— 这是「删空壳」的安全边界
     res.add("M: 有用户文件时目录保留", d.exists(),
             "目录%s" % ("保留" if d.exists() else "**被误删**"))
+    logs.check_recovery(res, "M: 同样缺标记，但处置必须反映目录仍在", LOCAL, baseline, d,
+                        {'JobId': job, 'JobOutputDir': str(d), 'JobState': 'active'}, marked=False)
 
     cleanup_state_files()
 

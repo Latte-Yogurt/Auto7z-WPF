@@ -69,15 +69,56 @@ class ShellProto
     /// </summary>
     static string DataRoot()
     {
-        string redirect = Environment.GetEnvironmentVariable("AUTO7Z_DATA_ROOT");
-        if (!string.IsNullOrEmpty(redirect) && Path.IsPathRooted(redirect)) return redirect;
+        string root = Environment.GetEnvironmentVariable("AUTO7Z_DATA_ROOT");
+        if (string.IsNullOrEmpty(root) || root.Length < 4 || root[1] != ':' || root[2] != '\\' ||
+            Path.GetFullPath(root) != root) return null;
+        return root;
+    }
 
-        return Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    static int Unverified(string reason)
+    {
+        Console.WriteLine("UNVERIFIED|未覆盖：" + reason);
+        return 2;
+    }
+
+    // The event proves only that the sender decoded the mapping, not receipt by
+    // the first instance. Require an independent result in this request's fresh folder.
+    static int HandoffVerdict(bool senderOwned, bool receiverOwned, int count,
+        bool exited, int rc, bool mapRead, bool outputObserved)
+    {
+        if (!senderOwned || !receiverOwned || count != 1 || !exited)
+            return Unverified("交接前提不成立：映像、接收方、实例数或发送方退出状态不确定");
+        if (rc != 0) { Bad("交接退出码=" + rc); return 1; }
+        if (!mapRead || !outputObserved) return Unverified("缺少本轮映射回执或接收方独立产物");
+        return 0;
     }
 
     static int CountAppProcesses()
     {
         return AppProcesses().Length;
+    }
+
+    static bool OwnedImage(Process process, string expected, out string observed)
+    {
+        observed = "";
+        try
+        {
+            observed = Path.GetFullPath(process.MainModule.FileName);
+            return string.Equals(observed, Path.GetFullPath(expected), StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static bool WaitForOwnedExit(Process process, string expected, int timeoutMs)
+    {
+        string image;
+        if (!OwnedImage(process, expected, out image)) return false;
+        if (process.HasExited) return true;
+        process.CloseMainWindow();
+        return process.WaitForExit(timeoutMs);
     }
 
     static int Main(string[] a)
@@ -89,6 +130,18 @@ class ShellProto
             return 2;
         }
 
+        string redirectRoot = DataRoot();
+        if (redirectRoot == null || !Directory.Exists(redirectRoot) ||
+            Environment.GetEnvironmentVariable("AUTO7Z_NO_WATCHDOG") != "1")
+            return Unverified("AUTO7Z_DATA_ROOT is not an isolated absolute root or watchdog is enabled");
+        for (var dir = new DirectoryInfo(redirectRoot); dir != null; dir = dir.Parent)
+            if ((dir.Attributes & FileAttributes.ReparsePoint) != 0) return Unverified("重定向数据根");
+        string exe = Path.GetFullPath(a[0]);
+        string guiExe = Path.Combine(Path.GetDirectoryName(exe), "Auto7zGUI.exe");
+        if (!File.Exists(exe) || !File.Exists(guiExe) || Directory.Exists(Path.Combine(Path.GetDirectoryName(exe), ".config")) ||
+            CountAppProcesses() != 0) return Unverified("CLI/GUI 副本缺失、便携模式或已有实例");
+        string workDir = Path.GetFullPath(a[1]);
+        if (Directory.Exists(workDir) || File.Exists(workDir)) return Unverified("工作目录必须是新目录，拒绝清理现有内容");
         string configPath = Path.Combine(DataRoot(), "Auto7z", "Auto7z.json");
         // 配置是标准 JSON。这里用简单的字符串定位改一个键：
         // 探针是独立 exe，不该为了改一个值把整个 JSON 解析器搬进来。
@@ -156,15 +209,7 @@ class ShellProto
         }
         catch { }
 
-        string exe = a[0];
-
-        string guiExe = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(exe)) ?? ".", "Auto7zGUI.exe");
-        if (!File.Exists(guiExe)) guiExe = exe;
-
-        string workDir = a[1];
         string logDir = Path.Combine(DataRoot(), "Auto7z", "Logs");
-
-        if (Directory.Exists(workDir)) Directory.Delete(workDir, true);
         Directory.CreateDirectory(workDir);
 
         MemoryMappedFile map1, map2, map3, map4;
@@ -238,35 +283,42 @@ class ShellProto
 
         Console.WriteLine("");
         Console.WriteLine("=== T5: 单实例 ===");
+        if (CountAppProcesses() != 0) return Unverified("单实例前置：存在其他进程");
         var first = Process.Start(new ProcessStartInfo(guiExe) { UseShellExecute = false });
-        Thread.Sleep(4000);
-        int count = CountAppProcesses();
-        Console.WriteLine("  第一个实例启动后, 进程数 = " + count);
-        if (count < 1) Bad("第一个实例没起来");
+        string firstImage;
+        if (!OwnedImage(first, guiExe, out firstImage) || !first.WaitForInputIdle(10000) ||
+            first.HasExited || CountAppProcesses() != 1)
+            return Unverified("首实例映像、就绪状态或唯一性未核实");
 
-        string arg4 = WriteMap(files, out map4, out sig4);
-        var second = Process.Start(new ProcessStartInfo(guiExe, "\"" + arg4 + "\"") { UseShellExecute = false });
-        Thread.Sleep(5000);
-
-        bool exited = second.HasExited;
-        Console.WriteLine("  第二个实例是否自己退出 = " + exited);
-        if (!exited)
+        string request = Path.Combine(workDir, "handoff-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(request);
+        string payload = Path.Combine(request, "handoff.txt");
+        File.WriteAllText(payload, "T5", Encoding.UTF8);
+        string arg4 = WriteMap(new List<string> { payload }, out map4, out sig4);
+        var second = Process.Start(new ProcessStartInfo(guiExe, Quote(arg4) + " -z") { UseShellExecute = false });
+        string secondImage;
+        bool secondOwned = OwnedImage(second, guiExe, out secondImage);
+        bool exited = second.WaitForExit(15000);
+        bool mapRead = sig4.WaitOne(0);
+        GC.KeepAlive(map4);
+        bool outputObserved = exited && secondOwned && second.ExitCode == 0 && mapRead &&
+            SpinWait.SpinUntil(() => CountArchives(request) > 0 || first.HasExited, 15000) &&
+            !first.HasExited && CountArchives(request) == 1;
+        bool receiverOwned = !first.HasExited && OwnedImage(first, guiExe, out firstImage);
+        int verdict = HandoffVerdict(secondOwned, receiverOwned, CountAppProcesses(),
+            exited, exited ? second.ExitCode : -1, mapRead, outputObserved);
+        if (!exited && secondOwned && !WaitForOwnedExit(second, guiExe, 3000))
+            return Unverified("发送方未退出，保留现场");
+        if (!receiverOwned || !WaitForOwnedExit(first, guiExe, 10000))
+            return Unverified("接收方收尾状态未核实，保留现场");
+        if (!exited && !secondOwned) return Unverified("发送方归属未知，保留现场");
+        string configFull = Path.GetFullPath(configPath);
+        string rootFull = Path.GetFullPath(DataRoot()).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!configFull.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
         {
-            Bad("第二个实例没有退出, 单实例没生效");
-            second.Kill();
+            Bad("配置路径不在本轮 AUTO7Z_DATA_ROOT，拒绝恢复");
         }
-
-        int count2 = CountAppProcesses();
-        Console.WriteLine("  交接后进程数 = " + count2 + " (应为 1)");
-        if (count2 > 1) Bad("交接后还有多个实例");
-
-        foreach (var p in AppProcesses())
-        {
-            try { p.Kill(); } catch { }
-        }
-
-        Console.WriteLine("");
-        if (originalConfig != null && File.Exists(configPath))
+        else if (originalConfig != null && File.Exists(configPath))
         {
             try
             {
@@ -278,7 +330,7 @@ class ShellProto
         }
 
         Console.WriteLine("TOTAL PROBLEMS: " + problems);
-        return 0;
+        return verdict == 2 ? 2 : (problems == 0 ? 0 : 1);
     }
 
     // 把标准 JSON 里某个字符串键的值换掉；找不到就返回 null。
@@ -392,17 +444,15 @@ class ShellProto
         // 不是「共享内存传参是否正确」。
         //
         // 改成按条件等待：每 200ms 看一眼日志，凑够期望值就往下走；
-        // 进程自己退出了也往下走（该写的日志已经落盘）。只有真正等满超时才 Kill。
+        // 进程自己退出了也往下走（该写的日志已经落盘）。超时保留证据，不强杀。
         int received = WaitForReceivedCount(p, logDir, logBefore, 20000);
 
-        // 收尾：给进程一点时间体面退出，退不掉才动手。Kill 之后已有的日志不会丢
-        // （产品每写一行就开关一次文件流），所以这里不影响上面读到的结果。
         if (!p.WaitForExit(3000))
         {
-            try { p.Kill(); } catch { }
-            try { p.WaitForExit(3000); } catch { }
+            Bad(label + ": 本轮进程未退出，保留证据而不强杀");
+            return 0;
         }
-
+        if (p.ExitCode != 0) Bad(label + ": 退出码=" + p.ExitCode);
         int created = CountArchives(workDir) - before;
 
         Console.WriteLine("  [" + label + "] 日志收到 " + received + " 个, 新生成压缩包 " + created
@@ -454,18 +504,10 @@ class ShellProto
         bool debug = Environment.GetEnvironmentVariable("AUTO7Z_DEBUG") == "1";
         while (waited < timeoutMs && !p.HasExited)
         {
-            // **两个进程名都要扫。**
-            //
-            // Auto7z.exe 是命令行入口，Auto7zGUI.exe 是图形入口，两者编自同一份源码。
-            // 早先这里只扫 Auto7z，于是 T5（它启动的是 GUI 入口）弹出的
-            // 「是否合并为单个压缩包」对话框永远没人应答 ——
-            // 第二个实例卡在模态框上不退出，被判成「单实例没生效」。
-            //
-            // 那是**测试工具的漏洞**，不是产品缺陷：
-            // 同一个统计函数 AppProcesses() 早就同时认了两个名字，
-            // 只有自动应答漏掉了 GUI 那一半。
-            foreach (var proc in Process.GetProcessesByName("Auto7z")
-                .Concat(Process.GetProcessesByName("Auto7zGUI")))
+            // Never acknowledge a dialog belonging to a different run.
+            string image;
+            if (!OwnedImage(p, p.StartInfo.FileName, out image)) break;
+            var proc = p;
             {
                 try
                 {

@@ -26,6 +26,7 @@ r"""第五批（RC 门禁 G8）：2 个 P1 + 3 个 P2 的专项验证。
 所以每条正向断言都跟着一条反向/边界断言。
 """
 import json
+import re
 import os
 import subprocess
 import sys
@@ -62,6 +63,33 @@ def skip(name, why):
 
 def read(path):
     return path.read_bytes().decode("utf-8-sig")
+
+
+def writes_process_start(task_src):
+    """Check the producer, fourth slot and ordered sink, not a call-site spelling."""
+    # Discard comments and literal contents (including fake calls and braces).
+    def scrub(match):
+        return ' ' if match[0].startswith('/') else '""'
+
+    code = re.sub(r'''//[^\r\n]*|/\*[\s\S]*?\*/|@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''',
+                  scrub, task_src, flags=re.X)
+    producer = extract_method(code, 'private static string GetCurrentProcessStartTimeUtc(') or ''
+    sink = extract_method(code, 'private static bool TryCreateLock(') or ''
+    if not re.search(r'using\(var(\w+)=Process.GetCurrentProcess\(\)\)\{?return\1\.StartTime\.ToUniversalTime\(\)\.ToString\(',
+                     ''.join(producer.split())):
+        return False
+    # The literal content is irrelevant here; exact UTC bytes are checked by state_probe.
+    ordered = (r'(?:string|var)(?P<start>\w+)=GetCurrentProcessStartTimeUtc\(\);'
+               r'(?:if\(string\.IsNullOrEmpty\((?P=start)\)\)returnfalse;)?'
+               r'string\[\](?P<array>\w+);using\(var(?P<proc>\w+)=Process\.GetCurrentProcess\(\)\)'
+               r'(?P=array)=new(?:string)?\[\]\{Guid\.NewGuid\(\)\.ToString\(""\),'
+               r'(?P=proc)\.Id\.ToString\(CultureInfo\.InvariantCulture\),'
+               r'DateTime\.UtcNow\.ToString\("",CultureInfo\.InvariantCulture\),(?P=start)\};'
+               r'using\(var(?P<file>\w+)=newFileStream\(LockFilePath,FileMode\.CreateNew,FileAccess\.Write,FileShare\.None\)\)'
+               r'using\(var(?P<writer>\w+)=newStreamWriter\((?P=file),_utf8NoBom\)\)\{'
+               r'foreach\((?:string|var)(?P<item>\w+)in(?P=array)\)\{?(?P=writer)\.WriteLine\((?P=item)\);\}?'
+               r'(?P=writer)\.Flush\(\);')
+    return re.search(ordered, ''.join(sink.split())) is not None
 
 
 def extract_method(text, signature):
@@ -400,7 +428,10 @@ def main():
 
     if body_tree is not None:
         check("P1-A6 DeleteSourceTree 走身份校验，而不是直接 File.Delete(file)",
-              "DeleteOnlyIfSameFileObject(file, targetFile)" in body_tree
+              "copied.Files.TryGetValue(file, out receipt)" in body_tree
+              and "DeleteOnlyIfSameFileObject(file, targetFile, receipt)" in body_tree
+              and "SetFileInformationByHandle(sourceFileHandle" in (body_del or "")
+              and "!SameContent(source, target)" in (body_del or "")
               and "File.Delete(file)" not in body_tree,
               "仍直接按路径删" if "File.Delete(file)" in body_tree else "已改为身份校验")
 
@@ -565,14 +596,13 @@ def main():
     # ================= P2-02 =================
     print("\n【P2-02】任务锁的身份判据必须含进程启动时间，不能只比 PID")
     check("P2-02a 锁文件写入第 4 行（进程启动时间）",
-          "GetCurrentProcessStartTimeUtc()" in task_src
-          and "writer.WriteLine(GetCurrentProcessStartTimeUtc())" in task_src)
+          writes_process_start(task_src))
 
     check("P2-02b 恢复侧读取并使用启动时间",
-          "ReadLockStartTime()" in task_src
+          "lockStartTime = jobLock.ProcessStartTime;" in task_src
           and "IsSameProcessAlive(lockPid, lockStartTime)" in task_src)
 
-    same = extract_method(task_src, "private static bool IsSameProcessAlive(")
+    same = extract_method(task_src, "private static bool? IsSameProcessAlive(")
     check("P2-02c 比对 StartTime 而不是只看 PID 存活",
           same is not None
           and "process.StartTime.ToUniversalTime()" in same
@@ -616,27 +646,29 @@ def main():
     # ================= P2-03 =================
     print("\n【P2-03】管道发送必须收到 ACK 才算成功")
     pipe = read(SRC_PIPE)
-    body_send = extract_method(pipe, "public static bool SendToRunningInstance(")
+    import re
+    body_connect = extract_method(pipe, "private static NamedPipeClientStream Connect(") or ""
+    body_send = extract_method(pipe, "private static HandoffResult Submit(") or ""
+    body_receive = extract_method(pipe, "private void ListenLoop(") or ""
+    body_ack = extract_method(pipe, "private static HandoffResult WaitForAck(") or ""
+    body_take = extract_method(pipe, "internal HandoffResult HandOffOrAcquire(") or ""
 
-    check("P2-03a 客户端管道是双向的（能读应答）",
-          body_send is not None and "PipeDirection.InOut" in body_send)
+    check("P2-03a 客户端管道是双向的（能读应答）", "PipeDirection.InOut" in body_connect)
     check("P2-03b 写完数据后等待 ACK，而不是直接 return true",
-          body_send is not None and "WaitForAck(pipe)" in body_send,
-          "未见 WaitForAck")
-    check("P2-03c 服务端管道也是双向的",
-          "PipeDirection.InOut" in pipe)
-    check("P2-03d 服务端在回调成功后才回 ACK_OK",
-          "onFiles(paths.ToArray(), mode);" in pipe
-          and "WriteAck(pipe, AckOk);" in pipe
-          and pipe.find("onFiles(paths.ToArray(), mode);") < pipe.find("WriteAck(pipe, AckOk);"))
-    check("P2-03e 解析出 0 个路径时回 ACK_FAIL（不谎报成功）",
-          "WriteAck(pipe, AckFail);" in pipe)
-
-    body_ack = extract_method(pipe, "private static bool WaitForAck(")
-    check("P2-03f 只认 ACK_OK 为成功",
-          body_ack is not None
-          and "AckOk" in body_ack
-          and "StringComparison.Ordinal" in body_ack)
+          0 <= body_send.find("Write(pipe, data);") < body_send.find("return WaitForAck(pipe);"))
+    check("P2-03c 服务端管道也是双向的", "PipeDirection.InOut" in body_receive)
+    check("P2-03d 服务端在回调成功、登记收据后才回 ACK_OK",
+          0 <= body_receive.find("!onFiles(paths.ToArray(), mode)")
+          < body_receive.find("_accepted[_nextReceipt] = request;") < body_receive.find("WriteAck(pipe, AckOk);"))
+    check("P2-03e 解析出 0 个路径或入队失败时回 ACK_FAIL（不谎报成功）",
+          re.search(r"if \(paths.count == 0.*?!onFiles[^\n]+\s*\{\s*WriteAck\(pipe, AckFail\);\s*continue;",
+                    body_receive, re.I) is not None)
+    check("P2-03f 只认 ACK_OK 为成功，超时结果未知",
+          "if (string.Equals(reply, AckOk, StringComparison.Ordinal)) return HandoffResult.Accepted;" in body_ack
+          and "if (!read.Wait(AckTimeoutMs)) return HandoffResult.Unknown;" in body_ack)
+    check("B3-F01 未发送或明确拒绝仍须重新取锁，未知态不可接管",
+          "if ((result == HandoffResult.NotSent || result == HandoffResult.Rejected) && TryAcquire())" in body_take
+          and body_take.count("return HandoffResult.LocalOwner;") == 1)
 
     return finish()
 

@@ -66,14 +66,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_lock import guard_test_run  # noqa: E402
 guard_test_run(Path(__file__).name)
 
-from safe_ops import SafeTemp, safe_rmtree, UnsafeDeleteError  # noqa: E402
+from safe_ops import SafeTemp, safe_rmtree  # noqa: E402
+import log_evidence as logs  # noqa: E402
 
 # 数据目录改道必须在导入 config_guard 之前（配置路径按环境变量在导入时算出）。
 from test_env import isolate_data_root  # noqa: E402
 DATA_ROOT = isolate_data_root("hugefile")
 
-from config_guard import ConfigGuard  # noqa: E402
+from config_guard import SuiteDiagnostics, ConfigGuard, ConfigGuardError  # noqa: E402
 
+diagnostics = SuiteDiagnostics(print)
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parent
 PROJECT = WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF"
@@ -114,7 +116,7 @@ VOLUME_RE = re.compile(r"\.(\d{3,})$")
 
 
 def log(msg):
-    print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+    diagnostics.out("[%s] %s" % (time.strftime("%H:%M:%S"), msg))
 
 
 class Result(object):
@@ -123,10 +125,10 @@ class Result(object):
 
     def add(self, name, ok, detail=""):
         self.items.append((name, bool(ok), detail))
-        print("  %s %-52s %s" % ("[通过]" if ok else "[失败]", name, detail), flush=True)
+        diagnostics.out("  %s %-52s %s" % ("[通过]" if ok else "[失败]", name, detail))
 
     def skip(self, name, detail):
-        print("  [跳过] %-52s %s" % (name, detail), flush=True)
+        diagnostics.out("  [跳过] %-52s %s" % (name, detail))
 
     @property
     def failed(self):
@@ -362,11 +364,12 @@ def make_sample(path, size_bytes):
 class Product(object):
     """用隔离数据根启动产品，避免碰到用户自己的配置与日志。"""
 
-    def __init__(self, exe, data_root):
+    def __init__(self, exe, data_root, guard):
         self.exe = Path(exe)
         self.data_root = Path(data_root)
         self.cfg_dir = self.data_root / "Auto7z"
         self.cfg = self.cfg_dir / "Auto7z.json"
+        self.guard = guard
 
     def env(self):
         e = dict(os.environ)
@@ -374,7 +377,6 @@ class Product(object):
         return e
 
     def write_config(self, **kw):
-        self.cfg_dir.mkdir(parents=True, exist_ok=True)
         cfg = {
             "Format": "7z", "Volume": 2048, "GenerateSHA256": False,
             "OutputPath": "", "CompressionLevel": "Store", "IsSolidMode": False,
@@ -382,8 +384,9 @@ class Product(object):
             "ErrorLevel": "Info", "Language": "zh-CN", "RuntimeMode": "High",
         }
         cfg.update(kw)
-        self.cfg.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
-                            encoding="utf-8")
+        text = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+        # 与原 write_text 的平台换行一致；严格登记实际写入的字节。
+        self.guard.write_local(self.state, text.replace("\n", os.linesep).encode("utf-8"))
 
     def run(self, args, timeout=None):
         # **timeout=0 的含义是「不限时」，不能原样交给 subprocess。**
@@ -402,11 +405,12 @@ class Product(object):
 
     def spawn(self, args):
         kill_products()
-        return subprocess.Popen([str(self.exe)] + [str(a) for a in args],
+        proc = subprocess.Popen([str(self.exe)] + [str(a) for a in args],
                                 stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL,
                                 stdin=subprocess.DEVNULL,
                                 env=self.env())
+        return self.guard.watch(proc)
 
 
 # --------------------------------------------------------------------- 产物
@@ -576,8 +580,8 @@ def case_compress_survives_long_task(res, prod, src_root, src_file, size_bytes, 
     这是「产物自己消失」那条缺陷的正面判据：
     进程活着 + 产物体积单调增长 + 结束时产物齐全。
     """
-    print("")
-    print("=== 一、压缩长任务不被掐断 ===")
+    diagnostics.out("")
+    diagnostics.out("=== 一、压缩长任务不被掐断 ===")
     log("压缩 %s（%.1f GB）" % (src_file.name, size_bytes / (1024 ** 3)))
 
     t0 = time.time()
@@ -660,8 +664,8 @@ def case_checksum_cancel_keeps_archive(res, prod, src_root, src_file, size_bytes
     所以这里复用 `ui_cancel_check.py` 的 UIAutomation 方案：用共享内存协议
     进入外壳菜单模式（会弹进度窗），再用 UIAutomation 点掉它唯一的按钮。
     """
-    print("")
-    print("=== 二、算校验值时取消不得删除归档 ===")
+    diagnostics.out("")
+    diagnostics.out("=== 二、算校验值时取消不得删除归档 ===")
 
     gui = prod.exe.parent / "Auto7zGUI.exe"
     if not gui.is_file():
@@ -676,7 +680,7 @@ def case_checksum_cancel_keeps_archive(res, prod, src_root, src_file, size_bytes
     log("重新压一遍（开校验），在算摘要阶段点取消")
 
     # shellmenu 模式 + 取消按钮，这是产品唯一的协作式取消入口。
-    proc = spawn_shellmenu(gui, str(src_file), "-z", prod.env())
+    proc = prod.guard.watch(spawn_shellmenu(gui, str(src_file), "-z", prod.env()))
     if proc is None:
         res.skip("算校验值时取消：归档保留", "外壳菜单模式没能启动")
         return
@@ -757,7 +761,7 @@ def case_crash_recovery(res, prod, src_root, src_file):
     所以这里补三条，全部针对**磁盘事实**：
       A 残留产物目录必须整体消失（连空壳都不留）
       B 残留目录里不许剩 `.tmp` / 分卷 / `.auto7z-owner` 任何一项
-      C 清理动作必须留下带该目录路径的日志（没有日志就无法定位现场）
+      C 同一 recoveryId 先记清理依据，再记与磁盘一致的结果，两条均与任务目录匹配
 
     **强杀时机必须落在「正在写盘」的窗口里，否则本用例会假绿。**
     早先用 `time.sleep(20)` 固定等待，在快盘上 3 GB 可能已经压完 ——
@@ -766,10 +770,11 @@ def case_crash_recovery(res, prod, src_root, src_file):
     现在改成**等到出现 `.tmp` 才杀**：7-Zip 写分卷时当前卷一定叫
     `x.7z.NNN.tmp`，它的存在就是「还没写完」的确定信号。
     """
-    print("")
-    print("=== 三、强杀后重启的状态收敛 ===")
+    diagnostics.out("")
+    diagnostics.out("=== 三、强杀后重启的状态收敛 ===")
 
     prod.write_config(GenerateSHA256=False)
+    baseline = logs.snapshot_logs(prod.cfg_dir)
     proc = prod.spawn(["-z", str(src_file)])
 
     # 等到产物目录里出现 `.tmp`（= 确实在写盘），而不是固定睡若干秒。
@@ -798,6 +803,7 @@ def case_crash_recovery(res, prod, src_root, src_file):
 
     d = newest_dir(src_root)
     before_dirs = len(product_dirs(src_root))
+    task = logs.capture_task(prod.cfg_dir)
     proc.kill()
     proc.wait(timeout=60)
     for _ in range(60):
@@ -846,28 +852,16 @@ def case_crash_recovery(res, prod, src_root, src_file):
                     "剩余: %s" % left if left else "空壳仍在（内容已清空但目录未删）")
 
     # C 清理必须留痕
-    issue_log = prod.cfg_dir / "Logs"
-    log_text = ""
-    if issue_log.is_dir():
-        for f in sorted(issue_log.glob("Auto7z_Issue_*.log")):
-            try:
-                log_text += f.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-
     if d is None:
-        res.skip("清理动作有日志且带目录路径", "本次未观察到残留目录")
+        res.skip("清理依据与处置可关联且目录匹配", "本次未观察到残留目录")
     else:
-        mentioned = str(d).lower() in log_text.lower()
-        res.add("清理动作有日志且带目录路径", mentioned,
-                "日志提到该目录" if mentioned else
-                ("**日志未提到该目录**（共 %d 字符）" % len(log_text)))
+        logs.check_recovery(res, "清理依据与处置可关联且目录匹配", prod.cfg_dir, baseline, d, task)
 
 
 def case_extract_roundtrip(res, prod, src_root, src_file, size_bytes, timeout_s):
     """解压首卷并逐字节比对。大文件下这是唯一能证明「产物可用」的判据。"""
-    print("")
-    print("=== 四、解压回读并校验内容 ===")
+    diagnostics.out("")
+    diagnostics.out("=== 四、解压回读并校验内容 ===")
 
     src_hash = sha256_of(src_file)
     if src_hash is None:
@@ -927,6 +921,7 @@ def case_extract_roundtrip(res, prod, src_root, src_file, size_bytes, timeout_s)
 # --------------------------------------------------------------------- 主流程
 
 def main():
+    diagnostics.failures = 0
     ap = argparse.ArgumentParser(
         description="超大文件（缺省 50 GB）压缩/解压稳定性测试")
     ap.add_argument("--app", help="被测 Auto7z.exe（默认取 Release/Debug 构建）")
@@ -945,13 +940,13 @@ def main():
     ap.add_argument("--keep", action="store_true", help="保留临时目录")
     a = ap.parse_args()
 
-    print("=" * 78)
-    print("超大文件稳定性测试（缺省 50 GB）")
-    print("=" * 78)
+    diagnostics.out("=" * 78)
+    diagnostics.out("超大文件稳定性测试（缺省 50 GB）")
+    diagnostics.out("=" * 78)
 
     exe = Path(a.app) if a.app else find_exe(a.config)
     if not exe or not Path(exe).is_file():
-        print("!! 找不到 Auto7z.exe，请先构建", file=sys.stderr)
+        diagnostics.error("!! 找不到 Auto7z.exe，请先构建")
         return 2
 
     # 预算：按空闲磁盘的一半算，且至少留 DISK_HEADROOM_GB。
@@ -962,35 +957,41 @@ def main():
 
     size_gb, why = pick_size_gb(a.size_gb, budget, large=a.large)
     if size_gb is None:
-        print("!! %s" % why, file=sys.stderr)
-        print("   提示：用 --size-gb 指定更小的样本（如 --size-gb 1 只验证工具链），"
-              "或先腾出磁盘空间。", file=sys.stderr)
+        diagnostics.error("!! %s" % why)
+        diagnostics.error("   提示：用 --size-gb 指定更小的样本（如 --size-gb 1 只验证工具链），"
+                        "或先腾出磁盘空间。")
         return 2
     log("本次样本: %d GB（%s）" % (size_gb, why))
 
     # 压缩 + 解压最坏情况：源 + 分卷 + 解压副本 = 3 倍。
     need_gb = size_gb * 3 + DISK_HEADROOM_GB
     if need_gb > free_gb:
-        print("!! 磁盘不足：本次最坏需要约 %d GB，只有 %d GB" % (need_gb, free_gb),
-              file=sys.stderr)
+        diagnostics.error("!! 磁盘不足：本次最坏需要约 %d GB，只有 %d GB" % (need_gb, free_gb))
         return 2
 
-    tmp = SafeTemp("hugefile")
-    root = tmp.ensure()
-    src_root = root / "payload" / "work"
-    src_root.mkdir(parents=True, exist_ok=True)
-    src_file = src_root / ("huge_%dgb.bin" % size_gb)
-
     res = Result()
-    guard = ConfigGuard(exe)
-    prod = Product(exe, DATA_ROOT)
-
     try:
-        guard.snapshot()
-    except Exception as e:      # 拿到快照才能确保跑完还原用户配置
-        log("配置快照失败（继续，数据根已隔离）: %s" % e)
+        guard = ConfigGuard(exe)
+        prod = Product(exe, DATA_ROOT, guard)
+        if (prod.cfg != guard.local_cfg or DATA_ROOT.name != "hugefile"
+                or prod.env()["AUTO7Z_DATA_ROOT"] != str(guard.data_root)):
+            raise ConfigGuardError("产品配置根不匹配")
+        state = guard.snapshot(strict=True)
+        guard.verify_snapshot(state)
+        prod.state = state
+    except Exception as exc:
+        diagnostics.error("配置准备失败:", type(exc).__name__)
+        return 2
 
+    teardown_errors = 0
+    primary = None
     try:
+        tmp = SafeTemp("hugefile_" + os.urandom(8).hex())
+        guard.check_target(tmp.path)
+        root = guard.bind_work(tmp.ensure())
+        src_root = root / "payload" / "work"
+        src_root.mkdir(parents=True)
+        src_file = src_root / ("huge_%dgb.bin" % size_gb)
         log("生成样本 %d GB …" % size_gb)
         t0 = time.time()
         size_bytes = make_sample(src_file, size_gb * (1024 ** 3))
@@ -1042,30 +1043,37 @@ def main():
                          "耗时 %.1f 秒）；要测这条请用缺省 50 GB 或 --large"
                          % (size_gb, compress_seconds))
 
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
         try:
-            guard.restore()
-        except Exception:
-            pass
-        kill_products()
-        if a.keep:
-            log("保留临时目录: %s" % root)
-        else:
+            guard.restore(state, strict=True)
+        except Exception as exc:
+            teardown_errors += 1
+            diagnostics.error("配置还原失败:", type(exc).__name__, primary=primary)
+        finally:
             try:
-                safe_rmtree(root)
-                log("临时目录已清理")
-            except UnsafeDeleteError as e:
-                log("!! 临时目录清理被拒绝: %s" % e)
+                kept = guard.finish_work(a.keep, safe_rmtree)
+            except Exception as exc:
+                teardown_errors += 1
+                diagnostics.error("临时目录收尾失败:", type(exc).__name__, primary=primary)
+            else:
+                if kept is not None:
+                    diagnostics.out("保留临时目录: %s" % kept)
 
     passed = len(res.items) - len(res.failed)
-    print()
-    print("=" * 78)
-    print("超大文件稳定性测试汇总: %d 项，通过 %d，失败 %d"
-          % (len(res.items), passed, len(res.failed)))
-    print("=" * 78)
+    diagnostics.out()
+    diagnostics.out("=" * 78)
+    diagnostics.out("超大文件稳定性测试汇总: %d 项，通过 %d，失败 %d"
+                    % (len(res.items), passed, len(res.failed)))
+    diagnostics.out("=" * 78)
     for name, ok, detail in res.failed:
-        print("  - %s  %s" % (name, detail))
-    return 1 if res.failed else 0
+        diagnostics.out("  - %s  %s" % (name, detail))
+    diagnostics.out("收尾失败: %d" % teardown_errors)
+    if diagnostics.failures:
+        diagnostics.out("诊断失败: %d" % diagnostics.failures)
+    return 1 if res.failed or teardown_errors or diagnostics.failures else 0
 
 
 if __name__ == "__main__":

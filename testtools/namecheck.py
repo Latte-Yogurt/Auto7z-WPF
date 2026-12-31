@@ -31,7 +31,7 @@ else:
 # 只匹配真正的字段声明行（末尾是 = 或 ;，排除 == ）
 FIELD = re.compile(
     r"(?m)^[ \t]*private\s+(?:(?:readonly|static|const)\s+)*"
-    r"[\w\.<>\[\],\?]+\s+(\w+)\s*(?:=|;)(?!=)")
+    r"(?:[\w.<>\[\]?]|,[ \t]*)+\s+(\w+)\s*(?:=|;)(?!=)")  # 泛型实参逗号后可有水平空白
 # 属性：X Y {  或  X Y =>
 PROP = re.compile(r"(?m)^[ \t]*(?:public|private|internal|protected)\s+"
                   r"(?:(?:static|virtual|override|new)\s+)*"
@@ -49,6 +49,9 @@ bad = []
 tot = {"field": 0, "const": 0, "prop": 0, "local": 0, "method": 0}
 
 for f in sorted(SRC.rglob("*.cs")):
+    # WPF 的 _CreateDelegate 是编译器生成的方法，不属于产品命名检查范围。
+    if f.relative_to(SRC).parts[0].lower() in {"obj", "objgui", "objwatchdog", "bin", "publish"}:
+        continue
     if f.name.endswith(".Designer.cs"):
         continue
     t = f.read_text(encoding="utf-8", errors="replace")

@@ -125,7 +125,7 @@ SUITES = [
     ("uifreeze_check.py",    [], 600,  "前端外观冻结（XAML 指纹）"),
     ("p1_concurrency_check.py", [], 1200, "P1 并发与失败恢复"),
     ("stress_check.py",      [], 1200, "高频短任务/巨量输出压力"),
-    ("run_cs_probes.py",     [], 1800, "C# 探针全套"),
+    ("run_cs_probes.py",     [], 1800, "C# 当前调度表（34 项）"),
     ("run_bench.py",         [], 1800, "性能基准（不判失败）"),
     ("legacy_suites.py",     [], 2400, "历史脚本接入（9 脚本 × 双构建）"),
     ("run_system_test.py",   [], 2400, "系统端到端"),
@@ -397,12 +397,26 @@ def main(argv=None):
     ap.add_argument("--no-clean", action="store_true", help="跑完不清理（留现场）")
     ap.add_argument("--keep-temp", action="store_true",
                     help="清临时目录与缓存，但保留编译产物（--only temp,cache）")
-    ap.add_argument("--only", metavar="NAMES", default="",
+    ap.add_argument("--only", metavar="NAMES", action="append", default=None,
                     help="只跑逗号分隔的套件名（如 run_regress.py,run_system_test.py）")
     ap.add_argument("--list", action="store_true", help="只列出会跑哪些套件")
     ap.add_argument("--args", metavar="ARGS", default="",
                     help="追加给每个套件的参数（空格分隔）")
     a = ap.parse_args(argv)
+
+    only = None
+    known_names = {name for name, _argv, _timeout, _desc in SUITES}
+    # 仅未指定表示全部；重复传参时逐项验证，仍以最后一项为准。
+    for selection in a.only or ():
+        only = {x.strip() for x in selection.split(",") if x.strip()}
+        if not only:
+            print("!! --only 不能为空")
+            return 2
+        unknown = sorted(only - known_names)
+        if unknown:
+            print("!! --only 含未知套件: %s" % ", ".join(unknown))
+            print("   可选值: %s" % ", ".join(sorted(known_names)))
+            return 2
 
     if a.list:
         print("会依次跑这些套件（按此顺序）：")
@@ -412,7 +426,6 @@ def main(argv=None):
         print("跑完统一清理: clean_test_artifacts.py --yes")
         return 0
 
-    only = set(x.strip() for x in a.only.split(",") if x.strip())
     extra = a.args.split() if a.args.strip() else []
 
     # 全程持 TEST 锁：清理插不进来
@@ -440,7 +453,10 @@ def main(argv=None):
         print("\n（--no-build：跳过前置构建）")
 
     # ---- 2. 跑套件 ----
-    results = run_suites(only=only or None, extra_args=extra)
+    results = run_suites(only=only, extra_args=extra)
+    if not results:
+        print("!! 没有选中任何套件，拒绝继续（避免零项假绿）")
+        return 2
 
     # ---- 3. 汇总 ----
     print("\n" + "=" * 74)

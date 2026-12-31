@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""代码清洁检查：重复注释、空区域、过长方法、命名一致性。
+r"""代码清洁检查：重复注释、空区域、过长方法、待办标记。
 
 ## 检查什么
 
@@ -10,8 +10,8 @@ r"""代码清洁检查：重复注释、空区域、过长方法、命名一致�
      本轮就真的遇到过两处（`Auto7zViewModel` 的命令初始化、
      `SingleInstanceService` 的 `<summary>`），都是批量替换留下的。
 
-  2. **空的 region** —— `#region 某某` 下面一行内容都没有，
-     说明那块代码被删了但区域标签忘了删。
+  2. **空的 region** —— 忽略空行、以 `//` 开头的行和区域指令后没有内容，
+     可能是代码被删了但区域标签忘了删。
 
   3. **超长方法** —— 超过 150 行的单个方法，通常内部已经有多个可命名的步骤。
 
@@ -128,7 +128,7 @@ def find_empty_regions(files):
             s = line.strip()
             if not s.startswith("#region"):
                 continue
-            # 往后看，直到 #endregion 或遇到实质内容
+            # 跟踪嵌套，扫描到配对的 #endregion 或文件末，收集实质内容。
             j = i + 1
             body = []
             depth = 1
@@ -159,7 +159,7 @@ def find_long_methods(files):
         i = 0
         while i < len(lines):
             line = lines[i]
-            # 方法声明：含修饰符、有括号、以 { 或 => 结束
+            # 匹配候选方法声明前缀，直到方法名后的左圆括号。
             m = re.match(
                 r"^\s*(?:public|private|internal|protected)\s+(?:static\s+)?(?:async\s+)?"
                 r"[\w<>\[\],\.\?]+\s+([A-Za-z_]\w*)\s*\(", line)
@@ -167,7 +167,7 @@ def find_long_methods(files):
                 i += 1
                 continue
             name = m.group(1)
-            # 找方法体起始
+            # 从声明行起最多扫描 400 行，按花括号深度估算跨度。
             j = i
             depth = 0
             started = False

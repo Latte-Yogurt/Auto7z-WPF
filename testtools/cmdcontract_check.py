@@ -131,7 +131,7 @@ def main():
     check("按路径处理而非报未知开关", treated_as_path,
           "" if treated_as_path else "输出: " + out.strip().replace("\n", " | ")[:80])
 
-    # ---- 5) 安全开关都能正常分发 ----
+    # ---- 5) 仅核对四个白名单开关未出现指定的未知或冲突提示 ----
     print("\n【5】白名单开关分发（跳过 -r/-ur：会弹 UAC）")
     for sw in ("-a", "-z", "-uz", "-h"):
         rc, out, _ = run([sw], work)

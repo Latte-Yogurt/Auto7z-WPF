@@ -18,7 +18,7 @@
 同一脚本单独跑通过、在回归里失败的根因就在这里。
 
 ## 本模块的做法
-按「先严格试 UTF-8、再按控制台代码页、最后 GBK」的顺序解码，
+优先试指定编码，再试已知的非 65001 控制台代码页、UTF-8、GBK 等，最后用 Latin-1；
 并**返回实际使用的编码**，方便调用方在诊断时打印。
 
 不改变任何断言的判定阈值（§1.3）：解码正确后，原有的中文比对照常生效。
@@ -56,16 +56,16 @@ def decode_product_output(data, prefer=None):
 
     参数：
       data   : bytes（也可以是 str，直接原样返回）
-      prefer : 优先尝试的编码名（不传则先 UTF-8）
+      prefer : 优先尝试的编码名；省略时从下列第 2 步开始
 
     返回：(text, encoding_used)
 
     解码顺序（严格优先，不用 errors="replace" 掩盖失败）：
       1. prefer（若给出）
-      2. utf-8         —— 现代 Windows / chcp 65001 的常态
-      3. 控制台代码页  —— 产品实际跟随的那个（chcp 936 → cp936）
-      4. gbk / cp936   —— 兜底
-      5. latin-1       —— 最后的无损兜底（不会抛异常，坏字节显示成 ?）
+      2. 非零且非 65001 的控制台代码页（936 用 gbk，其他用 cp 加页码）
+      3. utf-8；若控制台代码页为 65001，再试 utf-8-sig
+      4. gbk、cp936（以上编码名忽略大小写去重，取首个严格解码成功者）
+      5. latin-1（逐字节映射为同码值字符，不替换为问号）
     """
     if data is None:
         return "", "empty"
@@ -99,7 +99,7 @@ def decode_product_output(data, prefer=None):
         if text is not None:
             return text, used
 
-    # 无损兜底：不会抛异常，坏字节变 '?'，至少不会让用例崩掉
+    # Latin-1 逐字节映射，保留字节值，但不保证文本可读。
     return raw.decode("latin-1"), "latin-1"
 
 

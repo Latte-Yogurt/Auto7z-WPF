@@ -7,15 +7,15 @@ r"""取消与异常退出的残留检查（2.5.1 二次审查 §三-2）。
       旧 7z 进程是否可能继续运行？同时验证取消后是否残留半成品归档，
       以及任务状态是否正确恢复。」
 
-这个脚本验证三件事：
+这个脚本从三个方面检查异常退出后的残留：
 
-  1. 强杀 Auto7z 进程后，它派生的 7z.exe 不会变成孤儿继续跑
-     （通过 SevenZipService.KillAllRunningProcesses 与进程树检查）
-  2. 中途强杀不会在输出目录留下「看起来像完整归档」的半成品
-  3. 强杀后重启，TaskState 的残留清理能把任务目录收掉
+  1. 第一场景比较强杀前后全机 7z.exe 的 PID 集合，不核验进程亲缘；
+     各场景收尾会尝试结束枚举到的所有 7z.exe，可能影响无关任务。
+  2. 按归档和清单数量判断是否需要试解第一个归档。
+  3. 重启执行新任务，检查退出码和状态文本中的进行中标记。
 
-做法：启动一个足够大的压缩任务，在它运行中断时强杀父进程，
-然后检查进程表与文件系统。用大批文件保证压缩不会瞬间完成。
+用大批随机文件延长压缩时间，尝试在任务中途强杀父进程，
+再检查进程表与文件系统；观察到同名进程并不证明压缩时机。
 
 退出码：0 = 全部符合预期；1 = 有不符；2 = 环境问题。
 """
@@ -84,7 +84,7 @@ def make_big_corpus(target, count=1500, size=65536):
     """造一批够大的数据，让压缩有明显持续时间。
 
     用 os.urandom 而不是「逐字节按公式算」：随机内容几乎不可压缩，
-    7z 必须真的花时间读+压，才能保证我们在它运行时下手强杀。
+    7z 读写这些数据需要时间，能增加在压缩期间强杀的机会，但不保证时机。
     （早先用 900 个 4KB 文件时压缩瞬间完成，强杀发生在结束之后，
       「未观察到 7z 子进程」把测试变成了空跑 —— 这是修掉那个坑的原因。）
     """
@@ -117,7 +117,7 @@ def test_kill_leaves_no_orphan():
         work = base / "work"
         work.mkdir()
 
-        # 记录启动前的 7z 进程，避免把别处的 7z 算进来
+        # 记录启动前的 PID，仅从后续差集中排除这些 PID，不验证进程归属。
         before = {pid for pid, _ in list_7z_processes()}
 
         proc = subprocess.Popen(
@@ -128,7 +128,7 @@ def test_kill_leaves_no_orphan():
         saw_7z = wait_for_7z(time.time() + 60)
 
         if not saw_7z:
-            # 没观察到 7z 说明强杀发生在压缩结束之后 —— 这次测试没有测到
+            # 60 秒内没观察到 7z，无法确认强杀时机 —— 这次测试没有测到
             # 它本该测的东西（孤儿进程），不能算通过。早先这里记的是「通过」，
             # 结果整条用例是空跑；那种假绿比失败更有害。
             record("压缩中确实有 7z.exe 子进程", False,
@@ -180,7 +180,7 @@ def test_kill_leaves_no_orphan():
         else:
             record("强杀后无孤儿 7z.exe", True, "子进程随父进程一并结束")
     finally:
-        # 无论如何都要清掉可能残留的 7z，避免污染后续测试
+        # 此处按全机同名进程列表尝试清理，不限于差集或本测试启动的进程。
         for pid, _ in list_7z_processes():
             try:
                 subprocess.run(["taskkill", "/F", "/PID", str(pid)],
@@ -194,9 +194,9 @@ def test_kill_leaves_no_orphan():
 def test_partial_archive_not_disguised():
     """强杀留下的半成品不能看起来像完整归档。
 
-    判定标准：被中断的那次任务，要么产物不存在，要么存在但
-    没有配套的 .sha256（说明任务没走完完整性收尾），不能出现
-    「有 .7z 且有 .sha256，但内容其实不完整」这种误导状态。
+    没有 .7z 或 .sha256 数量少于 .7z 数量时直接记通过；
+    否则只试解找到的第一个归档并检查退出码。
+    这里按总数分支，不逐一核对归档与清单的对应关系。
     """
     base = Path(tempfile.mkdtemp(prefix="Auto7zTest_partial_"))
     try:
@@ -228,7 +228,7 @@ def test_partial_archive_not_disguised():
                    "留下 %d 个 .7z 但只有 %d 个 .sha256（未走完完整性收尾）"
                    % (len(archives), len(manifests)))
         else:
-            # 有归档也有清单：那就必须真的能被 7z 正常打开
+            # 清单数不少于归档数时，试解第一个归档。
             arc = archives[0]
             r = subprocess.run(
                 [str(EXE), "-uz", str(arc), ],
@@ -252,7 +252,7 @@ def test_partial_archive_not_disguised():
 
 
 def test_restart_cleans_state():
-    """强杀后重启，任务状态不应卡在「进行中」，残留目录应被清理。"""
+    """重启后新任务应返回 0，状态文本不应含指定的进行中标记。"""
     base = Path(tempfile.mkdtemp(prefix="Auto7zTest_restart_"))
     try:
         src = base / "src"
@@ -291,7 +291,7 @@ def test_restart_cleans_state():
         after_text = state_file.read_text(encoding="utf-8", errors="replace") \
             if state_file.exists() else ""
 
-        # 关键：状态文件不应仍标记着上一次那个已被强杀的任务
+        # 只检查重启后的文本，不比对任务身份，也不检查旧任务目录是否删除。
         stale = ('"Active"' in after_text or '"Running"' in after_text
                  or '"InProgress"' in after_text)
         record("重启后任务状态未卡在进行中", not stale,
@@ -317,7 +317,7 @@ def main():
     print("被测程序: %s" % EXE)
     print("=" * 78)
 
-    # 开跑前先确保没有守着别处的 7z（否则计数会错）
+    # 启动前若发现同名进程只作提示，不阻止运行，也不限制收尾的清理范围。
     pre = list_7z_processes()
     if pre:
         print("  注意: 启动前已有 %d 个 7z.exe，会从计数中排除" % len(pre))

@@ -36,7 +36,7 @@ B. **顺序证明**：写入正在进行时，搬迁**必须等待**它结束才
 C. 搬迁独占期间，新的写入被拒绝（且不是靠「永远拒绝」实现的）
 D. 重入：同一线程可多层持有，只在最外层真正加解锁
 E. 三个真实写入方（日志 / 配置 / 状态）确实走这把锁
-F. 收尾的不对称：搬迁期间日志不写，但**锁文件仍然必须被删掉**
+F. 收尾取不到闸时保留锁文件；开闸后重试收尾，验证锁文件能正常删除
 
 ## 术语
 
@@ -45,6 +45,7 @@ F. 收尾的不对称：搬迁期间日志不写，但**锁文件仍然必须被
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -68,8 +69,20 @@ def check(name, ok, detail=""):
 
 
 def skip(name, why):
-    results.append({"name": name, "ok": True, "detail": "跳过: " + why})
-    print("  --   " + name + "  --- 跳过: " + why)
+    check(name, False, "未覆盖: " + why)
+
+
+def _guarded_write(source, method, action):
+    # 针对实际写入方法，而不是在整个类里找到任意一次取闸就算成功。
+    match = re.search(r'(?m)^([ \t]+)(?:public|internal|private) (?:static )?(?:bool|void) '
+                      + re.escape(method) + r'\([^)]*\)\s*\{(.*?)^\1\}', source, re.S)
+    if not match:
+        return False
+    body = re.sub(r'\s+', '', match[2])
+    enter = body.find('if(!MigrationGate.TryEnterWrite())')
+    write = body.find(action)
+    release = body.find('MigrationGate.ExitWrite();')
+    return 0 <= enter < write < body.find('finally', write) < release and 'return' in body[enter:write]
 
 
 PROBE_CS = r'''
@@ -113,7 +126,11 @@ class GateProbe
     {
         string exe = args[0];
         string dataRoot = args[1];
+        if (!Path.IsPathRooted(dataRoot) || Path.GetFullPath(dataRoot) != Path.Combine(
+            Path.GetTempPath(), "Auto7zTest_data", "miggate", "data") || Directory.GetFileSystemEntries(dataRoot).Length != 0)
+            return 2;
         Environment.SetEnvironmentVariable("AUTO7Z_DATA_ROOT", dataRoot);
+        Environment.SetEnvironmentVariable("AUTO7Z_NO_WATCHDOG", "1");
 
         AppDomain.CurrentDomain.AssemblyResolve += (s, e) =>
         {
@@ -141,6 +158,9 @@ class GateProbe
         if (pClosed == null) { L("NO_ISCLOSED"); return 2; }
 
         string dataDir = Path.Combine(dataRoot, "Auto7z");
+        Type paths = asm.GetType("Auto7z_WPF.Services.AppPaths", true);
+        if ((bool)paths.GetProperty("IsPortable").GetValue(null, null)
+            || (string)paths.GetProperty("DataDirectory").GetValue(null, null) != dataDir) return 2;
         Directory.CreateDirectory(dataDir);
         Directory.CreateDirectory(Path.Combine(dataDir, "Logs"));
 
@@ -184,35 +204,59 @@ class GateProbe
         // ================= B 顺序证明（BUG-01 的核心）=================
         // 线程 W 持读锁 1.5 秒；主线程在这期间发起搬迁。
         // 搬迁**必须**等到 W 释放才拿到独占 —— 这正是布尔标志做不到的。
-        bool writerEntered = false;
-        var writerDone = new ManualResetEventSlim(false);
+        var writerEntered = new ManualResetEventSlim(false);
+        var startWork = new ManualResetEventSlim(false);
+        var workDone = new ManualResetEventSlim(false);
+        bool writerExitedNormally = false;
 
         var w = new Thread(() =>
         {
-            if (!TryEnter()) { L("B_WRITER_ENTERED=False"); return; }
-            writerEntered = true;
-            Thread.Sleep(1500);
-            ExitWrite();
-            writerDone.Set();
+            try
+            {
+                if (!TryEnter()) { L("B_WRITER_ENTERED=False"); return; }
+                try
+                {
+                    writerEntered.Set();
+                    if (!startWork.Wait(5000)) throw new TimeoutException();
+                    Thread.Sleep(1500);
+                    workDone.Set();  // 受保护工作的最后一步，仍持有读锁。
+                }
+                finally { ExitWrite(); }
+                writerExitedNormally = true;  // 工作和退锁都正常返回，Join 后才读取。
+            }
+            catch (Exception e) { L("B_WRITER_ERROR=" + e.GetBaseException().GetType().Name); }
         });
         w.IsBackground = true;
         w.Start();
 
-        // 等写入真的开始（最多 3 秒）
-        for (int i = 0; i < 300 && !writerEntered; i++) Thread.Sleep(10);
-        L("B1_WRITER_STARTED=" + writerEntered);
-
-        long t0 = DateTime.UtcNow.Ticks;
-        using (IDisposable s = Suspend())
+        // 确认持锁后才发令，避免 B1 的调度和输出耗掉 B2 的工作窗口。
+        L("B1_WRITER_STARTED=" + writerEntered.Wait(3000));
+        long waited;
+        bool doneWhenAcquired;
+        try
         {
-            long waited = (DateTime.UtcNow.Ticks - t0) / 10000;   // ms
-            L("B2_MIGRATION_WAITED_MS=" + waited);
-            // 搬迁拿到独占时，写入必须已经结束
-            L("B3_WRITER_DONE_WHEN_ACQUIRED=" + writerDone.IsSet);
+            startWork.Set();
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            using (IDisposable s = Suspend())
+            {
+                // 先取快照，不能等写线程调度到退锁之后的代码再判 B3。
+                bool reachedTail = workDone.IsSet;
+                waited = clock.ElapsedMilliseconds;
+                doneWhenAcquired = reachedTail && s != null && Closed();
+            }
         }
+        catch (Exception e)
+        {
+            L("B_SUSPEND_ERROR=" + e.GetBaseException().GetType().Name);
+            waited = -1;
+            doneWhenAcquired = false;
+        }
+        L("B2_MIGRATION_WAITED_MS=" + waited);
+        L("B3_WRITER_DONE_WHEN_ACQUIRED=" + doneWhenAcquired);
 
-        writerDone.Wait(5000);
-        L("B4_WRITER_COMPLETED=" + writerDone.IsSet);
+        bool joined = w.Join(5000);
+        L("B4_WRITER_COMPLETED=" + (joined && writerExitedNormally));
+        if (!joined || waited < 0) return 1;  // 仍有在途线程或搬迁闸异常，不能沿用现场。
 
         // ================= C 搬迁期间写入被拒 =================
         // 用一个独立线程来试，避免「本线程正在搬迁」这条规则干扰判断。
@@ -255,10 +299,26 @@ class GateProbe
                 new[] { typeof(string), logType.GetNestedType("ErrorLevel") });
             object infoLevel = Enum.Parse(logType.GetNestedType("ErrorLevel"), "Info");
 
-            PropertyInfo minLevel = logType.GetProperty("MinLogLevel", BindingFlags.Public | BindingFlags.Static);
-            if (minLevel != null) minLevel.SetValue(null, infoLevel, null);
-
             string logDir = Path.Combine(dataDir, "Logs");
+            // E5–E8 先验证配置发布，再以这同一份合成配置证明 E1–E4 不是等级过滤。
+            string cfgPath = Path.Combine(dataDir, "Auto7z.json");
+            var config = Activator.CreateInstance(configType);
+            var model = Activator.CreateInstance(asm.GetType("Auto7z_WPF.Services.AppConfig", true));
+            model.GetType().GetProperty("ErrorLevel").SetValue(model, infoLevel, null);
+            MethodInfo save = configType.GetMethod("Save", new[] { model.GetType() });
+            bool closedSave;
+            using (IDisposable s = Suspend())
+            {
+                closedSave = SaveFromOtherThread(save, config, model);
+            }
+            L("E5_CONFIG_SAVE_WHILE_SUSPENDED=" + closedSave);
+            L("E6_CONFIG_EXISTS_AFTER_SUSPENDED=" + File.Exists(cfgPath));
+            bool openSave = (bool)save.Invoke(config, new[] { model });
+            L("E7_CONFIG_SAVE_WHILE_OPEN=" + openSave);
+            L("E8_CONFIG_EXISTS_AFTER_OPEN=" + File.Exists(cfgPath));
+            logType.GetMethod("ResetLogFiles").Invoke(null, null);
+            PropertyInfo minimum = logType.GetProperty("MinLogLevel", BindingFlags.Public | BindingFlags.Static);
+            if (minimum.CanWrite || !infoLevel.Equals(minimum.GetValue(null, null))) return 2;
 
             // --- 跨线程：搬迁持有期间写日志应当被跳过 ---
             using (IDisposable s = Suspend())
@@ -266,7 +326,8 @@ class GateProbe
                 var t = new Thread(() => writeLog.Invoke(log, new object[] { "GATE_BLOCKED_LINE", infoLevel }));
                 t.IsBackground = true;
                 t.Start();
-                t.Join(5000);
+                if (!t.Join(5000)) return 2;
+                writeLog.Invoke(log, new object[] { "GATE_BLOCKED_LINE", Enum.Parse(logType.GetNestedType("ErrorLevel"), "Error") });
             }
             L("E1_LOG_BYTES_WHILE_SUSPENDED=" + TotalLogBytes(logDir));
             L("E2_LOG_HAS_BLOCKED_LINE=" + ContainsText(logDir, "GATE_BLOCKED_LINE"));
@@ -274,31 +335,11 @@ class GateProbe
             // --- 对照：开闸后写日志必须落盘 ---
             writeLog.Invoke(log, new object[] { "GATE_ALLOWED_LINE", infoLevel });
             L("E3_LOG_BYTES_WHILE_OPEN=" + TotalLogBytes(logDir));
-            L("E4_LOG_HAS_ALLOWED_LINE=" + ContainsText(logDir, "GATE_ALLOWED_LINE"));
-
-            // --- 配置：搬迁期间保存返回 false，开闸后返回 true ---
-            MethodInfo writeAtomic = configType.GetMethod("WriteConfigAtomically",
-                BindingFlags.NonPublic | BindingFlags.Static);
-            if (writeAtomic != null)
-            {
-                string cfgPath = Path.Combine(dataDir, "Auto7z.json");
-                bool closedSave;
-                using (IDisposable s = Suspend())
-                {
-                    var t = new Thread(() => { });
-                    closedSave = SaveFromOtherThread(writeAtomic, cfgPath);
-                }
-                L("E5_CONFIG_SAVE_WHILE_SUSPENDED=" + closedSave);
-                L("E6_CONFIG_EXISTS_AFTER_SUSPENDED=" + File.Exists(cfgPath));
-
-                bool openSave = (bool)writeAtomic.Invoke(null, new object[] { cfgPath, "{\"b\":2}" });
-                L("E7_CONFIG_SAVE_WHILE_OPEN=" + openSave);
-                L("E8_CONFIG_EXISTS_AFTER_OPEN=" + File.Exists(cfgPath));
-            }
-            else
-            {
-                L("NO_WRITEATOMIC");
-            }
+            string normal = (string)logType.GetProperty("LogFilePath").GetValue(null, null);
+            string issue = (string)logType.GetProperty("IssueLogFilePath").GetValue(null, null);
+            L("E4_LOG_HAS_ALLOWED_LINE=" + (Path.GetDirectoryName(normal) == logDir && !File.Exists(issue)
+                && File.ReadAllLines(normal).Length == 1 && File.ReadAllLines(normal)[0].EndsWith("[INFO]：GATE_ALLOWED_LINE")
+                && !ContainsText(logDir, "GATE_BLOCKED_LINE")));
 
             // --- 状态：搬迁期间 state 与 job.lock 都不能出现 ---
             MethodInfo markStarted = stateType.GetMethod("MarkTaskStarted",
@@ -307,8 +348,7 @@ class GateProbe
             {
                 string stateFile = Path.Combine(dataDir, "TaskState.json");
                 string lockFile = Path.Combine(dataDir, "job.lock");
-                try { File.Delete(stateFile); } catch { }
-                try { File.Delete(lockFile); } catch { }
+                if (File.Exists(stateFile) || File.Exists(lockFile)) return 2;
 
                 using (IDisposable s = Suspend())
                 {
@@ -316,7 +356,7 @@ class GateProbe
                         markStarted.Invoke(null, new object[] { Path.Combine(dataRoot, "out-closed") }));
                     t.IsBackground = true;
                     t.Start();
-                    t.Join(10000);
+                    if (!t.Join(10000)) return 2;
                 }
                 L("E9_STATE_EXISTS_AFTER_SUSPENDED=" + File.Exists(stateFile));
                 L("E10_LOCK_EXISTS_AFTER_SUSPENDED=" + File.Exists(lockFile));
@@ -348,7 +388,7 @@ class GateProbe
                         InvokeStatic(stateType, "MarkTaskFinished"));
                     t.IsBackground = true;
                     t.Start();
-                    t.Join(10000);
+                    if (!t.Join(10000)) return 2;
                 }
                 L("F1_LOCK_EXISTED_BEFORE_FINISH=" + lockBefore);
                 L("F2_LOCK_PRESERVED_DURING_SUSPENDED=" + File.Exists(lockFile));
@@ -371,18 +411,17 @@ class GateProbe
     }
 
     // 在另一个线程上做配置保存，避免「本线程正在搬迁」那条规则替我们答题。
-    static bool SaveFromOtherThread(MethodInfo m, string path)
+    static bool SaveFromOtherThread(MethodInfo m, object config, object model)
     {
-        bool result = false;
+        bool? result = null;
         var t = new Thread(() =>
         {
-            try { result = (bool)m.Invoke(null, new object[] { path, "{\"a\":1}" }); }
-            catch { result = false; }
+            result = (bool)m.Invoke(config, new[] { model });
         });
         t.IsBackground = true;
         t.Start();
-        t.Join(10000);
-        return result;
+        if (!t.Join(10000) || !result.HasValue) throw new InvalidOperationException();
+        return result.Value;
     }
 
     static long TotalLogBytes(string dir)
@@ -391,7 +430,7 @@ class GateProbe
         if (!Directory.Exists(dir)) return 0;
         foreach (string f in Directory.GetFiles(dir, "*.log"))
         {
-            try { total += new FileInfo(f).Length; } catch { }
+            total += new FileInfo(f).Length;
         }
         return total;
     }
@@ -401,7 +440,7 @@ class GateProbe
         if (!Directory.Exists(dir)) return false;
         foreach (string f in Directory.GetFiles(dir))
         {
-            try { if (File.ReadAllText(f).Contains(needle)) return true; } catch { }
+            if (File.ReadAllText(f).Contains(needle)) return true;
         }
         return false;
     }
@@ -414,7 +453,7 @@ def build_probe():
     cs.write_text(PROBE_CS, encoding="utf-8")
     out = Path(SDK) / "probe.exe"
     rc = subprocess.run(
-        [r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "/nologo",
+        [r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "/nologo", "/codepage:65001",
          "/out:" + str(out), str(cs)],
         capture_output=True, text=True, encoding="utf-8", errors="replace")
     if rc.returncode != 0:
@@ -452,6 +491,9 @@ def main():
     for line in text.strip().splitlines():
         print("     " + line)
     print("     （探针耗时 %.1f 秒）" % (time.time() - t0))
+    if p.returncode != 0 or p.stderr:
+        check("闸门探针执行完整", False, "rc=%s" % p.returncode)
+        return finish()
 
     if "NO_GATE" in text:
         check("MigrationGate 存在", False, "找不到 MigrationGate 类型")
@@ -493,19 +535,19 @@ def main():
     # ================= B 顺序证明 =================
     print("\n【B】顺序：搬迁必须等待正在进行的写入结束（BUG-01 的核心）")
     check("B1 对照线程成功取得写入闸", g("B1_WRITER_STARTED") == "True",
-          "取得=%s（False 说明写入闸本身不可用，后面的结论都不成立）"
+          "取得=%s（False 表示未在限时内确认持锁，后面的顺序结论不成立）"
           % g("B1_WRITER_STARTED"))
 
     waited = num("B2_MIGRATION_WAITED_MS")
     # 写入线程持锁 1500ms，搬迁至少应当等掉大半。
     # 阈值取 1000ms：既证明「确实等了」，又给线程调度留余量。
     check("B2 搬迁被阻塞直到写入结束（≥1000ms）", waited >= 1000,
-          "实际等待=%dms（≈0 说明搬迁根本没等，就是布尔标志那种行为）" % waited)
+          "实际等待=%dms（接近 0 表示未等待，-1 表示独占异常或缺少有效结果）" % waited)
 
     check("B3 搬迁拿到独占时写入已结束", g("B3_WRITER_DONE_WHEN_ACQUIRED") == "True",
-          "已结束=%s（False = 搬迁与写入重叠执行）" % g("B3_WRITER_DONE_WHEN_ACQUIRED"))
+          "独占时已到达锁内工作尾端=%s" % g("B3_WRITER_DONE_WHEN_ACQUIRED"))
     check("B4 写入线程最终正常完成", g("B4_WRITER_COMPLETED") == "True",
-          "完成=%s" % g("B4_WRITER_COMPLETED"))
+          "工作及退锁正常返回且线程已结束=%s" % g("B4_WRITER_COMPLETED"))
 
     # ================= C =================
     print("\n【C】搬迁独占期间的新写入被拒绝（且不是「永远拒绝」）")
@@ -534,14 +576,14 @@ def main():
         check("E2 搬迁期间那行日志确实没落盘",
               g("E2_LOG_HAS_BLOCKED_LINE") == "False",
               "找到=%s" % g("E2_LOG_HAS_BLOCKED_LINE"))
-        check("E3 开闸后日志开始写", g("E3_LOG_BYTES_WHILE_OPEN") not in ("0", ""),
+        check("E3 开闸后日志开始写", num("E3_LOG_BYTES_WHILE_OPEN") > 0,
               "bytes=%s" % g("E3_LOG_BYTES_WHILE_OPEN"))
         check("E4 开闸后写的那行正常落盘",
               g("E4_LOG_HAS_ALLOWED_LINE") == "True",
               "找到=%s" % g("E4_LOG_HAS_ALLOWED_LINE"))
 
         if "E5_CONFIG_SAVE_WHILE_SUSPENDED" not in kv:
-            skip("E5–E8（配置）", "探针未取到 WriteConfigAtomically")
+            skip("E5–E8（配置）", "缺少 ConfigService.Save 证据")
         else:
             check("E5 搬迁期间保存配置返回 false（不是静默成功）",
                   g("E5_CONFIG_SAVE_WHILE_SUSPENDED") == "False",
@@ -598,23 +640,21 @@ def main():
     # ================= G 静态：写入方没有退回到布尔判断 =================
     print("\n【G】静态：写入方用的是锁，不是布尔标志")
     svc = Path(P) / "Auto7z_WPF" / "Auto7z_WPF" / "Services"
-    for fname, label in (("LogService.cs", "日志"),
-                         ("ConfigService.cs", "配置"),
-                         ("TaskStateService.cs", "任务状态")):
+    for fname, label, method, action in (("LogService.cs", "日志", "WriteLog", "OpenDestination(level)"),
+                                         ("ConfigService.cs", "配置", "SaveChanges", "SaveDocument("),
+                                         ("TaskStateService.cs", "任务状态", "TryRegisterTask", "TryCreateLock(")):
         f = svc / fname
         if not f.is_file():
             check("G %s 存在" % label, False, str(f))
             continue
-        body = "\n".join(l for l in f.read_text(encoding="utf-8", errors="replace").splitlines()
-                         if not l.strip().startswith("//"))
-        uses_lock = "MigrationGate.TryEnterWrite()" in body
-        # 只判「有没有用锁」，不禁止 IsClosed 出现在诊断用途上 ——
-        # 但写入路径上不该再出现它。
+        body = re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"', ' ',
+                      f.read_text(encoding="utf-8"), flags=re.S)
+        uses_lock = _guarded_write(body, method, action)
         check("G %s写入走 TryEnterWrite" % label, uses_lock,
-              "找到 TryEnterWrite" if uses_lock else "仍在用布尔判断")
-        check("G %s写入路径不再用 IsClosed 判闸" % label,
-              "if (MigrationGate.IsClosed)" not in body,
-              "找到旧的布尔判断" if "if (MigrationGate.IsClosed)" in body else "已改")
+              method + (" 取闸、写入、释放" if uses_lock else " 缺少取闸到释放的证据"))
+        bypass = re.search(r'\b(?:IsClosed|WriteDiagnostic)\b', body)
+        check("G %s不读 IsClosed 或绕行诊断" % label, not bypass,
+              "找到旧的布尔判断或诊断旁路" if bypass else "已改")
 
     return finish()
 

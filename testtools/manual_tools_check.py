@@ -11,9 +11,9 @@ r"""手工诊断工具的**串联入口**：把原先"只能手工敲"的工具�
 把它们删掉是错的：排障时没有替代品。让它们继续沉睡也是错的：坏了发现不了。
 所以折中成一个**只测"还跑得起来"**的入口：
 
-    • 不改变它们的语义 —— 它们本来就不判失败，这里也不替它们判；
-    • 只断言**退出码**与**没有未处理异常**（traceback / 熟悉的崩溃特征）；
-    • 因此能抓住"工具自己坏了"，但不会把"产品有问题"错记成失败。
+    • 不复刻各工具的业务判据；
+    • 检查能否跑完、退出码是否允许，以及输出中是否有指定异常标记；
+    • 冒烟失败只表示没通过这些检查，不判断是工具还是产品的问题。
 
 ## 判据（刻意只到这一步）
 
@@ -42,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parent
 PY = sys.executable
 
-#: 未处理异常的典型特征。命中即判"工具自己坏了"。
+#: 异常文本特征。合并输出中命中即判冒烟失败，不据此归因。
 CRASH_MARKERS = [
     "Traceback (most recent call last)",
     "System.NullReferenceException",
@@ -63,7 +63,7 @@ def _app_path():
 #: (脚本, 需要的额外参数类型, 允许的退出码, 一句话说明)
 #:
 #: `arg` 取值：
-#:   None        —— 不需要参数
+#:   None        —— 本入口不传额外参数（包括故意缺参的用例）
 #:   "app"       —— 需要传被测程序路径（第一参数）
 #: 退出码用集合表示：这些工具里有的"总是 0"（纯打印），有的"0/1/2 都是正常"
 #: （如 replay_session_edits 缺参时 argparse 返 2）。
@@ -74,8 +74,8 @@ TOOLS = [
      "7-Zip 与 Auto7z 的注册表结构对比（只读诊断）"),
     ("ack_negative_test.py", None, {0, 1},
      "负向验证：接收方不回 ACK 时必须判失败"),
-    ("raw_pipe_test.py", None, {0, 1},
-     "裸管道可行性实验（只输出观测，不判失败）"),
+    ("raw_pipe_test.py", None, {0},
+     "裸管道实验：长度前缀、载荷与 ACK 全部匹配"),
     ("mutation_runner.py", None, {0, 1, 2},
      "通用变异夹具（无 patch.json 时应打印用法并以 2 退出）"),
     ("replay_session_edits.py", None, {0, 1, 2},
@@ -97,7 +97,7 @@ def run_tool(script, arg_kind, allowed, timeout=180):
         cmd.append(str(app))
 
     env = dict(os.environ)
-    # 与其它套件一致：把数据目录改到受控根，绝不碰用户真实配置。
+    # 尝试把 test_temp.ENV_KEYS 指向受控根；设置异常时仍继续，不能保证隔离成功。
     try:
         import test_temp
         root = test_temp.ensure_root()

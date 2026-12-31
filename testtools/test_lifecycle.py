@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 r"""测试生命周期基础设施：BeforeAll / BeforeEach / Execute / AfterEach / AfterAll。
 
-设计依据（2026-11-22 LTS 轮确立的硬性规范，见 testtools/TEST_LIFECYCLE.md）
+设计依据（2026-11-22 LTS 轮确立的硬性规范，见 testtools/md/TEST_LIFECYCLE.md）
 -------------------------------------------------------------------------
 最重要的一条：**全局环境清理只发生在整轮测试的开始与结束；
 单个测试的生命周期内只允许管理它自己拥有的资源，绝不清理共享环境。**
@@ -13,23 +13,20 @@ r"""测试生命周期基础设施：BeforeAll / BeforeEach / Execute / AfterEac
 
 与 test_env.py 的分工
 ---------------------
-- `test_env.py`：**数据目录改道**（把产品写入重定向到 %TEMP%），必须最早导入。
+- `test_env.py`：为不使用 Lifecycle 的入口提供数据目录改道。
 - `test_lifecycle.py`（本模块）：**阶段编排**（清理时机、资源归属、幂等、恢复）。
 
-两者叠加使用：
-
-    from test_env import isolate_data_root
-    DATA_ROOT = isolate_data_root("mysuite")      # 必须在导入 config_guard 之前
+使用单一准备者。调用方先取得独占 TEMP 和互斥锁，进入后再导入缓存路径的模块：
 
     from test_lifecycle import Lifecycle
     with Lifecycle("mysuite") as lc:
         lc.before_each("case_a")      # 只初始化 case_a 自己的资源
         run_case_a()
-        lc.after_each("case_a")       # 只清理 case_a 自己的资源
+        lc.after_each()               # 只清理 case_a 自己的资源
 
 三个阶段各自负责什么
 -------------------
-BeforeAll  ：清理上一轮整轮遗留 + 建目录 + 检查依赖（允许全局清理）
+BeforeAll  ：检查依赖 + 新建独占目录 + 保存并改道环境（不接管遗留）
 BeforeEach ：为当前用例建「资源容器」，登记它要用的路径（只动自己的）
 Execute    ：执行（默认串行；共享资源竞争由调用方保证不并行）
 AfterEach  ：只清理当前用例登记过的资源（幂等）
@@ -43,7 +40,9 @@ AfterAll   ：统一清理整轮产物 + 杀残留进程 + 恢复环境（允许
 3. **清理幂等**：删不存在的资源不报错；`after_each` 可重复调用。
 """
 import os
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -52,6 +51,7 @@ from pathlib import Path
 # 与 test_env.py 保持一致（这里不 import 它，避免循环依赖）
 DATA_ROOT_ENV = "AUTO7Z_DATA_ROOT"
 MARKER = "Auto7zTest_data"
+_ABSENT = object()
 
 
 class LifecycleError(RuntimeError):
@@ -78,14 +78,21 @@ def _assert_safe(path):
         raise LifecycleError("拒绝清理不带标记串的目录: %s" % target)
 
 
+def _directory_id(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise LifecycleError("不是普通目录: %s" % path)
+    return info.st_dev, info.st_ino
+
+
 class Lifecycle(object):
     """一个测试套件的生命周期编排器。
 
-    典型用法见模块文档。所有方法都是幂等的，重复调用安全。
+    串行且独占；环境值相等无法识别并发写入或 ABA。收尾可重复，启动不可重入。
     """
 
     def __init__(self, suite, verbose=True):
-        self.suite = str(suite)
+        self.suite = str(suite) if suite is not None else ""
         self.verbose = verbose
         self.root = _temp_root() / MARKER / self.suite
         self.cases_dir = self.root / "cases"
@@ -94,46 +101,100 @@ class Lifecycle(object):
         self._owned = []          # 当前用例登记的路径（BeforeEach 之后填）
         self._started_at = None
         self._finished = False
+        self._previous_root = _ABSENT
+        self._installed_root = None
+        self._root_id = None
         self._processes = []      # 本套件拉起的子进程，AfterAll 统一收尾
+        self._sealed_error = None # 收尾失败后封存；后续调用不得重放
+        self._root_finalized = False
+        self._process_finalized = False
+        self._process_observations = []
+        self._diagnostics = []
 
     # ---------------------------------------------------------------- 工具
     def _log(self, msg):
         if self.verbose:
             print("[lifecycle:%s] %s" % (self.suite, msg))
 
+    def _note(self, primary, template, detail):
+        # 连格式化、附注和旧解释器的诊断流都可能失败；不能夺走首异常。
+        try:
+            message = template % (detail,)
+            if hasattr(primary, "add_note"):
+                primary.add_note(message)
+            else:
+                print(message, file=sys.stderr)
+        except BaseException as error:
+            self._diagnostics.append(("异常附注", error))
+
     # ---------------------------------------------------------------- 阶段一
+    def _new_root(self):
+        temp = Path(os.environ.get("TEMP", ""))
+        if (not temp.is_absolute() or ".." in temp.parts
+                or not re.fullmatch(r"[\w-][\w.-]*", self.suite) or self.suite.endswith(".")
+                or (hasattr(os.path, "isreserved") and os.path.isreserved(self.suite))
+                or self.root != temp / MARKER / self.suite or self.cases_dir != self.root / "cases"):
+            raise LifecycleError("TEMP 或套件路径无效")
+        for path in (*reversed(temp.parents), temp):
+            _directory_id(path)
+        _assert_safe(self.root)
+        if Path(os.environ.get(DATA_ROOT_ENV, "")) == self.root:
+            raise LifecycleError("拒绝接管已配置的套件根")
+        self.root.parent.mkdir(exist_ok=True)
+        _directory_id(self.root.parent)
+        self.root.mkdir()  # 独占创建；旧根、并发抢建均失败，不删不复用
+        self._root_id = _directory_id(self.root)
+        (self.root / "Auto7z").mkdir()
+        self.cases_dir.mkdir()
+
     def before_all(self, required_tools=None):
-        """阶段一：清理上一轮整轮遗留、建目录、检查依赖。
-
-        **允许全局清理**——这是整轮测试唯一两个可以动全局的时点之一。
-        """
-        if self._phase not in ("created", "after_all"):
+        """先检查依赖。启动失败不会触发 __exit__，须自行撤回环境改道。"""
+        if (self._phase not in ("created", "after_all") or self._installed_root is not None
+                or self._processes or self._owned or self._current_case is not None):
             raise LifecycleError("before_all 状态不对: " + self._phase)
-
-        self._started_at = time.time()
-
-        # 1) 清上一轮整轮遗留（只清本套件那一棵，不碰别人的）
-        if self.root.exists():
-            _assert_safe(self.root)
-            shutil.rmtree(str(self.root), ignore_errors=True)
-            self._log("已清理上一轮遗留: %s" % self.root)
-
-        # 2) 重建目录结构。产品数据目录预先建出来：
-        #    不少用例在启动产品**之前**就要直接写配置，父目录不存在会抛异常。
-        (self.root / "Auto7z").mkdir(parents=True, exist_ok=True)
-        self.cases_dir.mkdir(parents=True, exist_ok=True)
-
-        # 3) 数据目录改道（与 test_env 的约定一致）
-        os.environ[DATA_ROOT_ENV] = str(self.root)
-
-        # 4) 依赖检查：缺工具应当在开始时就报，而不是跑到一半才发现
         missing = self._check_tools(required_tools or [])
         if missing:
             raise LifecycleError("缺少必需依赖: " + ", ".join(missing))
 
-        self._phase = "before_all"
-        self._log("环境就绪: %s" % self.root)
-        return self.root
+        self._phase = "starting"
+        self._finished = False
+        self._sealed_error = None
+        self._root_finalized = False
+        self._process_finalized = False
+        self._process_observations = []
+        self._diagnostics = []
+        try:
+            self._new_root()
+            self._previous_root = os.environ.get(DATA_ROOT_ENV, _ABSENT)
+            self._installed_root = str(self.root)
+            os.environ[DATA_ROOT_ENV] = self._installed_root
+            self._started_at = time.time()
+            self._log("环境就绪: %s" % self.root)
+            self._phase = "before_all"
+            return self.root
+        except BaseException as error:
+            self._phase = "failed"
+            try:
+                self._restore_root()
+            except BaseException as rollback:
+                self._diagnostics.append(("启动回退", rollback))
+                self._note(error, "启动回退异常: %r", rollback)
+            self._finished = True
+            self._seal(error, "启动")
+            self._note(error, "启动未完成，未清理现场: %s", self.root)
+            raise
+
+    def _restore_root(self):
+        if self._installed_root is None:
+            return
+        if os.environ.get(DATA_ROOT_ENV, _ABSENT) != self._installed_root:
+            self._installed_root = None
+            raise LifecycleError("AUTO7Z_DATA_ROOT 归属冲突，保留外部改写或删除")
+        if self._previous_root is _ABSENT:
+            os.environ.pop(DATA_ROOT_ENV, None)
+        else:
+            os.environ[DATA_ROOT_ENV] = self._previous_root
+        self._installed_root = None
 
     def _check_tools(self, tools):
         missing = []
@@ -182,6 +243,8 @@ class Lifecycle(object):
         归属必须明确：清理时按登记表删，而不是「扫整个临时目录」——
         后者会误删别的用例正在用的东西。
         """
+        if self._sealed_error is not None:
+            raise LifecycleError("本轮已封存，不能登记新资源")
         if self._current_case is None:
             raise LifecycleError("own() 必须在 before_each 之后调用")
         for p in paths:
@@ -200,88 +263,166 @@ class Lifecycle(object):
         不登记就可能留下跑着的 GUI 进程，它持有产品数据目录里的锁，
         导致下一轮清理失败 —— 这是「残留进程」这一类问题的根因。
         """
-        if proc is not None:
+        if self._sealed_error is not None:
+            raise LifecycleError("本轮已封存，不能登记新进程")
+        if proc is not None and not any(item is proc for item in self._processes):
             self._processes.append(proc)
         return proc
+
+    def _seal(self, error, where):
+        """封存失败终态；封存后不得再次尝试同一收尾动作。"""
+        if self._sealed_error is None:
+            self._sealed_error = error
+        self._diagnostics.append((where, error))
+        self._phase = "failed"
+
+    def _finish_processes(self, primary):
+        """先逐项只读观察；有未决故障时不再发出终止动作。"""
+        if self._process_finalized:
+            return
+        self._process_finalized = True
+        for proc in self._processes:
+            try:
+                status = proc.poll()
+            except BaseException as error:
+                self._process_observations.append({"process": proc, "error": error, "pending": True})
+                self._seal(error, "进程只读观察")
+                continue
+            self._process_observations.append({"process": proc, "status": status})
+
+        waited = False
+        for row in self._process_observations:
+            if row.get("status", _ABSENT) is not None:
+                continue
+            proc = row["process"]
+            if primary is not None and self._sealed_error is None:
+                self._seal(LifecycleError("正文异常，存活进程仅观察"), "进程未决")
+            if self._sealed_error is not None:
+                row["pending"] = True
+                continue
+            if waited:  # 等待前一对象期间，其他对象可能已经退出。
+                try:
+                    row["recheck"] = proc.poll()
+                except BaseException as error:
+                    row.update(error=error, pending=True)
+                    self._seal(error, "进程只读复核")
+                    continue
+                if row["recheck"] is not None:
+                    continue
+            try:
+                proc.terminate()
+                waited = True
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            except BaseException as error:
+                row.update(error=error, pending=True)
+                self._seal(error, "进程收尾")
+        self._processes = []
+
+    def _finish_root(self, keep):
+        """整轮根目录只尝试一次；失败后由封存状态阻止重放。"""
+        if self._root_finalized:
+            return
+        self._root_finalized = True
+        if keep is _ABSENT:
+            keep = bool(os.environ.get("AUTO7Z_TEST_KEEP"))
+        if keep:
+            self._log("保留现场: %s" % self.root)
+            return
+        _assert_safe(self.root)
+        if str(self.root) != self._installed_root or _directory_id(self.root) != self._root_id:
+            raise LifecycleError("套件根身份变化，拒绝清理")
+        shutil.rmtree(str(self.root))
+        self._log("整轮清理耗时 %ss" % round(time.time() - self._started_at, 1))
 
     # ---------------------------------------------------------------- 阶段四
     def after_each(self):
         """阶段四：只清理当前用例登记过的资源。**幂等**。
 
-        不存在的资源直接跳过，不报错 —— 清理失败不应掩盖真正的测试结果。
+        不存在的资源直接跳过；发现清理错误时交由调用方或 after_all 处理。
         """
         if self._current_case is None:
+            return
+
+        # 清理失败后保持失败终态；不重放路径，也不把 phase 改回 after_each。
+        if self._sealed_error is not None:
             return
 
         case = self._current_case
 
         # 1) 登记过的路径：逐个删（删不存在的不算错）
-        for p in self._owned:
-            try:
+        try:
+            for p in self._owned:
                 if p.is_dir():
                     if MARKER in p.resolve().parts:
-                        shutil.rmtree(str(p), ignore_errors=True)
+                        shutil.rmtree(str(p))
                 elif p.exists():
                     p.unlink()
-            except Exception:
-                # 清理失败不抛：它不该把测试结论盖掉
-                pass
 
-        # 2) 用例目录本身
-        cd = self.cases_dir / case
-        if cd.exists():
-            _assert_safe(cd)
-            shutil.rmtree(str(cd), ignore_errors=True)
+            # 2) 用例目录本身
+            cd = self.cases_dir / case
+            if cd.exists():
+                _assert_safe(cd)
+                shutil.rmtree(str(cd))
+        except BaseException as error:
+            self._seal(error, "用例清理")
+            raise
 
         self._owned = []
         self._current_case = None
-        self._phase = "after_each"
+        if self._phase != "finishing":
+            self._phase = "after_each"
         self._log("用例结束: %s" % case)
 
     # ---------------------------------------------------------------- 阶段五
-    def after_all(self, keep=False):
+    def after_all(self, keep=False, *, _primary=_ABSENT):
         """阶段五：整轮收尾。**允许全局清理**。
 
         清产物、收进程、恢复环境。即使前面失败也应当被调用（放 finally 里）。
         """
-        if self._finished:
+        if self._finished or self._phase not in ("before_all", "before_each", "after_each", "failed"):
             return
-
-        # 1) 还在进行中的用例先收掉
+        # 显式 try/finally 调用保留正在传播的异常；上下文管理器直接传入正文异常。
+        if _primary is _ABSENT:
+            _primary = sys.exc_info()[1]
+        self._phase = "finishing"
         try:
-            self.after_each()
-        except Exception:
-            pass
-
-        # 2) 子进程收尾：先温和等，再强杀
-        for proc in self._processes:
+            if self._sealed_error is None:
+                try:
+                    self.after_each()
+                except BaseException as error:
+                    if self._sealed_error is None:
+                        self._seal(error, "用例收尾")
+            # 即使 case 清理失败，也必须保留一次已登记进程的只读观察。
+            self._finish_processes(_primary)
+            # 不能经祖先目录间接重试已拒绝的子项，也不清理未决进程的现场。
+            if self._sealed_error is None:
+                try:
+                    self._finish_root(keep)
+                except BaseException as error:
+                    self._seal(error, "整轮根清理")
+        except BaseException as error:
+            self._seal(error, "整轮收尾")
+        finally:
             try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except Exception:
-                        proc.kill()
-            except Exception:
-                pass
-        self._processes = []
-
-        # 3) 整轮产物：默认删除；keep=True 保留现场供调试
-        if keep:
-            self._log("保留现场: %s" % self.root)
-        elif self.root.exists():
-            _assert_safe(self.root)
-            shutil.rmtree(str(self.root), ignore_errors=True)
-            self._log("已清理整轮产物")
-
-        # 4) 恢复环境变量（不留改道痕迹给同进程后续代码）
-        if os.environ.get(DATA_ROOT_ENV) == str(self.root):
-            os.environ.pop(DATA_ROOT_ENV, None)
+                self._restore_root()
+            except BaseException as error:
+                self._seal(error, "环境恢复")
 
         self._finished = True
+        if self._sealed_error is not None:
+            self._phase = "failed"
+            primary = self._sealed_error if _primary is None else _primary
+            for where, error in tuple(self._diagnostics):
+                if error is not primary:
+                    self._note(primary, where + "异常: %r", error)
+            if _primary is None:
+                raise self._sealed_error
+            return
         self._phase = "after_all"
-        elapsed = round(time.time() - self._started_at, 1) if self._started_at else 0
-        self._log("整轮结束，耗时 %ss" % elapsed)
 
     # ---------------------------------------------------------------- 上下文
     def __enter__(self):
@@ -290,7 +431,7 @@ class Lifecycle(object):
 
     def __exit__(self, exc_type, exc, tb):
         # 无论成功失败都要收尾 —— 这保证失败时也尽可能完成清理
-        self.after_all(keep=bool(os.environ.get("AUTO7Z_TEST_KEEP")))
+        self.after_all(keep=_ABSENT, _primary=exc)
         return False
 
 

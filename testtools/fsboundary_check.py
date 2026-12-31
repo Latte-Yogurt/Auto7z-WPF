@@ -17,7 +17,7 @@ r"""路径边界校验的**文件系统**语义验证（BUG-01）。
     IsUnderDirectory(Logs\old.log, Logs)  =>  true
     File.Delete(Logs\old.log)  =>  实际删掉的是 D:\ExternalData\old.log
 
-四个调用点都受此影响：LogService 删旧日志、TaskStateService 清 .tmp、
+历史上四个调用点都受此影响：LogService 删旧日志、TaskStateService 清 .tmp、
 ConfigService 与 JsonConfig 校验写入目标。
 
 ## 修复思路
@@ -27,13 +27,13 @@ ConfigService 与 JsonConfig 校验写入目标。
 在只读介质、网络路径、权限不足时表现不可预测。
 
 新增 `IsWithinFilesystemBoundary`：字符串包含 **且** 路径上没有任何
-现存层级是重解析点。四个「要穿透路径去删/写」的调用点改用它。
+现存层级是重解析点。配置发布只能走 ConfigService 事务，JsonConfig 不再提供写口。
 
 ## 本检查器验证什么
 
 1. **两个函数确实不同**：构造「父目录是 Junction」的场景，
    字符串判断通过、边界判断拒绝。若两者结论一致，说明改动没生效。
-2. **四个调用点真的用了边界版**：对每个调用点做静态确认 + 行为确认。
+2. **静态接线**：日志、状态和配置使用边界版，另查 JSON 无平行写口。不是实测配置发布。
 3. **没在正常路径上误伤**：普通嵌套目录、目录自身、大小写差异、
    不存在但父目录合法的待写文件 —— 边界判断必须放行。
 4. **fail-closed**：无法确认时（属性读不出）必须拒绝。
@@ -49,6 +49,7 @@ ConfigService 与 JsonConfig 校验写入目标。
 """
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -71,7 +72,7 @@ def check(name, ok, detail=""):
 
 
 def skip(name, why):
-    results.append({"name": name, "ok": True, "detail": "跳过: " + why})
+    results.append({"name": name, "ok": False, "detail": "BLOCKED_SAFE: " + why})
     print("  --   " + name + "  --- 跳过: " + why)
 
 
@@ -226,6 +227,48 @@ def make_junction(link, target):
     return Path(link).exists()
 
 
+def config_boundary(text):
+    # 只在实际方法内找证据，不能由其它方法、注释或错误文案代替。
+    source = re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"', '', text, flags=re.S)
+
+    def method(name):
+        found = re.findall(r'^        (?:public|private|internal) (?:static )?(?:bool|void) '
+                           + name + r'\([^)]*\)\s*\{(.*?)^        \}', source, re.M | re.S)
+        return ''.join(found[0].split()) if len(found) == 1 else ''
+
+    def ordered(code, *parts):
+        at = [code.find(part) for part in parts]
+        return at[0] >= 0 and at == sorted(set(at))
+
+    path = method('CheckConfigPath')
+    publish = method('Publish')
+    document = method('SaveDocument')
+    return ('public bool Save(AppConfig config) => SaveChanges(config, null);' in source
+            and 'public bool Update(string key, string value)' in source
+            and 'public string ConfigPath => AppPaths.ConfigFilePath;' in source
+            and all(ordered(method(name), 'if(!MigrationGate.TryEnterWrite())returnFailure();',
+                            'stringpath=ConfigPath;', 'SaveDocument(path,BuildDocument(values),original)',
+                            'finally{MigrationGate.ExitWrite();}') for name in ('SaveChanges', 'Update'))
+            and 'stringexpected=Path.Combine(root,AppPaths.ConfigFileName);' in path
+            and 'if(!string.Equals(Path.GetFullPath(expected),Path.GetFullPath(path),StringComparison.OrdinalIgnoreCase)'
+                '||!FileSystemHelper.IsWithinFilesystemBoundary(path,root))thrownewUnauthorizedAccessException();' in path
+            and ordered(document, 'if(!MigrationGate.TryEnterWrite())returnFailure();', 'stringroot=AppPaths.DataDirectory;',
+                        'CheckConfigPath(configPath,root);', 'using(DataFileGuard.PinDirectory(root,Path.GetDirectoryName(configPath)))',
+                        'Publish(configPath,root,content,original,rollback:false);', 'finally{MigrationGate.ExitWrite();}')
+            and ordered(publish, 'CreateNewFile(temp,root,', 'DataFileGuard.CheckPath(path,root);',
+                        'if(backup!=null)DataFileGuard.CheckPath(backup,root);', 'DataFileGuard.CheckFile(path,root,original);',
+                        'DataFileGuard.CheckFile(temp,root,created);', 'if(original==null)File.Move(temp,path);',
+                        'elseFile.Replace(temp,path,backup,ignoreMetadataErrors:true);'))
+
+
+def codec_only(text):
+    source = re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"', '', text, flags=re.S)
+    return ('public static Dictionary<string, string> Parse(string text)' in source
+            and 'public static string Build(' in source
+            and not re.search(r'\b(?:WriteFile|StreamWriter|FileAccess\s*\.\s*(?:Write|ReadWrite)|'
+                              r'File\s*\.\s*(?:Create|OpenWrite|Move|Replace|Write\w*|Append\w*))\b', source))
+
+
 def main():
     if os.path.isdir(SDK):
         safe_rmtree(SDK)
@@ -346,14 +389,14 @@ def main():
             if Path(holder).exists():
                 subprocess.run(["cmd", "/c", "rmdir", str(holder)], capture_output=True)
 
-    # ================= C 组：四个调用点确实改用了边界版 =================
-    print("\n【C】四个调用点都改用了文件系统边界判断")
+    # ================= C 组：正式写入口及旧 JSON 写口缺席 =================
+    print("\n【C】静态：日志、任务、配置的边界与 JSON 编解码职责")
     src_dir = Path(P) / "Auto7z_WPF" / "Auto7z_WPF" / "Services"
     call_sites = [
         ("LogService.cs", "CleanupOldLogs 删旧日志"),
         ("TaskStateService.cs", "TryDeleteTmp 清 .tmp"),
-        ("ConfigService.cs", "WriteConfigAtomically 校验写入"),
-        ("JsonConfig.cs", "WriteFile 校验写入"),
+        ("ConfigService.cs", "Save / Update 正式事务、目标复核和主备发布"),
+        ("JsonConfig.cs", "编解码仍在，无平行写口"),
     ]
     for fname, purpose in call_sites:
         f = src_dir / fname
@@ -361,14 +404,18 @@ def main():
             check("C %s 存在" % fname, False, str(f))
             continue
         text = f.read_text(encoding="utf-8", errors="replace")
+        if fname == "JsonConfig.cs":
+            check("C %s %s" % (fname, purpose), codec_only(text))
+            continue
         # 只看非注释行：注释里提到旧函数名不算调用。
         body = "\n".join(l for l in text.splitlines()
                          if not l.strip().startswith("//"))
         uses_boundary = "IsWithinFilesystemBoundary" in body
         uses_old = "IsUnderDirectory(" in body
+        contract = fname != "ConfigService.cs" or config_boundary(text)
         check("C %s 使用 IsWithinFilesystemBoundary（%s）" % (fname, purpose),
-              uses_boundary and not uses_old,
-              "边界版=%s 旧版=%s" % (uses_boundary, uses_old))
+              uses_boundary and not uses_old and contract,
+              "边界版=%s 旧版=%s 契约=%s" % (uses_boundary, uses_old, contract))
 
     # ================= D 组：fail-closed =================
     print("\n【D】无法确认时必须拒绝（fail-closed）")
@@ -397,7 +444,7 @@ def finish():
         print("FAIL")
         code = 1
     else:
-        print("字符串边界与实际文件系统边界已分离，四个调用点均已改用后者")
+        print("边界行为与静态接线符合预期；未实测配置写入")
         print("PASS")
         code = 0
     out = os.path.join(SDK, "fsboundary.json")

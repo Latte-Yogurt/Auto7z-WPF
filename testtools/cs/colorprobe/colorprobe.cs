@@ -17,8 +17,8 @@ using System.Windows.Threading;
 // 怎么拿到颜色：走产品自己提供的 **Debug 测试钩子** ——
 //   MainWindow.ProbeResultAppearance / ProbeClearResult / ProbeResultForegroundIsLocal
 // 它们整段包在 #if DEBUG 里，Release 交付物中不存在。
-// 不用反射 Application._resourceAssembly 那种内部实现：那个私有静态字段
-// 随 WPF 版本变动就可能失效，钩子则是跟着产品源码一起编译的。
+// 构造窗口前仍会尝试反射设置 Application._resourceAssembly，以解析产品图片资源。
+// 这个私有字段可能随 WPF 版本变化；颜色断言本身通过上述 Debug 钩子取值。
 //
 // 被测程序是 Release 构建时，钩子反射不到 —— 那属于正确行为，本探针以退出码 3 跳过。
 //

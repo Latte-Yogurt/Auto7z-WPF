@@ -278,6 +278,28 @@ def find_using_scope(text, marker):
     return None
 
 
+def transaction_scope(text):
+    # 只核有源正向事务。缺源只建并验证目标；补回另持锁，不能拿它替代正向凭据。
+    body = text.partition("private static bool MoveDataDirectoryCore(")[2].partition(
+        "private static bool ValidateMigrationPaths(")[0]
+    scope = find_using_scope(body, "using (MigrationGate.SuspendWrites())")
+    if not scope:
+        return False
+    gated = body[slice(*scope)]
+    lock = find_using_scope(gated, "MigrationDirectoryLock.AcquireForPublish(targetDirectory, true, out _)")
+    if not lock:
+        return False
+    held = gated[slice(*lock)]
+    call = "CopyThenDeleteSourceCore(sourceDirectory, targetDirectory, journal, dirLock);"
+    return ("return MoveWithRollback(sourceDirectory, targetDirectory, null);" in text
+            and "if (!MoveDataDirectoryCore(source, target, journal))" in text
+            and "using (MigrationDirectoryLock dirLock =" in gated and body.count(call) == 1
+            and 0 <= held.find("if (dirLock == null || HasPendingRecovery(sourceDirectory)") < held.find(call)
+            < held.find("if (!dirLock.VerifyUnchanged(out _)) return false;")
+            < held.find("RequireCopiedDirectory(sourceDirectory, targetDirectory, journal);")
+            < held.find("Directory.Delete(sourceDirectory, false);"))
+
+
 def main():
     if os.path.isdir(SDK):
         safe_rmtree(SDK)
@@ -293,9 +315,9 @@ def main():
 
     # ================= A/B 静态 =================
     print("\n【A】静态：闸门在调用方，且罩住整段提交逻辑")
-    vm = Path(P) / "Auto7z_WPF" / "Auto7z_WPF" / "ViewModel" / "Auto7zViewModel.cs"
+    vm = Path(P) / "Auto7z_WPF" / "Auto7z_WPF" / "ViewModel" / "Auto7zViewModel.Configuration.cs"
     if not vm.is_file():
-        check("A Auto7zViewModel.cs 存在", False, str(vm))
+        check("A 配置视图模型分部文件存在", False, str(vm))
         return finish()
 
     text = vm.read_text(encoding="utf-8", errors="replace")
@@ -379,8 +401,7 @@ def main():
                        if not l.strip().startswith("//"))
         check("B1 搬迁类仍自己持一层闸（对外公开的 API 不能假设调用方包了事务）",
               "MigrationGate.SuspendWrites()" in mb)
-        check("B2 闸门盖住复制与删源",
-              0 <= mb.find("MigrationGate.SuspendWrites()") < mb.find("CopyThenDeleteSource("))
+        check("B2 正向闸内持发布锁、带清单复制，复核目录后非递归删空源", transaction_scope(mb))
     else:
         check("B1 DataDirectoryMover.cs 存在", False, str(mover))
 

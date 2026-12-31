@@ -25,19 +25,24 @@ r"""启发式探测：找「不符合预期设计」的行为（只探测，不�
 退出码: 0 = 没发现可疑行为, 1 = 有可疑行为（不代表一定是 bug，需要人判）, 2 = 环境不满足
 """
 import argparse
+import ctypes
 import hashlib
 import json
 import os
 import random
 import re
-import shutil
 import subprocess
 import sys
 import time
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from product_naming import is_product_dir_name  # noqa: E402  契约真值来自产品源码
+from probe_output import decode_output
+from run_taskstatetmp import CSC, digest, identity, plain
 from safe_ops import SafeTemp, safe_rmtree
 
 # 数据目录改道必须在导入 config_guard **之前**：配置路径是在那一刻按环境变量算出来的。
@@ -79,43 +84,81 @@ def ok(area, what, evidence=""):
     print("  [ok] %-10s %s %s" % (area, what, evidence))
 
 
-def decode(raw):
-    if not raw:
-        return ""
-    for enc in ("utf-8", "gbk"):
-        try:
-            text = raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-        if "\ufffd" not in text:
-            return text
-    return raw.decode("gbk", "replace")
+_PROCESSES = {}
+
+
+def _start(argv, *, cwd=None, stdin=subprocess.DEVNULL, output=subprocess.PIPE):
+    """仅登记本次直接创建的进程；保留原始句柄，绝不按 PID 重新打开。"""
+    image = Path(argv[0]).absolute()
+    stamp = digest(image)
+    proc = subprocess.Popen([str(image), *map(str, argv[1:])], cwd=cwd, env=PRODUCT_ENV,
+                            stdin=stdin, stdout=output, stderr=output)
+    child = identity(int(proc._handle))
+    if child[0] != proc.pid or child[3] != os.getpid() or Path(child[2]) != image:
+        raise RuntimeError("启动身份不符，拒绝终止: %r" % child)
+    _PROCESSES[proc] = (child, image, stamp)
+    say("  track_process pid=%d born=%d image=%s parent=%d" % tuple(child))
+    return proc
+
+
+def _verified(proc):
+    child, image, stamp = _PROCESSES[proc]
+    if (identity(int(proc._handle)) != child or child[0] != proc.pid or child[3] != os.getpid()
+            or Path(child[2]) != image or digest(image) != stamp):
+        raise RuntimeError("进程身份改变，保留现场: pid=%d" % proc.pid)
+    return child
+
+
+def _stop(proc):
+    if proc.poll() is None:
+        child = _verified(proc)
+        image = Path(child[2])
+        if not (image.is_relative_to(PROJECT / 'bin') or image.is_relative_to(DATA_ROOT)):
+            raise RuntimeError("拒绝终止非副本进程: %s" % image)
+        proc.terminate()  # Windows Popen 使用原始创建句柄
+        proc.wait(timeout=10)
 
 
 def kill_running():
-    for image in ("Auto7z.exe", "Auto7zGUI.exe"):
-        subprocess.run(["taskkill", "/F", "/IM", image],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(0.25)
+    for proc in list(_PROCESSES):
+        _stop(proc)
+        del _PROCESSES[proc]
+
+
+def _finish(proc, timeout, entry=None):
+    """先拆流留原件，后解码；校验失败也有可回放的字节和进程信息。"""
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        _stop(proc)
+        stdout, stderr = proc.communicate(timeout=5)
+        code = None
+    child = _verified(proc)
+    del _PROCESSES[proc]
+    evidence = DATA_ROOT / 'probe-output' / ('%s-%s' % (proc.pid, child[1]))
+    evidence.mkdir(parents=True, exist_ok=False)
+    (evidence / 'stdout.bin').write_bytes(stdout)
+    (evidence / 'stderr.bin').write_bytes(stderr)
+    info = dict(process=child, args=proc.args, rc=code, timeout=code is None, entry=entry)
+    if entry:
+        info['encoding'] = 'cp936' if entry == 'cli' else 'utf-8-sig'
+    (evidence / 'run.json').write_text(json.dumps(info, ensure_ascii=False), encoding='utf-8')
+    say('  raw=%s rc=%s encoding=%s' % (evidence, code, info.get('encoding', 'binary')))
+    if entry:
+        return code, decode_output(stdout, entry), decode_output(stderr, entry, 'stderr')
+    return code, stdout, stderr
+
+
+def _console(args, timeout=90, stdin=subprocess.DEVNULL, cwd=None, exe=None):
+    target = Path(exe or APP)
+    entry = {'auto7z.exe': 'cli', 'auto7zgui.exe': 'gui'}[target.name.lower()]
+    return _finish(_start([target, *args], cwd=cwd, stdin=stdin), timeout, entry)
 
 
 def run(args, timeout=90, stdin=subprocess.DEVNULL, cwd=None, exe=None):
-    """跑一次被测程序。exe 可指定另一个入口（用于双入口一致性对照）。"""
-    kill_running()
-    target = str(exe or APP)
-    try:
-        r = subprocess.run([target] + [str(a) for a in args],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           stdin=stdin, timeout=timeout, cwd=cwd, env=PRODUCT_ENV)
-        return r.returncode, decode(r.stdout)
-    except subprocess.TimeoutExpired as e:
-        return None, decode(e.stdout or b"")
-
-
-def run_raw(args, **kw):
-    """不经过 taskkill 的裸跑，用于观察进程是否自己退出。"""
-    kw.setdefault("env", PRODUCT_ENV)
-    return subprocess.run([str(APP)] + [str(a) for a in args], **kw)
+    code, stdout, stderr = _console(args, timeout, stdin, cwd, exe)
+    return code, stdout + stderr
 
 
 def set_cfg(**kw):
@@ -305,25 +348,42 @@ def p_invalid_single_key():
         ok("配置", "非法单键回落、任务照常成功", produced[0])
 
 
+def _archive_check(source, expected, fmt):
+    """只有一份预期格式的真包；列表恰好一个成员，流式解出后逐字节比原始夹具。"""
+    files = [p for p in files_all(source.parent) if p != source]
+    if (source.read_bytes() != expected or len(files) != 1 or files != prod_files(source.parent)
+            or files[0].name != source.stem + '.' + fmt):
+        return '源文件改变或不是唯一预期单包: %s' % [p.name for p in files]
+    archive = files[0]
+    plain(archive, False)
+    opts = ['-t' + fmt, '-sccUTF-8', '-bd', '-y', archive]
+    rc, listing, error = _finish(_start([SZ, 'l', '-ba', '-slt', *opts]), 30)
+    paths = [s for s in listing.splitlines() if s.startswith(b'Path = ')]
+    if rc != 0 or error or paths != [b'Path = ' + source.name.encode('utf-8')]:
+        return '包格式或条目错误: rc=%s %r' % (rc, paths)
+    rc, content, error = _finish(_start([SZ, 'x', '-so', *opts]), 30)
+    if rc != 0 or error or content != expected:
+        return '归档内容错误: rc=%s bytes=%d' % (rc, len(content))
+    return None
+
+
 def p_volume_boundaries():
-    """分卷边界：tar 不分卷 / Volume=0 / 小于分卷大小。"""
+    """独立验证 tar 不分卷、Volume=0 不分卷，失败或空产物不能通过。"""
     print("\n=== 分卷边界 ===")
-    d = fresh("vol")
-    rnd = random.Random(5)
-    big = d / "big.bin"
-    with open(big, "wb") as fh:
-        for _ in range(2 * 1024 * 1024):
-            fh.write(bytes([rnd.getrandbits(8)]))
+    expected = random.Random(5).randbytes(2 * 1024 * 1024)
     for fmt, vol in (("tar", 1), ("7z", 0)):
         sub = fresh("vol_%s_%s" % (fmt, vol))
-        shutil.copy2(str(big), str(sub / "big.bin"))
+        source = sub / 'big.bin'
+        source.write_bytes(expected)
         base_cfg(Format=fmt, Volume=vol)
-        code, out = run(["-z", sub / "big.bin"], timeout=120)
-        vols = [p for p in files_all(sub) if re.search(r"\.\d{3}$", p.name)]
-        if vols:
-            suspect("分卷", "%s/Volume=%s 不该产出分卷" % (fmt, vol), [p.name for p in vols])
+        code, out = run(["-z", source], timeout=120, cwd=sub)
+        label = "%s/Volume=%s" % (fmt, vol)
+        problem = ("退出码=%s 输出=%r" % (code, out[:120]) if code != 0
+                   else _archive_check(source, expected, fmt))
+        if problem:
+            suspect("分卷", label + " 应成功并产出内容正确的单包", problem)
         else:
-            ok("分卷", "%s/Volume=%s 未分卷" % (fmt, vol))
+            ok("分卷", label + " 单包内容正确，未分卷")
 
 
 def p_sha256_contract():
@@ -542,34 +602,123 @@ def p_tar_zstd_two_step():
         ok("tar", "tar+zstd 无中间残留", names[0])
 
 
-def p_single_instance():
-    """单实例：第二个进程应交接后自行退出，不该并行写同一个包。"""
-    print("\n=== 单实例 ===")
-    d = fresh("single")
-    f = d / "a.txt"
-    f.write_text("a", encoding="utf-8")
-    base_cfg()
-    kill_running()
-    p1 = subprocess.Popen([str(APP), "-z", str(f)],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          stdin=subprocess.DEVNULL, env=PRODUCT_ENV)
-    time.sleep(0.7)
-    p2 = subprocess.Popen([str(APP), "-z", str(f)],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                          stdin=subprocess.DEVNULL, env=PRODUCT_ENV)
-    rc2 = None
-    try:
-        rc2 = p2.wait(timeout=20)
-    except subprocess.TimeoutExpired:
-        p2.kill()
-    try:
-        p1.wait(timeout=90)
-    except subprocess.TimeoutExpired:
-        p1.kill()
-    if rc2 is None or rc2 != 0:
-        suspect("单实例", "第二实例应交接后立即以 0 退出", "退出码=%s" % rc2)
+# 命令行持互斥体但不监听。借用真实 GUI 程序集里的 SingleInstanceService，
+# 只替换窗口的入队回调。回调不做 IO；等发送者退出后才允许宿主消费队列、造证据包。
+_RECEIVER = r"""
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Threading;
+class Receiver {
+    static int Main(string[] args) {
+        var image = Assembly.LoadFrom(args[0]);
+        if (image.Location != args[0]) return 2;
+        var type = image.GetType("Auto7z_WPF.Services.SingleInstanceService", true);
+        var service = Activator.CreateInstance(type);
+        if (!(bool)type.GetMethod("TryAcquire").Invoke(service, null)) return 3;
+        string queued = null;
+        int count = 0;
+        var pid = Process.GetCurrentProcess().Id.ToString();
+        try {
+            Action<string[],string> accept = (paths, mode) => {
+                if (Interlocked.Increment(ref count) != 1 || mode != "-z" ||
+                    paths.Length != 1 || paths[0] != args[1]) throw new InvalidDataException();
+                Interlocked.Exchange(ref queued, paths[0]);
+            };
+            type.GetMethod("StartListener").Invoke(service, new object[] { accept });
+            File.WriteAllText("ready", pid);
+            var wait = Stopwatch.StartNew();
+            while (!File.Exists("sender-exited")) {
+                if (wait.ElapsedMilliseconds >= 35000) return 4;
+                Thread.Sleep(10);
+            }
+            string path = Interlocked.CompareExchange(ref queued, null, null);
+            if (path == null || count != 1) return 5;
+            using (var file = File.Open("receiver.zip", FileMode.CreateNew, FileAccess.Write))
+            using (var zip = new ZipArchive(file, ZipArchiveMode.Create))
+            using (var input = File.OpenRead(path))
+            using (var entry = zip.CreateEntry(Path.GetFileName(path)).Open()) input.CopyTo(entry);
+        } finally {
+            type.GetMethod("Dispose").Invoke(service, null);
+        }
+        Console.WriteLine("ACCEPTED " + pid + " -z " + Path.GetFileName(queued));
+        return count == 1 ? 0 : 6;
+    }
+}
+"""
+
+
+def _receiver_ready(proc, marker):
+    deadline = time.monotonic() + 8
+    while proc.poll() is None and time.monotonic() < deadline:
+        if (marker.exists() and marker.read_bytes() == str(proc.pid).encode('ascii')
+                and ctypes.windll.kernel32.WaitNamedPipeW(r'\\.\pipe\Auto7z_WPF_InstancePipe', 1)):
+            _verified(proc)
+            return proc.poll() is None
+        time.sleep(.01)
+    return False
+
+
+def _handoff_verdict(overlap, sender_ok, receiver_ok, package_ok):
+    if not overlap:
+        suspect('单实例', '未覆盖：首实例未就绪或生命期未证实重合', '不能将独立执行判为交接')
+    elif not (sender_ok and receiver_ok and package_ok):
+        suspect('单实例', '交接证据不足或产物归属错误',
+                '发送=%s 接收=%s 独占包及内容=%s' % (sender_ok, receiver_ok, package_ok))
     else:
-        ok("单实例", "第二实例交接后自行退出")
+        ok('单实例', '已交接：接收端确认且独占产包，第二实例自行退出')
+
+
+def p_single_instance():
+    """验证实际 CLI→队列协议，不声称覆盖真实 GUI 窗口或 GUI 的压缩流程。"""
+    print("\n=== 单实例 ===")
+    gui = APP.parent / 'Auto7zGUI.exe'
+    if not gui.is_file() or not CSC.is_file():
+        suspect('单实例', '未覆盖：缺少接收宿主依赖', '需要 Auto7zGUI.exe 与 .NET Framework CSC')
+        return
+    plain(gui, False)
+    base_cfg()
+    data = fresh('single')
+    source = data / (uuid.uuid4().hex + '.txt')
+    payload = os.urandom(64)
+    source.write_bytes(payload)
+    # 不把临时源码放入 SafeTemp 的递归清理范围。
+    work = DATA_ROOT / ('receiver-' + uuid.uuid4().hex)
+    work.mkdir()
+    host = work / 'receiver.exe'
+    cs = work / 'receiver.cs'
+    cs.write_text(_RECEIVER, encoding='utf-8')
+    rc, out, err = _finish(_start([CSC, '/nologo', '/r:System.IO.Compression.dll',
+                                   '/out:' + str(host), cs], cwd=work), 30)
+    if rc != 0 or not host.is_file():
+        suspect('单实例', '未覆盖：测试接收宿主构建失败', repr((rc, out, err)))
+        return
+    archive = work / 'receiver.zip'
+    ready = work / 'ready'
+    first = _start([host, gui, source], cwd=work)
+    overlap = sender_ok = False
+    try:
+        if _receiver_ready(first, ready) and first.poll() is None:
+            rc2, stdout, stderr = _console(['-z', source], cwd=data, timeout=20)
+            # 等待发送者返回后再核对仍是同一活接收端，覆盖整个发送窗口。
+            overlap = first.poll() is None and _verified(first)[0] == first.pid
+            sender_ok = (rc2 == 0 and not stdout and not stderr and not archive.exists()
+                         and list(data.iterdir()) == [source] and source.read_bytes() == payload)
+    finally:
+        (work / 'sender-exited').touch(exist_ok=False)
+        rc1, receipt, err = _finish(first, 10)
+    wanted = ('ACCEPTED %d -z %s\r\n' % (first.pid, source.name)).encode('ascii')
+    receiver_ok = rc1 == 0 and not err and receipt == wanted
+    package_ok = False
+    if overlap and sender_ok and receiver_ok and archive.is_file():
+        plain(archive, False)
+        with zipfile.ZipFile(archive) as z:
+            package_ok = (z.namelist() == [source.name] and z.read(source.name) == payload
+                          and list(data.iterdir()) == [source]
+                          and set(work.iterdir()) == {cs, host, ready, work / 'sender-exited', archive})
+    _handoff_verdict(overlap, sender_ok, receiver_ok, package_ok)
 
 
 def p_shellmenu_dispatch():
@@ -604,10 +753,7 @@ def p_shellmenu_dispatch():
             target = pkg
 
         arg, keep = _make_shell_map([str(target)])
-        p = subprocess.Popen([str(gui), arg, mode],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             stdin=subprocess.DEVNULL, env=PRODUCT_ENV)
-        seen = []
+        p = _start([gui, arg, mode], output=subprocess.DEVNULL)
         seen = []
         deadline = time.time() + 8
         while time.time() < deadline:
@@ -636,7 +782,10 @@ def p_shellmenu_dispatch():
         try:
             p.wait(timeout=90)
         except subprocess.TimeoutExpired:
-            p.kill()
+            _stop(p)
+            suspect('外壳', '超时', mode)
+        _verified(p)
+        del _PROCESSES[p]
         _release_shell_map(keep)
 
         archives = len([x for x in d.rglob("*.7z") if x.name != "pkg.7z"])
@@ -838,42 +987,48 @@ def _release_shell_map(keep):
     kernel32.CloseHandle(ctypes.c_void_p(keep[2]))
 
 
+def _entry_expectation(case):
+    """以明确选择的语言资源为真值，避免把另一入口的错误输出当成金标准。"""
+    tree = ET.parse(PROJECT / 'Resources' / 'Languages' / 'zh-CN.xaml')
+    key = '{http://schemas.microsoft.com/winfx/2006/xaml}Key'
+    strings = {x.get(key): x.text for x in tree.getroot()}
+    usage = strings['Console_Usage'].replace('\n', '\r\n') + '\r\n'
+    if case == ['-h']:
+        return 0, usage
+    return 2, strings['Err_UnknownSwitch'].format(case[0]) + '\r\n' + usage
+
+
 def p_entry_consistency():
-    """两个入口对同一批参数必须给出相同结论。
-
-    契约（README「两个可执行体」）：两个 exe 共用同一份源码，带开关参数时走同一条
-    命令行管道 —— 图形入口先 AttachConsole 借父控制台，再执行 RunConsolePipeline。
-    所以「-X 是否被拒绝、退出码是不是 2、用是不是同一段用法文本」在两边必须一模一样。
-
-    这条曾经是真实缺陷：`Auto7zGUI.exe -X real.txt` 静默忽略未知开关并照常压缩，
-    而 `Auto7z.exe -X` 正确报错 —— 同一套参数两种结论。
-    """
+    """拒绝非法开关 / 显示帮助：先逐入口对照契约，再比较完整输出。"""
     print("\n=== 双入口一致性 ===")
     gui = APP.parent / "Auto7zGUI.exe"
-    if not gui.exists():
-        say("  (无 Auto7zGUI.exe，跳过)")
+    if not gui.is_file():
+        suspect('入口', '未覆盖双入口', '缺少 Auto7zGUI.exe')
         return
-
     cases = [["-X"], ["-X", "real.txt"], ["-abc", "real.txt"], ["-h"]]
-    base_cfg()
-
-    for case in cases:
-        results = []
+    base_cfg(Language='zh-CN')
+    for index, case in enumerate(cases):
+        expected = _entry_expectation(case)
+        results, errors = [], []
         for exe in (APP, gui):
-            d = fresh("consist_%s_%s" % (exe.stem, case[0].strip("-")))
-            (d / "real.txt").write_text("DATA", encoding="utf-8")
-            args = [str(d / x) if x == "real.txt" else x for x in case]
-            code, out = run(args, exe=exe, timeout=60)
-            lines = out.strip().splitlines()
-            first = lines[0].replace("\ufeff", "").strip() if lines else ""
-            results.append((code, first, len(prod_files(d))))
-
-        if results[0] == results[1]:
-            ok("入口", "%s 两入口一致" % " ".join(case),
-               "退出码=%s" % results[0][0])
+            d = fresh('consist_%s_%d' % (exe.stem, index))
+            source = d / 'real.txt'
+            source.write_bytes(b'DATA')
+            try:
+                code, out, err = _console(case, exe=exe, timeout=60, cwd=d)
+            except ValueError as exc:
+                errors.append('%s 编码无效: %s' % (exe.name, exc))
+                continue
+            results.append((code, out, err))
+            if (code, out) != expected or err:
+                errors.append('%s 应为 rc=%d 和完整用法，实际 rc=%s stdout=%r stderr=%r' %
+                              (exe.name, expected[0], code, out[:100], err[:100]))
+            if list(d.iterdir()) != [source] or source.read_bytes() != b'DATA':
+                errors.append('%s 输入改变或额外产物' % exe.name)
+        if errors or len(results) != 2 or results[0] != results[1]:
+            suspect('入口', '%s 入口契约失败' % ' '.join(case), errors or '全文不同')
         else:
-            suspect("入口", "%s 两入口结论不一致" % " ".join(case),
-                    "Auto7z=%s | GUI=%s" % (results[0], results[1]))
+            ok('入口', '%s 两入口一致' % ' '.join(case), '退出码=%s，全文正确且无产物' % expected[0])
 
 
 def p_deep_nested_and_long_path():

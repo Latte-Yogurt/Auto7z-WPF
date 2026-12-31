@@ -616,7 +616,7 @@ def t_ui_checks(res, app):
     # 早先传的正是 MainWindow.xaml 的完整路径；Debug 下它偶然还能过
     # （探针在找不到文件时只跳过、不报错），Release 下才暴露成一次失败。
     r = run([str(tool("taborder")), str(TEMP.path), str(app),
-             str(WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF")])
+             str(WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF" / "Views")])
     text = ""
     if tb.exists():
         try:

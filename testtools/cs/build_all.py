@@ -57,7 +57,10 @@ def compile_one(name, tool_dir, src):
     """编译一个工具。返回 (成功, 输出)。"""
     exe = target_dir(tool_dir) / (name + ".exe")
     args = [str(CSC), OPT, "/out:" + str(exe)]
-    for r in REFS:
+    refs = REFS
+    if name == "clickprobe":
+        refs = REFS + [REF_ROOT / "UIAutomationClient.dll", REF_ROOT / "UIAutomationTypes.dll"]
+    for r in refs:
         if not r.exists():
             return False, "缺少参考程序集: %s" % r
         args.append("/r:" + str(r))

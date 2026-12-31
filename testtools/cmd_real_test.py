@@ -7,8 +7,8 @@
 之后用户敲的 Y/N 与密码被 cmd 当成自己的命令」。
 
 注意：**不能**用 .bat 包一层来跑。批处理里 cmd 会等 GUI 程序，
-那样即使子系统改错也照样"通过"——本文件里的用例全部走
-`cmd /c "<exe> ... & echo MARK"` 这种真正的命令行形式。
+那样即使子系统改错也照样"通过"。C1–C4 的等待语义检查走 `cmd /s /c`
+并追加 `echo MARK`；C3 另直启取退出码，C5–C7 直接启动被测程序。
 
 用法：
     python cmd_real_test.py [--app <Auto7z.exe>] [--keep]
@@ -30,7 +30,7 @@ DEFAULT_APP = Path(__file__).resolve().parent.parent / "Auto7z_WPF" / "Auto7z_WP
 
 
 def decode_console(raw):
-    # 先按 UTF-8 严格解：解不开再退回本地代码页。
+    # 先严格试 UTF-8，再试 GBK，最后用 Latin-1；不查询本地代码页。
     # 反过来先试 GBK 的话，UTF-8 字节会被「成功」解成乱码，看起来像产品输出坏了。
     for enc in ("utf-8", "gbk"):
         try:
@@ -107,7 +107,7 @@ def case_help(r):
     r.ok("有用法输出") if has_usage else r.bad("没有用法输出")
     r.ok("cmd 继续执行了后续命令（MARK 出现）") if has_mark else r.bad("没看到 MARK 行")
     if has_usage and has_mark:
-        # 用法必须排在 MARK 之前，说明 cmd 等到了输出结束才继续
+        # 只比较用法关键词和最后一个 MARK 的出现顺序，不判断全部输出何时结束。
         if out.rindex("MARK") > out.index("用法" if "用法" in out else "Usage"):
             r.ok("输出顺序正确：用法在前，MARK 在后")
         else:
@@ -218,9 +218,9 @@ def case_locked_file(r):
     print("\n=== C7  文件被独占占用：必须快速返回，不得挂起（P1 的回归保护）===")
     target = r.work / "locked.bin"
     target.write_bytes(b"L" * 4096)
-    # 用独占写句柄持有文件，模拟「文件正被别的程序打开」这一最常见的现实场景。
-    # 7-Zip 遇到这种文件会返回退出码 1 并报 WARNING: Cannot open 1 file，
-    # 产品必须据此快速收尾；历史上这里会弹出等不到人点的提示框，从而永久挂起。
+    # 保持普通读写句柄打开，模拟文件使用中；这里没有显式设置独占共享模式。
+    # 不能保证触发 7-Zip 的 Cannot open 警告。若发生文件跳过，
+    # 产品应快速收尾；历史上这里会弹出等不到人点的提示框，从而永久挂起。
     handle = open(target, "r+b")
     try:
         handle.write(b"Z" * 1024)

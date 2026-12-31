@@ -6,7 +6,7 @@ r"""代码清洁度守卫：把「清洁」从一次性动作变成可回归的�
 
 K1 连续空行超过 2 个      —— 删代码留下的痕迹
 K2 行尾多余空白            —— 无意义 diff 噪声
-K3 Tab 与空格混用          —— 同一文件内不一致
+K3 文件中含 Tab 字符       —— 不要求同时出现空格
 K4 大括号风格混用          —— K&R 与 Allman 混在同一个文件
 
 不守的（并且说明为什么）：
@@ -24,7 +24,6 @@ import io
 import os
 import re
 import sys
-import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
@@ -33,7 +32,7 @@ from projectpaths import project_root  # noqa: E402  默认路径走解析，不
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 SRC = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF") if os.path.isdir(
     os.path.join(P, "Auto7z_WPF", "Auto7z_WPF")) else P
-EXCLUDE = ("obj", "objgui", "bin", ".git")
+EXCLUDE = ("obj", "objgui", "objwatchdog", "bin", ".git")
 
 # 自动生成文件不参与风格检查
 GENERATED = {"Resources.Designer.cs", "Settings.Designer.cs", "AssemblyInfo.cs"}
@@ -102,7 +101,7 @@ if bad:
 else:
     ok("无行尾多余空白")
 
-# ---------------------------------------------------------------- K3 Tab 混用
+# ---------------------------------------------------------------- K3 文件中的 Tab
 print("\n【K3】不使用 Tab")
 bad = []
 for f in files:
@@ -116,11 +115,20 @@ else:
     ok("全部文件只用空格缩进")
 
 # ---------------------------------------------------------------- K4 大括号风格
+# 只辨认单行的简单对象初始化器：new T(成员或 nameof(成员), ...) { 属性 = 成员 }。
+# 只扣除构造实参后的那个括号位置，不跳过同一行中的方法、条件或 catch。
+member = r"\w+(?:\.\w+)*"
+arg = rf"(?:{member}|nameof\({member}\))"
+initializer = re.compile(
+    rf"\bnew[ \t]+{member}\({arg}(?:,[ \t]*{arg})*\)"
+    rf"[ \t]*(?P<brace>\{{)[ \t]*\w+[ \t]*=[ \t]*{member}[ \t]*\}}")
+
 print("\n【K4】大括号风格统一（本项目统一用 Allman）")
 bad = []
 for f in files:
     text = io.open(f, encoding="utf-8", errors="replace").read()
-    knr = len(re.findall(r"\)[ \t]*\{", text))
+    initializers = {m.start("brace") for m in initializer.finditer(text)}
+    knr = sum(m.end() - 1 not in initializers for m in re.finditer(r"\)[ \t]*\{", text))
     allman = len(re.findall(r"\)[ \t]*\r?\n[ \t]*\{", text))
     if knr > 3 and allman > 3:
         bad.append("%s (K&R %d / Allman %d)" % (rel(f), knr, allman))

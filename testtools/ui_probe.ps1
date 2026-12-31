@@ -4,8 +4,8 @@ param(
   [int]$HoldSeconds = 6
 )
 # 用户层自动化：用 UI Automation 读控件、发真实窗口消息，验证「进度真的在动」与「取消真的生效」。
-# 说明：拖拽（Explorer → 窗口）这一条由 testtools\ahk\DragDrop.ahk 负责，
-# 其余（等待窗口、读文本、读进度条、WinClose 取消）在这里做，因为 UIA 能直接拿到数值。
+# 本脚本不执行从 Explorer 到窗口的真实拖放。
+# 这里用 UIA 等待窗口、读取文本与进度条，并请求关闭窗口以观察取消结果。
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 
@@ -222,7 +222,7 @@ try {
     Log("样本目录下的安全输出目录残留=$($outDirs.Count)")
     Shot 'shell_99_after'
 
-    # 事件句柄由子进程读过后置位，映射才允许释放
+    # 最多等 5 秒接收读取信号；不检查等待结果，随后仍尝试释放映射。
     try { [void]$menu.Signal.WaitOne(5000); $menu.Signal.Dispose() } catch { }
     try { $menu.Map.Dispose() } catch { }
   }

@@ -39,6 +39,10 @@ File.Move(file, target);                        // ② 再移动源
 
 本脚本覆盖这两种。
 """
+# 2026-12-31 DL-43: 以下保留旧用例与反例作历史依据，不是可用驱动。
+# 在导入、准备目录和启动子进程之前硬阻断；切勿换用私有 Core 或伪造锁/凭据。
+raise SystemExit("BLOCKED_SAFE: retired private migration probe; fresh isolated public-transaction driver required")
+
 import json
 import os
 import shutil

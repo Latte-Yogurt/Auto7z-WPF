@@ -70,8 +70,9 @@ class UiWidth
 
         L("");
         L("TOTAL PROBLEMS: " + problems);
+        w.Dispose();
         Console.WriteLine("TOTAL PROBLEMS: " + problems);
-        return 0;
+        return problems == 0 ? 0 : 1;
     }
 
     static void SwitchLanguage(Application app, string loc)
@@ -172,8 +173,8 @@ class UiWidth
 
             foreach (string xaml in new[] { "MainWindow.xaml", "AboutWindow.xaml" })
             {
-                string path = Path.Combine(projectDir, xaml);
-                if (!File.Exists(path)) continue;
+                string path = Path.Combine(projectDir, "Views", xaml);
+                if (!File.Exists(path)) throw new FileNotFoundException("找不到待检查窗体", path);
 
                 string text = File.ReadAllText(path, Encoding.UTF8);
                 foreach (string tag in FindControlTags(text))
@@ -207,6 +208,7 @@ class UiWidth
                 }
             }
 
+            problems += problemsHere;
             if (problemsHere == 0) L("  (无)");
         }
     }
@@ -309,6 +311,10 @@ class UiWidth
         try
         {
             win = (Window)Activator.CreateInstance(type);
+            // 保留实际的布局和可见性测量，不让探针弹到用户面前或抢焦点。
+            win.ShowActivated = false;
+            win.ShowInTaskbar = false;
+            win.Opacity = 0;
             win.Show();
             Drain(win);
         }
@@ -353,6 +359,7 @@ class UiWidth
                 var ea = contentItems[i];
                 var eb = contentItems[j];
                 if (IsAncestor(ea, eb) || IsAncestor(eb, ea)) continue;
+                if (IsFocusOverlay(ea, eb) || IsFocusOverlay(eb, ea)) continue;
 
                 var ra = ToScreenRect(ea, win);
                 var rb = ToScreenRect(eb, win);
@@ -368,6 +375,18 @@ class UiWidth
         }
 
         win.Close();
+    }
+
+    // 仅豁免同一个控件模板内的空心焦点描边。不能按名称全局跳过 Border，
+    // 也不能把来自另一控件、带填充或会截获输入的覆盖层当成装饰。
+    static bool IsFocusOverlay(FrameworkElement part, FrameworkElement overlay)
+    {
+        var ring = overlay as Border;
+        if (ring == null || ring.IsHitTestVisible || ring.Child != null || ring.Background != null
+            || !ReferenceEquals(part.TemplatedParent, ring.TemplatedParent)) return false;
+
+        return (part.TemplatedParent is Button && part is Border && part.Name == "Face" && ring.Name == "FocusRing")
+            || (part.TemplatedParent is TextBox && part is ScrollViewer && part.Name == "PART_ContentHost" && ring.Name == "Ring");
     }
 
     static bool IsContentElement(FrameworkElement e)
@@ -473,7 +492,12 @@ class UiWidth
                 size, Brushes.Black, 1.0);
             return ft.WidthIncludingTrailingWhitespace;
         }
-        catch { return 0; }
+        catch (Exception ex)
+        {
+            L("  !! 测量失败: " + RootMessage(ex));
+            problems++;
+            return 0;
+        }
     }
 
     static string RootMessage(Exception e)

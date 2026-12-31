@@ -10,9 +10,9 @@
 
 本脚本补：
   1. 数据根目录本身为 SymbolicLink
-  2. 磁盘根目录压缩（端到端，不只是 IsPathInside 单测）
-  3. 迁移过程中强制结束程序
-  4. 目标磁盘空间不足 —— 用「目标路径落在一个极小的卷/受限路径上」模拟
+  2. 将输出目录设在普通源目录内，检查该子目录不出现 .7z 归档
+  3. 启动迁移后定时尝试结束进程，再检查同名文件
+  4. 目标上级是普通文件，检查创建失败后源文件内容仍在
   5. 盘符突然断开 —— 原则上不可自动化（需要真实拔盘），如实标为不可测
 
 ## 关于 SymbolicLink
@@ -20,8 +20,12 @@
 创建目录符号链接需要「创建符号链接」权限：
   · 管理员，或
   · 开发者模式（Windows 10 1703+）
-拿不到就跳过 —— **不假装通过**。
+未能创建链接时标注跳过；当前汇总把跳过项计入通过数。
 """
+# 2026-12-31 DL-43: 以下保留旧用例与反例作历史依据，不是可用驱动。
+# 在导入、准备目录和启动子进程之前硬阻断；切勿换用私有 Core 或伪造锁/凭据。
+raise SystemExit("BLOCKED_SAFE: retired private migration probe; fresh isolated public-transaction driver required")
+
 import json
 import os
 import shutil
@@ -143,10 +147,10 @@ def main():
         # 清理符号链接（rmdir 只删链接本身）
         subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True)
 
-    # ============ 2. 磁盘根目录压缩（端到端）============
+    # ============ 2. 指定输出目录位于源目录内 ============
     print("\n【2】以磁盘根目录为源做压缩，输出不得落进源内被自吞")
-    # 不能真压 C:\（太大），改为验证「候选路径落在源内」时会被改道。
-    # 用 IsPathInside 的端到端效果：把输出目录设成源的子目录，看产品是否改到别处。
+    # 不压缩真实磁盘根目录，改用普通目录作为源，将输出目录设为其子目录。
+    # 这里只检查该子目录内没有 .7z，不要求实际产出或确认改道位置。
     work2, data2, env2 = prep("root")
     src_dir = Path(work2) / "src"
     src_dir.mkdir(parents=True)
@@ -162,7 +166,7 @@ def main():
     rc2 = subprocess.run([EXE, "-z", str(src_dir)], env=env2, cwd=work2,
                          capture_output=True, timeout=180)
     out2 = decode_product_output(rc2.stdout)[0]
-    # 归档不应出现在 out 里（会被自吞）；若产品改道，会落在 src 的父目录
+    # 断言只用源内指定目录的 .7z 数量；总数仅作诊断。
     inside_archives = list(inside_out.rglob("*.7z"))
     all_archives = list(Path(work2).rglob("*.7z"))
     check("输出目录在源内时不会把归档压进自身",
@@ -195,7 +199,7 @@ def main():
     ps.wait(timeout=10)
     time.sleep(0.3)
 
-    # 断言：目标侧 f000.bin 不能是空/丢失状态
+    # 目标侧 f000.bin 若存在，内容必须非空。
     f000 = tgt3 / "f000.bin"
     if f000.exists():
         content = f000.read_bytes()
@@ -203,11 +207,11 @@ def main():
         check("强杀后目标已有文件未变成 0 字节", ok,
               "f000.bin = %d 字节" % len(content))
     else:
-        # 若迁移已完成（把源搬走了），源里也该没有；这不算丢数据
+        # 目标缺失时，源侧同名文件必须仍在；两侧都缺失则失败。
         src_still = (src3 / "f000.bin").exists()
         check("强杀后数据仍在某一侧", src_still, "目标无、源侧有=%s" % src_still)
 
-    # ============ 4. 目标路径不可写（模拟磁盘空间/权限受限）============
+    # ============ 4. 普通文件阻断目标目录创建（非磁盘空间不足）============
     print("\n【4】目标不可写时迁移必须失败，不能让源数据消失")
     work4, data4, env4 = prep("nowrite")
     src4 = Path(work4) / "src4"

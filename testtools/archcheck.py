@@ -21,7 +21,7 @@ r"""架构约束检查：防止「同一份知识写多遍」的耦合回潮。
 
 注意边界：**不是禁止所有重复**。像 Hash 核心族那种「每个算法一个薄封装类」
 是刻意的解耦（工厂模式），不能合并成巨型类 —— 那不是原子化而是「原子服务」，
-用户明确反对。本检查只盯**同一语义映射被复制**这一类。
+用户明确反对。本检查以重复映射为主，另查静态类声明和 Hash 核心族文件数。
 """
 import io
 import os
@@ -67,7 +67,7 @@ print("源文件 %d 个" % len(files))
 
 # ---------------------------------------------------------------- A1 组件路径
 print("\n【A1】组件路径只从 ComponentsDirectory 派生")
-# 允许出现 Path.Combine(..., "7z.exe") 的位置只有 SevenZipService 里基于 ComponentsDirectory 的那一处
+# 跳过下列全限定 Path.Combine 形式后，按文件检查组件目录引用和 7-Zip 目录重算。
 stray = []
 for rel, text in files.items():
     for i, line in enumerate(text.splitlines(), 1):
@@ -76,8 +76,8 @@ for rel, text in files.items():
             continue
         if re.search(r'Path\.Combine\([^)]*Auto7z_WPF\.Services\.AppPaths\.ComponentsDirectory', s):
             continue
-        # 直接用 AppPaths.ComponentsDirectory 拼组件文件的，只允许在 SevenZipService 的定义处
-        if "AppPaths.ComponentsDirectory" in s and "SevenZipService.cs" not in rel:
+        # 剩余行中的 AppPaths.ComponentsDirectory 引用只允许出现在 SevenZipComponents.cs
+        if "AppPaths.ComponentsDirectory" in s and rel != "Services/SevenZipComponents.cs":
             stray.append("%s:%d" % (rel, i))
         # 组件目录被重新计算（不是引用 ComponentsDirectory）也算
         if re.search(r'Path\.Combine\([^)]*"7-Zip"[^)]*\)', s) and rel != "Services/AppPaths.cs":
@@ -86,16 +86,16 @@ if stray:
     fail("A1", "组件路径被重复计算: " + ", ".join(stray[:4]))
     print("  !!   " + ", ".join(stray[:4]))
 else:
-    print("  OK   组件路径只在 SevenZipService / AppPaths 各定义一次")
+    print("  OK   组件路径只在 SevenZipComponents / AppPaths 各定义一次")
 
 # ---------------------------------------------------------------- A2 模式分派
 print("\n【A2】模式分派只有一处（ShellCommandService.RunByMode）")
-# 在 Runner 里出现 switch/if 链把 SwitchZip/SwitchUnZip 映射到 Run*AndWait 就算重复
+# 在 ShellCommandService.cs 之外按名称共现筛查重复分派，不分析 switch/if 控制流。
 dispatchers = []
 for rel, text in files.items():
     if rel == "Services/ShellCommandService.cs":
         continue
-    # 找「同一个方法体里同时出现 SwitchUnZip 与 RunExtractAndWait」
+    # 候选方法中同时出现解压开关与解压调用名，或压缩开关与压缩调用名。
     for m in re.finditer(r'(private|public)[^{;]*\b\w+\([^)]*\)\s*\{', text):
         start = m.start()
         depth, end = 0, start
@@ -131,14 +131,14 @@ else:
 # 中文模式词（自动/压缩/解压…）在注释、`#region` 名、面向用户的文案里遍地都是，
 # 拿它当指纹会立刻淹没在误报里（实测首版规则一次报出 60+ 误报）。
 #
-# 采用三条**结构性**判据（只看代码行，跳过注释与纯字符串行）：
+# 采用三条文本启发式判据（前两条只滤除部分注释和指令，不排除字符串）：
 #   ① 同一行出现 ≥2 个不同的 `OperationMode.<值>` 字面量 —— 手工映射的典型形态；
 #   ② 存在 `Dictionary<…, OperationMode>` 之类映射表声明 —— 表驱动映射；
-#   ③ 存在 `switch`/`case` 里把字符串常量映射到 `OperationMode` 的方法体
-#      （即 `case "-z":` 与 `return OperationMode.Zip` 同处一个方法）。
+#   ③ 候选方法的原文片段中同时出现字符串 case 和至少两种已列枚举值
+#      （例如 case "-z": 与 OperationMode.Zip、OperationMode.Auto 共现）。
 #
-# 这三条都不要求理解语义，但都直指「映射被复制」这一事实，且**没有放宽**：
-# 唯一入口之外任何形式的复制实现都会命中。
+# 这些模式用于定位可能重复的映射，不验证实际控制流，
+# 也不保证覆盖所有复制写法。
 print("\n【A3】开关→枚举映射只有一处（ShellCommandService.ParseOperationMode）")
 CANONICAL_PARSER_FILE = "Services/ShellCommandService.cs"
 
@@ -226,13 +226,13 @@ else:
 
 # ---------------------------------------------------------------- A6 全静态类必须声明 static
 #
-# 「21 个成员全是静态、0 个实例成员」的类如果只写成 public class，
-# 任何人都能用 new 造出一个毫无用处的实例 —— 编译器本可以拦住这类误用。
-# 本项要求这类类必须声明为 static class（IL 层面即 abstract+sealed）。
+# 对仅含静态成员的类，用 static class 表达不允许实例成员和实例化的约束。
+# 本项按每个文件中首个匹配的 public 类声明和全文件成员形态筛查候选，
+# 不解析成员归属，也不验证构造器是否可访问。
 #
 # 2026-11-23 发现两处：ShellRegistrationService（21 静态/0 实例）、
 # ShellCommandService（9 静态/0 实例），两者都有私有构造器作为人工防线，
-# 但那是「约定」而不是「编译器强制」。改成 static class 后误用直接编译不过。
+# 私有构造器也受编译器的访问控制；static class 还能禁止类内部实例化和添加实例成员。
 print("\n【A6】全静态类必须声明为 static class")
 all_static_violations = []
 for rel, text in files.items():

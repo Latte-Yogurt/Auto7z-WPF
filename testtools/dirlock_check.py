@@ -260,7 +260,7 @@ def main():
         return finish()
 
     # ================= A 静态 =================
-    print("\n【A】静态：搬迁流程用 AcquireOrCreate，而不是「先查再建」")
+    print("\n【A】静态：缺源核验空目标，有源持发布锁，而不是「先查再建」")
     mover = Path(P) / "Auto7z_WPF" / "Auto7z_WPF" / "Services" / "DataDirectoryMover.cs"
     lockfile = Path(P) / "Auto7z_WPF" / "Auto7z_WPF" / "Services" / "MigrationDirectoryLock.cs"
 
@@ -271,8 +271,12 @@ def main():
                        if not l.strip().startswith("//"))
         lb = lockfile.read_text(encoding="utf-8", errors="replace")
 
-        check("A1 搬迁用 AcquireOrCreate 取得目标锁",
-              "AcquireOrCreate(targetDirectory" in mb)
+        check("A1 缺源取目标锁，有源由发布锁创建并重新核验同一目录",
+              "AcquireOrCreate(targetDirectory" in mb
+              and "AcquireForPublish(targetDirectory, true, out _)" in mb
+              and "create ? AcquireOrCreate(path, out error) : TryAcquire(path, out error)" in lb
+              and "original._volumeSerial != guard._volumeSerial" in lb
+              and "original._fileIndex != guard._fileIndex" in lb)
         check("A2 不再对目标用「可能返回 null 且不报错」的 TryAcquire",
               "TryAcquire(targetDirectory" not in mb,
               "仍在用 TryAcquire 锁目标" if "TryAcquire(targetDirectory" in mb else "已改")
@@ -282,13 +286,25 @@ def main():
               "FILE_ATTRIBUTE_REPARSE_POINT" in lb)
         check("A5 有目录身份复核（卷序列号 + 文件索引）",
               "VerifyUnchanged" in lb and "VolumeSerialNumber" in lb)
-        check("A6 搬迁在删源之前调用 VerifyUnchanged",
-              "VerifyUnchanged" in mb)
-        # 顺序：Verify 必须在 Directory.Delete(sourceDirectory 之前
-        vpos = mb.find("VerifyUnchanged")
-        dpos = mb.find("Directory.Delete(sourceDirectory")
-        check("A7 身份复核发生在删源之前", 0 <= vpos < dpos,
-              "Verify 位置=%d，删源位置=%d" % (vpos, dpos))
+        core = mb.partition("private static void CopyThenDeleteSourceCore(")[2].partition("private struct CopiedFile")[0]
+        check("A6 有源事务要求清单、当前线程独占闸和同目标发布锁",
+              "if (copied == null) throw" in core
+              and "if (dirLock == null || !MigrationGate.IsWritingByCurrentThread" in core
+              and "!string.Equals(dirLock.Path, targetDirectory, StringComparison.Ordinal)" in core
+              and "throw new InvalidOperationException(" in core)
+        # 不接受在另一个方法里出现同名复核，也不能以单次复核充当三次。
+        calls = ["if (!dirLock.VerifyUnchanged(out string error)) throw", "CopyTree(sourceDirectory, targetDirectory, copied);",
+                 "if (!dirLock.VerifyUnchanged(out error)) throw", "if (!CopiedFilesUnchanged(copied))",
+                 "BeginPending(copied, sourceDirectory);", "if (!dirLock.VerifyUnchanged(out error)) throw",
+                 "copied.CleanupStarted = true;", "DeleteSourceTree(sourceDirectory, sourceDirectory, targetDirectory, copied);"]
+        position = 0
+        for call in calls:
+            index = core.find(call, position)
+            if index < 0:
+                break
+            position = index + len(call)
+        check("A7 复制前后、建待处理记录后复核，再开始清源", index >= 0,
+              "缺少或乱序：" + call if index < 0 else "")
 
     # ================= B 目标不存在时也能拿到锁 =================
     print("\n【B】目标目录不存在时，仍然拿到一个真实的锁（BUG-05 核心）")
@@ -399,7 +415,7 @@ def main():
                   renamed_inside,
                   "重命名成功=%s（False = 搬迁无法提交文件）" % renamed_inside)
             check("C8 持锁期间仍能枚举目录内容", enumerated >= 0,
-                  "枚举结果=%d（-1 = 被锁死，CopyThenDeleteSource 会抛 IOException）"
+                  "枚举结果=%d（-1 = 被锁死，有源迁移无法继续）"
                   % enumerated)
 
             proc.stdin.write("RELEASE\n")

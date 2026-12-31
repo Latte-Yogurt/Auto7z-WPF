@@ -167,8 +167,8 @@ def scan():
 
                 guarded = False
                 if target:
-                    # 回看 8 行：实测有判空写在索引之前 6 行的（SevenZipService
-                    # 的 TryPrepareCompressOutput 就是），窗口太窄会漏掉它而误报。
+                    # 回看 8 行：旧压缩准备逻辑曾把判空写在索引之前 6 行，
+                    # 窗口太窄会漏掉它而误报。
                     window = "\n".join(clean_lines[max(0, line_no - 8):line_no + 1])
                     # 定长数组声明
                     if re.search(r"new\s+\w+\s*\[\s*\d+\s*\]\s*%s\b" % re.escape(target), clean):

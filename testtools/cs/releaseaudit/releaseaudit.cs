@@ -32,6 +32,14 @@ class ReleaseAudit
         Console.WriteLine("期望:   " + (expectDebug ? "Debug（钩子应存在）" : "Release（钩子应全部消失）"));
         Console.WriteLine("");
 
+        // Mode commit and subsequent Shell synchronization are distinct. No build may skip the latter.
+        Type vm = asm.GetType("Auto7z_WPF.Auto7zViewModel", true);
+        const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
+        MethodInfo mode = vm.GetMethod("SetPortableMode", BindingFlags.Public | BindingFlags.Instance,
+            null, new Type[] { typeof(bool) }, null);
+        Check("SetPortableMode(bool) -> bool", mode != null && mode.ReturnType == typeof(bool), "");
+        Check("Debug / Release: no Shell sync bypass", vm.GetMember("SkipShellMenuSync", all).Length == 0, "");
+
         // Debug 专用类型
         string[] debugTypes = {
             "Auto7z_WPF.Services.DebugAutoDriver",
@@ -40,7 +48,6 @@ class ReleaseAudit
 
         // Debug 专用成员：(类型, 成员名)
         string[][] debugMembers = {
-            new[] { "Auto7z_WPF.Auto7zViewModel", "SkipShellMenuSync" },
             new[] { "Auto7z_WPF.MainWindow", "ProbeResultAppearance" },
             new[] { "Auto7z_WPF.MainWindow", "ProbeClearResult" },
             new[] { "Auto7z_WPF.MainWindow", "ProbeResultForegroundIsLocal" },

@@ -4,15 +4,13 @@
 检查四件事：
   A. 三语键集合是否完全一致（缺一个 → 某种语言下界面出现裸键名）
   B. 代码里引用的键是否都存在（缺 → 静默回落到 fallback，用户看到英文）
-  C. 定义了但从未被引用的键（死资源）
+  C. 未发现静态引用的候选键（动态引用另行核实）
   D. **结果三态的颜色映射**是否与文档/预期一致（成功绿/警告黄/失败红）
 """
-import io
 import os
 import re
-
 import sys
-import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
@@ -39,25 +37,57 @@ def load_keys():
     keys = {}
     for lang in LANGS:
         f = os.path.join(SRC, "Resources", "Languages", lang + ".xaml")
-        t = io.open(f, encoding="utf-8", errors="replace").read()
-        keys[lang] = set(re.findall(r'x:Key="([A-Za-z0-9_]+)"', t))
+        key = '{http://schemas.microsoft.com/winfx/2006/xaml}Key'
+        names = [item.get(key) for item in ET.parse(f).getroot() if key in item.attrib]
+        if not names or len(names) != len(set(names)):
+            raise ValueError(lang + "：语言词典为空或顶层键重复")
+        keys[lang] = set(names)
     return keys
 
 
 def collect_code():
     out = {}
     for root, dirs, fs in os.walk(SRC):
-        dirs[:] = [d for d in dirs if d not in ("obj", "objgui", "bin")]
+        dirs[:] = [d for d in dirs if d not in ("obj", "objgui", "objwatchdog", "bin", "publish")]
         for n in fs:
             if n.endswith((".cs", ".xaml")):
                 full = os.path.join(root, n)
-                out[os.path.relpath(full, SRC).replace("\\", "/")] = io.open(
-                    full, encoding="utf-8", errors="replace").read()
+                rel = os.path.relpath(full, SRC).replace("\\", "/")
+                if not rel.startswith("Resources/Languages/"):
+                    out[rel] = Path(full).read_text(encoding="utf-8-sig")
     return out
 
 
+def check_result_colors(mainwin, palette):
+    """只认 ShowResult 中的三态分派及集中调色板，不把别处的 default 当作成功。"""
+    expected = [("case ResultSeverity.Failed", "ResultFailure", "#C0392B"),
+                ("case ResultSeverity.Warning", "ResultWarning", "#B8860B"),
+                ("default", "ResultSuccess", "#1E883B")]
+    method = mainwin.partition("void ShowResult(")[2].partition("\n        }")[0]
+    switch = re.search(r'\bswitch\s*\(severity\)\s*\{([^{}]*)\}', method)
+    body = switch[1] if switch else ''
+    labels = re.findall(r'\b(case\s+[^:]+|default)\s*:', body)
+    branches = dict(re.findall(r'\b(case\s+[\w.]+|default)\s*:\s*([^:]*?)\bbreak;', body))
+    order = labels == [label for label, _, _ in expected]
+    ok = order
+    for label, key, color in expected:
+        usage = 'MainText.SetResourceReference(TextBlock.ForegroundProperty, "%s");' % key
+        definitions = [line.strip() for line in palette.splitlines()
+                       if line.strip().startswith('Put(resources, "%s",' % key)]
+        found = (branches.get(label, '').strip() == usage and len(definitions) == 1
+                 and 'Brush("%s")' % color in definitions[0])
+        ok &= found
+        print("  %-14s %s  %s" % (key, color, "✓" if found else "✗ 未找到"))
+    print("  分支顺序与数量: Failed → Warning → default", "✓" if order else "✗ 异常")
+    return ok
+
+
 def main():
-    keys = load_keys()
+    try:
+        keys = load_keys()
+    except (ValueError, ET.ParseError, OSError) as error:
+        print("词典读取失败：", error)
+        return 1
     code = collect_code()
 
     print("=" * 78)
@@ -95,7 +125,6 @@ def main():
 
     # ---- B. 代码引用的键是否存在 ----
     used = set()
-    use_sites = {}
 
     # 取键 API 必须列全：实测全仓共 124 次取键调用，其中 GetFormattedText 有 3 次。
     # 早先这里只列了 GetResourceText / GetErrorText，那 3 次调用从未被检查 ——
@@ -103,13 +132,15 @@ def main():
     # 界面会静默回落到硬编码文案（这正是本文件开头说要防的缺陷）。
     pat = re.compile(r'(?:GetResourceText|GetErrorText|GetFormattedText)\(\s*"([A-Za-z][A-Za-z0-9_]*)"')
     pat2 = re.compile(r'SetToolTip\([^,]+,\s*"([A-Za-z][A-Za-z0-9_]*)"')
+    # 仅收集文本属性，画刷与样式不来自语言词典。条件表达式的两支都要覆盖。
+    dynamic = re.compile(r'SetResourceReference\(\s*(?:\w+\.)?(?:Text|ToolTip|Name|HelpText|ItemStatus|Content)Property,\s*([^;)]+)\)')
     for rel, text in code.items():
-        for m in pat.finditer(text):
-            used.add(m.group(1))
-            use_sites.setdefault(m.group(1), []).append(rel)
-        for m in pat2.finditer(text):
-            used.add(m.group(1))
-            use_sites.setdefault(m.group(1), []).append(rel)
+        if not rel.endswith('.cs'):
+            continue
+        used.update(pat.findall(text))
+        used.update(pat2.findall(text))
+        for expr in dynamic.findall(text):
+            used.update(re.findall(r'"([^"]+)"', expr))
 
     print("\n【B】代码引用的键是否都存在（共引用 %d 个）" % len(used))
     missing = []
@@ -123,41 +154,20 @@ def main():
     else:
         print("  全部引用键在三语中都存在 ✓")
 
-    # ---- C. 死资源 ----
+    # ---- C. 静态候选：排除三语定义本身，不能据此删除动态构造的键。 ----
     allkeys = set().union(*keys.values())
     blob = "\n".join(code.values())
-    unused = []
-    for k in sorted(allkeys):
-        # 出现次数 == 1 说明只在它自己的定义处出现过
-        if blob.count(k) <= 1:
-            unused.append(k)
-    print("\n【C】定义但从未被引用（死资源）: %d 个" % len(unused))
+    tokens = set(re.findall(r'\w+', blob))
+    unused = sorted(k for k in allkeys if k not in tokens and not (re.search(r'\W', k) and k in blob))
+    print("\n【C】未找到静态引用的候选键: %d 个" % len(unused))
     for k in unused[:20]:
         print("  ? " + k)
 
     # ---- D. 结果三态颜色映射 ----
     print("\n【D】结果三态颜色映射")
-    mainwin = code.get("MainWindow.xaml.cs", "")
-    checks = [
-        ("Failed",  (0xC0, 0x39, 0x2B), "红"),
-        ("Warning", (0xB8, 0x86, 0x0B), "黄"),
-        ("Success", (0x1E, 0x88, 0x3B), "绿"),
-    ]
-    for name, rgb, label in checks:
-        hexpat = "Color.FromRgb(0x%02X, 0x%02X, 0x%02X)" % rgb
-        found = hexpat in mainwin
-        print("  %-8s %s  %s" % (name, hexpat, "✓" if found else "✗ 未找到"))
-
-    # 顺序断言：Failed 分支必须在 Warning 之前，Warning 在 default 之前
-    idx_failed = mainwin.find("case ResultSeverity.Failed:")
-    idx_warn = mainwin.find("case ResultSeverity.Warning:")
-    if idx_failed >= 0 and idx_warn >= 0:
-        print("  分支顺序: Failed(%d) < Warning(%d) → %s" % (
-            idx_failed, idx_warn, "✓" if idx_failed < idx_warn else "✗ 顺序异常"))
-
-    # 三态必须是三个分支，不能合并成两个
-    n_cases = mainwin.count("case ResultSeverity.")
-    print("  switch 分支数: %d → %s" % (n_cases, "✓ 三态齐全" if n_cases == 2 else "? 检查 default 分支"))
+    mainwin = code.get("Views/MainWindow.xaml.cs", "")
+    palette = code.get("Views/Theming/Appearance.cs", "")
+    allok &= check_result_colors(mainwin, palette)
 
     return 0 if allok and not missing else 1
 

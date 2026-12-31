@@ -1056,8 +1056,26 @@ def t_no_ghost(res, app):
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
             value, _ = winreg.QueryValueEx(key, "")
             registered = bool(value)
-    except Exception:
+    except FileNotFoundError:
         registered = False
+        res.add("系统里无右键菜单残留注册", True, "注册状态=未注册（键不存在）")
+        return
+    except PermissionError as exc:
+        res.add("系统里无右键菜单残留注册", False,
+                "注册表访问失败（权限不足，不能当作未注册）: %s" % exc)
+        return
+    except OSError as exc:
+        # WinError 2 是键/值不存在；其它错误代表访问失败或环境异常。
+        if getattr(exc, "winerror", None) == 2:
+            res.add("系统里无右键菜单残留注册", True, "注册状态=未注册（键不存在）")
+        else:
+            res.add("系统里无右键菜单残留注册", False,
+                    "注册表访问失败（不能当作未注册）: %s" % exc)
+        return
+    except Exception as exc:
+        res.add("系统里无右键菜单残留注册", False,
+                "注册表检查异常（不能当作未注册）: %s" % exc)
+        return
 
     res.add("系统里无右键菜单残留注册", not registered,
             "注册状态=%s" % ("已注册" if registered else "未注册"))

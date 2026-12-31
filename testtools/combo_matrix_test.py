@@ -13,8 +13,8 @@ r"""细粒度全组合矩阵测试：运行方式 × 压缩等级 × 分卷大�
   · 分卷覆盖了，但只用一种卷大小；
   · 格式覆盖了，但只验退出码与文件存在，没验「产物是否完整可解」。
 
-本工具把这几条轴**真的交叉起来**，并且每个组合都验到底：
-产物数量、分卷编号连续性、逐字节回读一致性、耗时是否越过了各档兜底阈值。
+正常路径检查归档是否存在、已有分卷编号是否连续、回读文件的大小与 SHA-256。
+记录压缩调用耗时，不断言耗时是否越过各档兜底阈值。
 
 矩阵轴
 ------
@@ -25,21 +25,21 @@ r"""细粒度全组合矩阵测试：运行方式 × 压缩等级 × 分卷大�
 时长档   Duration       短（小样本，秒级）/ 长（大样本，分钟级）
 入口     Entry          命令行 / 外壳菜单（共享内存）
 
-组合数 = 3 × 3 × 3 × 3 × 2 × 2 = 324。全跑一遍是几小时的机器时间，
-所以默认跑**分层抽样**：先覆盖每条轴的每个取值，再随机补齐若干组合。
-`--all` 表示真的跑满全组合。
+六轴原始组合数为 324；排除 tar 分卷后，每个入口、每个时长档各 63 个组合。
+默认只跑短档，分层抽样 48 个；先尽量覆盖各轴取值，再随机补齐。
+`--all` 关闭抽样，仍受 `--entry` 和 `--long` 影响。
 
 用法
 ----
-    python combo_matrix_test.py                      # 默认抽样（约 40~60 组合）
-    python combo_matrix_test.py --all                # 全组合（324）
-    python combo_matrix_test.py --axes runtime,volume  # 只在这些轴上做全叉乘
-    python combo_matrix_test.py --long               # 加入分钟级样本
+    python combo_matrix_test.py                      # 默认抽样 48 个短档组合
+    python combo_matrix_test.py --all                # 双入口短档 126 个组合
+    python combo_matrix_test.py --all --long         # 双入口短、长档 252 个组合
+    python combo_matrix_test.py --long               # 抽样范围加入长档
     python combo_matrix_test.py --entry shellmenu    # 只跑外壳菜单入口
-    python combo_matrix_test.py --keep               # 保留失败组合的产物
+    python combo_matrix_test.py --keep               # 保留临时根，仅前 3 例跳过逐例 work 清理，不按成败筛选
     python combo_matrix_test.py --seed 12345         # 固定抽样随机种子
 
-退出码: 0 = 全部通过, 1 = 有失败组合, 2 = 环境不满足
+正常返回码：0 = 无失败，1 = 组合、收尾或诊断失败，2 = 环境或配置准备失败
 """
 import argparse
 import itertools
@@ -58,13 +58,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_lock import guard_test_run  # noqa: E402
 guard_test_run(Path(__file__).name)
 
-from safe_ops import SafeTemp, safe_rmtree, UnsafeDeleteError  # noqa: E402
+from safe_ops import SafeTemp, safe_rmtree  # noqa: E402
 
 from test_env import isolate_data_root  # noqa: E402
 DATA_ROOT = isolate_data_root("combo")
 
-from config_guard import ConfigGuard  # noqa: E402
+from config_guard import SuiteDiagnostics, ConfigGuard, ConfigGuardError, _check_chain  # noqa: E402
 
+diagnostics = SuiteDiagnostics(print)
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parent
 PROJECT = WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF"
@@ -77,7 +78,7 @@ FORMATS = ["7z", "zip", "tar"]
 ENTRIES = ["cli", "shellmenu"]
 DURATIONS = ["short", "long"]
 
-# 时长档 → 样本大小。short 秒级、long 分钟级（足以越过旧的兜底触发点）。
+# 时长档按样本大小区分；长档旨在覆盖旧兜底触发点，实际耗时取决于环境。
 # 随机内容不可压缩：用可压缩数据会让 Ultra 也快得看不见时长差异。
 SIZE_MB = {"short": 24, "long": 320}
 
@@ -87,7 +88,7 @@ EXT = {"7z": ".7z", "zip": ".zip", "tar": ".tar"}
 VOLUME_RE = re.compile(r"\.(\d{3,})$")
 CHUNK = 8 * 1024 * 1024
 
-# 单个组合的超时上限。取 4 小时：长档样本在 Ultra+Low 下实测约 2.5 MB/s，
+# 正常路径单次压缩或解压的超时参数为 4 小时：长档样本在 Ultra+Low 下实测约 2.5 MB/s，
 # 320 MB 约 2 分钟，但**慢机器的下限不能按本机估**。这里给足余量，
 # 因为「组合太多导致超时」与「产品卡住」是两种完全不同的失败，
 # 掐得太紧会把前者误报成后者。
@@ -95,7 +96,7 @@ COMBO_TIMEOUT = 4 * 60 * 60
 
 
 def log(msg):
-    print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+    diagnostics.out("[%s] %s" % (time.strftime("%H:%M:%S"), msg))
 
 
 def decode_console(raw):
@@ -118,7 +119,7 @@ def kill_products():
 
 
 # ---------------------------------------------------------------- 外壳菜单入口
-def via_shellmenu(gui, target, mode, env, timeout):
+def via_shellmenu(gui, target, mode, env, timeout, guard):
     """用外壳扩展那套共享内存协议启动，走 RunFromShellMenu。"""
     import ctypes
     kernel32 = ctypes.windll.kernel32
@@ -150,6 +151,7 @@ def via_shellmenu(gui, target, mode, env, timeout):
     arg = "#%s:%d:%s" % (map_name, total, evt_name)
     proc = subprocess.Popen([gui, arg, mode], env=env, cwd=os.path.dirname(gui),
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    guard.watch(proc)
     try:
         proc.wait(timeout=timeout)
         return proc.returncode, decode_console(proc.stdout.read())
@@ -179,9 +181,22 @@ class Combo(object):
                 "volume": self.volume, "format": self.fmt, "duration": self.duration}
 
 
+def case_env(guard, root, *, fault=False):
+    # 每例独占 data/fault_data；它们不在套件快照内，不能拿套件原件覆盖。
+    guard.check_work(root.parent)
+    _check_chain(root)
+    data = root / ("fault_data" if fault else "data")
+    data.mkdir()
+    _check_chain(data)
+    env = dict(os.environ)
+    env["AUTO7Z_DATA_ROOT"] = str(data)
+    return data, env
+
+
 def write_cfg(data_dir, combo):
     cfgdir = Path(data_dir) / "Auto7z"
-    cfgdir.mkdir(parents=True, exist_ok=True)
+    cfgdir.mkdir()
+    _check_chain(cfgdir)
     cfg = {
         "Language": "zh-CN",
         "Volume": combo.volume,
@@ -200,8 +215,8 @@ def write_cfg(data_dir, combo):
         "UnzipPassword": "",
         "ErrorLevel": "Info",
     }
-    (cfgdir / "Auto7z.json").write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with (cfgdir / "Auto7z.json").open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
 
 
 def find_archives(root, fmt):
@@ -218,13 +233,13 @@ def find_archives(root, fmt):
 
 # ---------------------------------------------------------------- 故障/崩溃监测
 #
-# 只测「顺利跑通」的矩阵是半个矩阵：用户真正会遇到的是一堆异常现场。
-# 所以每个组合除了「正常路径」，还要在**故意制造故障**的条件下确认两件事：
-#   ① 产品不能崩（不能静默消失、不能留下永久锁、不能把状态卡在 active）；
-#   ② 产品对失败的表述必须与现场的实际情况一致（不能把半成品说成完成）。
+# 正常路径找到归档并走到故障注入阶段时，CLI 组合或长档组合会另跑故障场景。
+# 故障步骤都用命令行入口，按场景检查退出码、输出和部分状态。
+# 注意：kill_products 按映像名结束进程，范围不限于本次测试；
+# 这些步骤不能在与其他任务共享的环境中安全运行。
 #
-# 这里不引入外部依赖：崩溃检测用「进程退出码 + 是否有未处理异常痕迹」，
-# Windows 上被强杀的进程退出码是 0xC000013A(-1073741510) 之类的 NTSTATUS。
+# 崩溃迹象按下列带符号退出码或输出关键词判断；不读取崩溃报告文件。
+# 退出码与关键词只是线索，未命中不等于排除了崩溃。
 
 # 常见的「进程被系统/信号终止」退出码（有符号表示）。
 # 0xC000013A = STATUS_CONTROL_C_EXIT（用户 Ctrl+C / 关控制台）
@@ -237,7 +252,7 @@ CRASH_CODES = {
     -1073741816: "STATUS_INVALID_HANDLE",
 }
 
-# 让产品自己吐 WER 式的未处理异常痕迹：.NET 崩溃会写这个文件。
+# 在传入的输出文本里查找这些异常关键词。
 CRASH_MARKERS = ("Unhandled Exception", "System.NullReferenceException",
                  "System.IndexOutOfRangeException", "System.AccessViolationException",
                  "Unhandled exception")
@@ -270,10 +285,10 @@ def read_state(data):
 
 
 def lock_stuck(data, pid=None):
-    """job.lock 是否存在且指向一个已经不在的进程。
+    """检查 job.lock 是否无法解析、缺少有效 PID 或未在 tasklist 输出中找到 PID。
 
-    这是「用户下次启动发现任务永远卡在进行中」的形态：进程早已退出，
-    锁却留着，恢复逻辑认为「任务还在跑」，于是一路跳过。
+    没有锁时不报异常。此处只用 PID 文本估计进程存活状态，
+    不验证进程身份或实际恢复结果。
     """
     lock = state_dir(data) / "job.lock"
     if not lock.exists():
@@ -301,7 +316,7 @@ def active_stuck(data):
 
 
 def left_no_marker_but_owns_dir(data):
-    """活跃状态 + 产物目录缺所有权标记 = 恢复侧不敢删，残片永久留下。"""
+    """检查状态中的 JobOutputDir 是否存在但缺少所有权标记；不要求状态为 active。"""
     st = read_state(data)
     d = (st.get("JobOutputDir") or "").strip()
     if not d:
@@ -316,7 +331,7 @@ def left_no_marker_but_owns_dir(data):
 
 
 def find_partial_volumes(work, fmt):
-    """找「成套但缺卷」或「末卷长度异常」的现场 —— 它们是最容易骗过用户的状态。"""
+    """按卷号检查缺首卷或编号不连续，不检查末卷长度。"""
     ext = EXT[fmt]
     files = find_archives(work, fmt)
     sets = volume_sets(files, fmt)
@@ -333,24 +348,19 @@ def find_partial_volumes(work, fmt):
     return bad
 
 
-def scenario_faults(exe, gui, root, combo):
+def scenario_faults(exe, gui, root, combo, guard):
     """在同一个组合下故意制造故障，检查产品的反应是否「像话」。
 
-    三件事，每件都对应一类真实投诉：
-      1. 输入被占用 / 不存在 → 必须报失败，不能假装成功；
-      2. 中途强杀 → 重启后状态必须收敛，不能永久卡在 active、不能留死锁；
-      3. 缺卷/缺首卷 → 必须报错，不能「解出一半还说完成」。
+    以下场景都通过命令行调用：
+      1. 输入不存在 → 检查退出码非零且未发现归档；
+      2. 尝试中途强杀 → 重启后检查新任务、状态、锁和所有权标记；
+      3. 分卷配置下尝试制造缺卷，按找到的卷执行检查，不保证构造出缺首卷。
     """
     problems = []
     work = root / "fault_work"
-    data = root / "fault_data"
-    for d in (work, data):
-        if d.exists():
-            safe_rmtree(d)
-        d.mkdir(parents=True, exist_ok=True)
+    data, env = case_env(guard, root, fault=True)
+    work.mkdir()
     write_cfg(data, combo)
-    env = dict(os.environ)
-    env["AUTO7Z_DATA_ROOT"] = str(data)
 
     # --- 1. 输入不存在 ---
     kill_products()
@@ -370,6 +380,7 @@ def scenario_faults(exe, gui, root, combo):
     proc = subprocess.Popen([exe, "-z", str(src)], env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             stdin=subprocess.DEVNULL)
+    guard.watch(proc)
     time.sleep(6)
     proc.kill()
     proc.wait(timeout=60)
@@ -387,8 +398,8 @@ def scenario_faults(exe, gui, root, combo):
     # 强杀刚结束时锁还在，正是这个设计的正常形态；早先这里在重启前就判
     # 「锁未收敛」，等于把崩溃恢复机制本身判成缺陷，四个组合全红。
     #
-    # 真正该断言的只有一条：**锁里指向的进程确实已经死了**（否则下次启动
-    # 会误以为任务还在跑、永久跳过清理）。收敛性放到重启之后判。
+    # 重启前只拒绝仍存在且被判为指向活进程的锁；
+    # 锁不可解析或 PID 无效在这里不算失败，重启后再查收敛。
     stale_lock, why = lock_stuck(data)
     if not stale_lock and (state_dir(data) / "job.lock").exists():
         problems.append("强杀后锁仍指向活进程，重启将永远跳过恢复：%s" % why)
@@ -419,7 +430,7 @@ def scenario_faults(exe, gui, root, combo):
     if orphan:
         problems.append(owhy)
 
-    # --- 3. 缺首卷 / 缺卷 → 必须报错 ---
+    # --- 3. 尝试制造缺卷，按现场找到的卷检查 ---
     if combo.volume and combo.fmt != "tar":
         src2 = make_sample(work / "payload" / "vol.bin", 4)
         kill_products()
@@ -431,7 +442,7 @@ def scenario_faults(exe, gui, root, combo):
                 vols.append(p)
         consumed = {p.name for p in Path(work).rglob("*") if p.is_file()}
         if len(consumed) > 1:
-            # 把所有 .002 删掉，只留首卷：这是最常见的一类残缺。
+            # 尝试删除工作树中编号 ≥ 2 的卷；删除失败会被忽略。
             for p in Path(work).rglob("*"):
                 m = VOLUME_RE.search(p.name)
                 if m and int(m.group(1)) >= 2:
@@ -451,7 +462,7 @@ def scenario_faults(exe, gui, root, combo):
                 elif r4.returncode == 0:
                     problems.append("只剩首卷却解压成功（应报缺卷）")
 
-                # 缺首卷：只留 .002
+                # 若仍找到 .002，只检查解压时的崩溃迹象；并未删除首卷。
                 only_second = [p for p in Path(work).rglob("*")
                                if p.is_file() and VOLUME_RE.search(p.name)
                                and int(VOLUME_RE.search(p.name).group(1)) == 2]
@@ -503,27 +514,20 @@ def make_sample(path, size_mb):
     return path
 
 
-def run_combo(exe, gui, root, combo, result, keep):
-    """跑一个组合，逐条断言。返回 (ok, [问题描述])。"""
+def run_combo(exe, gui, root, combo, guard):
+    """跑一个组合，返回 (ok, 问题列表, 压缩调用耗时秒数)。"""
     work = root / "work"
-    data = root / "data"
-    for d in (work, data):
-        if d.exists():
-            safe_rmtree(d)
-        d.mkdir(parents=True, exist_ok=True)
+    data, env = case_env(guard, root)
+    work.mkdir()
+    write_cfg(data, combo)
 
     src_dir = work / "payload"
     size_mb = SIZE_MB[combo.duration]
     src = make_sample(src_dir / "input.bin", size_mb)
     src_hash = sha256_of(src)
 
-    # 体积未知时产品不会分卷（AppendVolumeSwitch 依赖 TotalSize），
-    # 所以分卷轴只对「输入是单个文件」有意义 —— 这里输入就是一个文件，满足前提。
-    write_cfg(data, combo)
-
-    env = dict(os.environ)
-    env["AUTO7Z_DATA_ROOT"] = str(data)
-
+    # 本例用单个文件提供已知总量；AppendVolumeSwitch 还要求分卷规格有效，
+    # 且总量超过卷大小，并非所有非零卷设置都会产出多卷。
     kill_products()
     t0 = time.time()
     if combo.entry == "cli":
@@ -534,7 +538,7 @@ def run_combo(exe, gui, root, combo, result, keep):
         except subprocess.TimeoutExpired:
             code, out = None, "(命令行超时)"
     else:
-        code, out = via_shellmenu(gui, str(src), "-z", env, timeout=COMBO_TIMEOUT)
+        code, out = via_shellmenu(gui, str(src), "-z", env, COMBO_TIMEOUT, guard)
     elapsed = time.time() - t0
     kill_products()
 
@@ -609,13 +613,7 @@ def run_combo(exe, gui, root, combo, result, keep):
 
     # 故障注入：故意制造异常现场，看产品是否崩、是否如实报错。
     if combo.duration == "long" or combo.entry == "cli":
-        problems.extend(scenario_faults(exe, gui, root, combo))
-
-    if not keep:
-        try:
-            safe_rmtree(root / "work")
-        except UnsafeDeleteError:
-            pass
+        problems.extend(scenario_faults(exe, gui, root, combo, guard))
 
     return (not problems), problems, elapsed
 
@@ -633,12 +631,12 @@ def build_all_combos(durations):
 
 
 def stratified_sample(combos, rng, target):
-    """分层抽样：每条轴的每个取值先至少出现一次，再随机补齐。"""
+    """分层抽样：在目标数量允许时优先覆盖各轴取值，再随机补齐。"""
     picked = []
     seen = {k: set() for k in ("entry", "runtime", "level", "volume", "format", "duration")}
     keys = ("entry", "runtime", "level", "volume", "format", "duration")
 
-    # 第一轮：每种轴值组合尽量都露一面。
+    # 第一轮：优先选择能覆盖新轴值的组合，达到目标数量即停止。
     for c in combos:
         d = c.as_dict()
         fresh = [k for k in keys if d[k] not in seen[k]]
@@ -667,6 +665,7 @@ def find_exe(config):
 
 
 def main():
+    diagnostics.failures = 0
     ap = argparse.ArgumentParser(description="细粒度全组合矩阵测试")
     ap.add_argument("--config", default="Debug", help="Debug / Release")
     ap.add_argument("--all", action="store_true", help="跑满全组合")
@@ -680,7 +679,7 @@ def main():
 
     exe, gui = find_exe(a.config)
     if not exe:
-        print("!! 找不到 Auto7z.exe / Auto7zGUI.exe，请先构建", file=sys.stderr)
+        diagnostics.error("!! 找不到 Auto7z.exe / Auto7zGUI.exe，请先构建")
         return 2
     exe, gui = str(exe), str(gui)
 
@@ -693,60 +692,78 @@ def main():
     if not a.all and len(combos) > a.target:
         combos = stratified_sample(combos, rng, a.target)
 
-    print("=" * 78)
-    print("细粒度全组合矩阵测试")
-    print("被测: %s" % exe)
-    print("组合数: %d%s" % (len(combos), "（全组合）" if a.all else "（分层抽样）"))
-    print("=" * 78)
+    diagnostics.out("=" * 78)
+    diagnostics.out("细粒度全组合矩阵测试")
+    diagnostics.out("被测: %s" % exe)
+    diagnostics.out("组合数: %d%s" % (len(combos), "（全组合）" if a.all else "（分层抽样）"))
+    diagnostics.out("=" * 78)
 
-    tmp = SafeTemp("combo")
-    base = tmp.ensure()
-    guard = ConfigGuard(exe)
     try:
-        guard.snapshot()
-    except Exception as e:
-        log("配置快照失败（数据根已隔离，继续）: %s" % e)
+        guard = ConfigGuard(exe)
+        if guard.data_root != DATA_ROOT or DATA_ROOT.name != "combo":
+            raise ConfigGuardError("套件配置根不匹配")
+        state = guard.snapshot(strict=True)
+        guard.verify_snapshot(state)
+    except Exception as exc:
+        diagnostics.error("配置准备失败:", type(exc).__name__)
+        return 2
 
     rows = []
     failures = []
+    teardown_errors = 0
+    primary = None
     try:
+        tmp = SafeTemp("combo_" + os.urandom(8).hex())
+        guard.check_target(tmp.path)
+        base = guard.bind_work(tmp.ensure())
         for i, c in enumerate(combos, 1):
             root = base / ("c%03d" % i)
-            root.mkdir(parents=True, exist_ok=True)
-            t0 = time.time()
-            ok, problems, elapsed = run_combo(
-                exe, gui, root, c, None, a.keep and i <= 3)
+            root.mkdir()
+            ok, problems, elapsed = run_combo(exe, gui, root, c, guard)
+            if not (a.keep and i <= 3):
+                try:
+                    guard.require_idle()
+                    guard.check_work(base)
+                    guard.cleanup_checked(root / "work", safe_rmtree)
+                except Exception as exc:
+                    teardown_errors += 1
+                    diagnostics.error("组合目录收尾失败:", type(exc).__name__)
             rows.append(dict(c.as_dict(), ok=ok, problems=problems,
                              elapsed=round(elapsed, 1)))
             mark = "通过" if ok else "失败"
-            print("  [%3d/%3d] %-46s %s  %5.1fs%s"
-                  % (i, len(combos), c.name, mark, elapsed,
-                     "" if ok else "  <- " + "; ".join(problems)), flush=True)
+            diagnostics.out("  [%3d/%3d] %-46s %s  %5.1fs%s"
+                            % (i, len(combos), c.name, mark, elapsed,
+                               "" if ok else "  <- " + "; ".join(problems)))
             if not ok:
                 failures.append(c.name)
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
         try:
-            guard.restore()
-        except Exception:
-            pass
-        kill_products()
-        if a.keep:
-            log("保留临时目录: %s" % base)
-        else:
+            guard.restore(state, strict=True)
+        except Exception as exc:
+            teardown_errors += 1
+            diagnostics.error("配置还原失败:", type(exc).__name__, primary=primary)
+        finally:
             try:
-                safe_rmtree(base)
-            except UnsafeDeleteError as e:
-                log("清理被拒绝: %s" % e)
+                kept = guard.finish_work(a.keep, safe_rmtree)
+            except Exception as exc:
+                teardown_errors += 1
+                diagnostics.error("临时目录收尾失败:", type(exc).__name__, primary=primary)
+            else:
+                if kept is not None:
+                    diagnostics.out("保留临时目录: %s" % kept)
 
     if a.report:
         Path(a.report).write_text(
             json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
         log("逐项结果已写入 %s" % a.report)
 
-    print()
-    print("=" * 78)
-    print("组合矩阵汇总: %d 个组合，通过 %d，失败 %d"
-          % (len(rows), len(rows) - len(failures), len(failures)))
+    diagnostics.out()
+    diagnostics.out("=" * 78)
+    diagnostics.out("组合矩阵汇总: %d 个组合，通过 %d，失败 %d"
+                    % (len(rows), len(rows) - len(failures), len(failures)))
     # 按轴统计，便于看出「是哪条轴在漏」
     for axis in ("entry", "runtime", "level", "format", "duration"):
         stat = {}
@@ -756,12 +773,15 @@ def main():
             stat[k][1] += 1
             if r["ok"]:
                 stat[k][0] += 1
-        print("  %-9s %s" % (axis, "  ".join(
-            "%s=%d/%d" % (k, v[0], v[1]) for k, v in sorted(stat.items()))))
-    print("=" * 78)
+        diagnostics.out("  %-9s %s" % (axis, "  ".join(
+                      "%s=%d/%d" % (k, v[0], v[1]) for k, v in sorted(stat.items()))))
+    diagnostics.out("=" * 78)
     for name in failures:
-        print("  - 失败组合: %s" % name)
-    return 1 if failures else 0
+        diagnostics.out("  - 失败组合: %s" % name)
+    diagnostics.out("收尾失败: %d" % teardown_errors)
+    if diagnostics.failures:
+        diagnostics.out("诊断失败: %d" % diagnostics.failures)
+    return 1 if failures or teardown_errors or diagnostics.failures else 0
 
 
 if __name__ == "__main__":

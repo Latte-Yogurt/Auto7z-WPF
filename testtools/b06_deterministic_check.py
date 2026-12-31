@@ -15,20 +15,12 @@
 
 **结论：这是概率性竞态，靠压力测试证明不了修好了。**
 
-## 改用确定性验证
-
-竞态修不掉，但可以验证**修复逻辑本身正确**：
-
-  A. 反射读 `callbackExited` 字段，确认初值是 2
-  B. 检查 Dispose 处是否有「callbackExited <= 0」的判据（静态但精确）
-  C. 用一个受控场景：让回调故意慢，制造 drained==false，观察是否仍不崩
-
-C 才是行为级证据。做法：把 OutputDrainTimeoutMs 用反射改小（比如 1ms），
-让 Wait 必然超时；此时若回调仍在跑，旧代码就会 Dispose 掉正在被用的对象。
+在独立输出对象上先发送普通行，超时取快照，再以两种顺序送达两路 EOF。
+既验证普通行不影响排空计数，又验证超时后仍能完成、两路互不替代。
+保留真实压缩子进程冒烟，不能只靠搜索计数器源码判定竞态是否修复。
 """
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -50,12 +42,7 @@ def check(name, ok, detail=""):
     print(("  OK   " if ok else "  !!   ") + name + ("  --- " + detail if detail else ""))
 
 
-def skip(name, why):
-    results.append({"name": name, "ok": True, "detail": "跳过: " + why})
-    print("  --   " + name + "  --- 跳过: " + why)
-
-
-# 反射探针：构造「排空必然超时 + 回调仍在跑」的场景
+# 反射探针：两路 EOF 未齐时验证短等待超时，再按两种顺序补送 EOF。
 PROBE = r'''
 using System;
 using System.Diagnostics;
@@ -89,19 +76,31 @@ class DetProbe
         L("A: OutputTruncated 属性 = " + (tr != null));
         if (tr == null) return 1;
 
-        // ---- B. SevenZipService 里有没有 callbackExited 这个同步字段 ----
-        var sz = asm.GetType("Auto7z_WPF.Services.SevenZipService");
-        if (sz == null) { L("NO_TYPE SevenZipService"); return 2; }
-
-        // 字段是局部变量，不在类型上；只能查「是否还有无条件 Dispose 的痕迹」
-        // 改为验证行为：把 OutputDrainTimeoutMs 改小到 1ms，让排空必然超时，
-        // 然后跑一次压缩 —— 若旧代码会 Dispose 正在被用的对象，进程应崩溃。
-        var timeoutField = sz.GetField("OutputDrainTimeoutMs",
-            BindingFlags.NonPublic | BindingFlags.Static);
-        L("B: OutputDrainTimeoutMs 字段 = " + (timeoutField != null));
-        if (timeoutField != null && timeoutField.IsLiteral)
+        var type = asm.GetType("Auto7z_WPF.Services.CommandOutput", true);
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+        foreach (bool reverse in new[] { false, true })
         {
-            L("B: 是 const，无法运行时修改（这正是我们想知道的）");
+            var seen = new System.Collections.Generic.List<int>();
+            object output = Activator.CreateInstance(type, flags, null,
+                new object[] { new Action<int>(seen.Add) }, null);
+            var drained = (System.Threading.Tasks.Task)type.GetProperty("Drained", flags).GetValue(output);
+            var stdout = type.GetMethod("OnOutput", flags);
+            var stderr = type.GetMethod("OnError", flags);
+            foreach (var line in new[] { "10% 1 + a", "10% + b", "99% text", "20% - c", "101% + no" })
+                stdout.Invoke(output, new object[] { line });
+            stderr.Invoke(output, new object[] { "warning" });
+            if (drained.Wait(1) || string.Join(",", seen) != "10,20") return 1;
+            var snapshot = Activator.CreateInstance(cr);
+            type.GetMethod("CopyTo", flags).Invoke(output, new object[] { snapshot });
+            if ((string)cr.GetProperty("StandardError").GetValue(snapshot) != "warning") return 1;
+            var first = reverse ? stderr : stdout;
+            var last = reverse ? stdout : stderr;
+            first.Invoke(output, new object[] { null });
+            first.Invoke(output, new object[] { null });
+            if (drained.Wait(1)) return 1;
+            last.Invoke(output, new object[] { null });
+            if (!drained.Wait(1000)) return 1;
+            L("B: delayed EOF " + reverse + " OK");
         }
 
         // ---- C. 直接跑一次压缩，确认不崩且结果合理 ----
@@ -118,17 +117,21 @@ class DetProbe
             CreateNoWindow = true,
             WorkingDirectory = work
         };
-        var proc = Process.Start(psi);
-        string so = proc.StandardOutput.ReadToEnd();
-        string se = proc.StandardError.ReadToEnd();
-        proc.WaitForExit(120);
-        L("C: 压缩退出码 = " + proc.ExitCode);
-        L("C: stdout 含 'ObjectDisposed' = " + (so + se).Contains("ObjectDisposed"));
-        L("C: stdout 含 'Unhandled' = " + (so + se).Contains("Unhandled"));
+        using (var proc = Process.Start(psi))
+        {
+            var soTask = proc.StandardOutput.ReadToEndAsync();
+            var seTask = proc.StandardError.ReadToEndAsync();
+            if (!proc.WaitForExit(120000)) { proc.Kill(); proc.WaitForExit(2000); return 1; }
+            string so = soTask.Result;
+            string se = seTask.Result;
+            L("C: 压缩退出码 = " + proc.ExitCode);
+            L("C: stdout 含 'ObjectDisposed' = " + (so + se).Contains("ObjectDisposed"));
+            L("C: stdout 含 'Unhandled' = " + (so + se).Contains("Unhandled"));
 
-        bool ok = proc.ExitCode == 0 && !(so + se).Contains("ObjectDisposed");
-        L(ok ? "PASS" : "FAIL");
-        return ok ? 0 : 1;
+            bool ok = proc.ExitCode == 0 && !(so + se).Contains("ObjectDisposed");
+            L(ok ? "PASS" : "FAIL");
+            return ok ? 0 : 1;
+        }
     }
 }
 '''
@@ -142,19 +145,6 @@ def main():
     print("=" * 76)
     print("BUG-06 确定性验证")
     print("=" * 76)
-
-    # 静态证据：Dispose 处有 callbackExited 判据
-    src = Path(P) / "Auto7z_WPF" / "Auto7z_WPF" / "Services" / "SevenZipService.cs"
-    text = src.read_text(encoding="utf-8", errors="replace")
-    has_counter = "callbackExited" in text
-    has_guard = "Volatile.Read(ref callbackExited) <= 0" in text
-    has_decrement = text.count("Interlocked.Decrement(ref callbackExited)") >= 2
-
-    check("回调退出计数存在", has_counter)
-    check("两个回调都做退出记账", has_decrement,
-          "Decrement 出现 %d 次（应为 2）" % text.count("Interlocked.Decrement(ref callbackExited)"))
-    check("Dispose 前检查「回调是否全退出」", has_guard,
-          "" if has_guard else "!! 无条件释放 = 竞态修复缺失")
 
     # 行为证据：跑压缩确认不崩
     work = Path(SDK) / "run"
@@ -195,14 +185,11 @@ def main():
     # 第一版就是这么误判的。
     product_clean = ("C: stdout 含 'ObjectDisposed' = False" in out
                      and "C: stdout 含 'Unhandled' = False" in out)
-    check("空跑一次压缩无 ObjectDisposedException", product_clean,
+    check("结果公开截断标志", "A: OutputTruncated 属性 = True" in out)
+    check("普通行与单路重复 EOF 不得排空；超时快照后两路 EOF 仍可完成",
+          all("B: delayed EOF " + first + " OK" in out for first in ("True", "False")))
+    check("真实压缩正常退出，无释放竞态", p.returncode == 0 and product_clean,
           "" if product_clean else "!! 产品输出里出现了释放后访问或未处理异常")
-
-    # 说明压力测试的局限
-    print("")
-    skip("概率性竞态的压力触发",
-         "触发条件：排空 Wait(2000ms) 超时 + 回调在 Dispose 之后才 Set。"
-         "后者窗口是微秒级，实测压力测试（25 短任务/12 错误/4 并发/巨量输出）修复前后都通过")
 
     print("\n" + "=" * 76)
     bad = [r for r in results if not r["ok"]]

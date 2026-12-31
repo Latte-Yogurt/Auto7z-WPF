@@ -23,14 +23,14 @@ r"""外壳扩展的长路径支持（BUG-05）。
 
 ## 修复
 
-全部改成 `std::wstring` + 「先试 MAX_PATH，不够就翻倍重试」。
-`MAX_PATH` 只剩初始容量提示，不再作为上限。
+按调用点检查扩容重试、先问长度再分配，或直接重试目标容量。
+`MAX_PATH` 是起始值；各 API 的实用上限并不相同。
 
 ## 本检查器验证什么
 
 **A. 静态结构审计**（这是主要部分）：
    确认没有任何 `wchar_t xxx[MAX_PATH]` 形式的固定缓冲残留，
-   且每个曾经用固定缓冲的 API 调用点都在动态重试结构里。
+   且关键调用点有独立的容量来源、重试或接收判据。
 
 **B. 编译与加载**：
    组件必须能编出来，且导出符号齐全 —— 结构改动不能把 ABI 弄坏。
@@ -60,6 +60,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
 from safe_ops import safe_rmtree
+from govern_regressions import native_capacity_checks, path_probe_ok
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 SHELL_SRC = os.path.join(P, "Auto7zShell", "src", "ShellExtension.cpp")
@@ -165,8 +166,8 @@ def main():
           "可疑: %s" % "; ".join(bad_allocs) if bad_allocs else
           "%d 处分配均由变量/长度推导" % len(vector_allocs))
 
-    # ================= B. 每个关键 API 都在动态重试结构里 =================
-    print("\n【B】关键路径 API 都改用了动态缓冲 + 扩容重试")
+    # ================= B. 动态容量来源及边界 =================
+    print("\n【B】关键路径 API 的容量策略（静态 + 合成边界）")
 
     api_expectations = [
         ("GetModuleFileNameW", "组件自身路径"),
@@ -175,18 +176,18 @@ def main():
         ("SHGetPathFromIDListW", "Shell IDList 转路径"),
     ]
     for api, purpose in api_expectations:
-        # 该 API 的调用点附近必须有容量翻倍逻辑。
-        ok = api in code
-        check("B %s 已改为动态（%s）" % (api, purpose), ok, "存在" if ok else "找不到调用")
+        # 名称存在只证明调用线索；容量证据单独在 B6 检查。
+        ok = re.search(r"\b" + api + r"\s*\(", code) is not None
+        check("B %s 调用点（%s）" % (api, purpose), ok, "存在" if ok else "找不到调用")
 
     local_app_data_api = "SHGetKnownFolderPath" if "SHGetKnownFolderPath" in code else "SHGetFolderPathW"
     check("B 本地应用数据目录使用系统文件夹 API", local_app_data_api in code,
           local_app_data_api if local_app_data_api in code else "找不到已知文件夹 API")
 
-    # 扩容逻辑的存在性：容量翻倍是本次修复的统一手法。
-    doublings = len(re.findall(r"capacity\s*\*=\s*2", code))
-    check("B6 容量翻倍重试逻辑至少出现在 5 处（每次替换一个固定缓冲）",
-          doublings >= 5, "出现 %d 次" % doublings)
+    # 不统计无关的翻倍语句。五个调用点必须逐项满足契约，另验 CIDA 的容量算术。
+    for site, ok in native_capacity_checks(code):
+        check("B6 " + site, ok, "未证明实机超长 PIDL 或 2080 字符路径可用")
+    print("     · 卷根循环的 2080 是槽数，且要求 length + 1 < capacity；不是 2080 字符能力证明。")
 
     # GetModuleFileNameW 的两个返回值语义必须分开判 —— 这是最容易写错的一点。
     check("B7 GetModuleFileNameW 返回长度 == 容量时按「可能截断」重试，而不是当成刚好装满",
@@ -290,10 +291,10 @@ def main():
                 out = (r.stdout or "") + (r.stderr or "")
                 for line in out.strip().splitlines():
                     print("     " + line)
-                check("E1 长路径下仍能加载组件", "LOADED" in out,
+                check("E1 长路径下仍能加载组件", "LOADED" in (r.stdout or "").splitlines(),
                       "路径长度=%d" % path_len)
                 check("E2 长路径下能取到自身模块路径且未被截断",
-                      "PATH_OK" in out, "见上方输出")
+                      path_probe_ok(r.returncode, r.stdout or "", str(staged)), "见上方输出")
         except OSError as ex:
             skip("E 组", "无法创建深目录: %s" % ex)
 

@@ -58,7 +58,7 @@ INTERFACE_MEMBERS = {
     "Initialize", "QueryContextMenu", "InvokeCommand", "GetCommandString",
     "DllMain", "DllGetClassObject", "DllCanUnloadNow",
     "DllRegisterServer", "DllUnregisterServer", "DllSetMainExePath",
-    "DllRemoveMainExePath", "DllSetLanguage",
+    "DllRemoveMainExePath", "DllSetLanguage", "DllInstall",
     "Main", "wmain",
     # WPF 由 XAML 触发的回调
     "InitializeComponent", "OnKeyDown", "OnExit", "OnStartup",

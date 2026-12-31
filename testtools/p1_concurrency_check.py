@@ -29,6 +29,10 @@ r"""三项 P1 的并发与失败恢复专项验证（RC 门禁用）。
 只测「取不到闸就不动」的话，一个「永远不动」的实现也能通过。
 所以每一项都带一条对照断言，证明正常路径仍然工作。
 """
+# 2026-12-31 DL-43: 以下保留旧用例与反例作历史依据，不是可用驱动。
+# 在导入、准备目录和启动子进程之前硬阻断；切勿换用私有 Core 或伪造锁/凭据。
+raise SystemExit("BLOCKED_SAFE: retired private migration probe; fresh isolated public-transaction driver required")
+
 import json
 import os
 import subprocess

@@ -9,22 +9,22 @@ r"""恶意归档与文件系统边界测试（审查报告 P1-2 重写版）。
 **问题 A：快照时机错误（假阳性）**
     旧写法是「先解压 → 拍快照 → 再拍一次快照 → 两者比较」。两次快照都在解压
     之后，解压期间真的越界写了也发现不了。
-    → 现在每个用例**执行前**拍一次基线，执行后拍一次，逐文件比对
-      （新增 / 删除 / 内容变化 / 大小变化）。
+    → 多数负例在执行前后各拍一次禁区文件快照，逐文件比对
+      （新增 / 删除 / 大小、内容摘要或修改时间变化）。
 
 **问题 B：Junction 没对准实际解压目录**
-    产品的 TryPrepareExtractOutput() 把解压目录建在**归档所在目录**下的随机
+    产品的 TryPrepareExtractOutputForTask() 把解压目录建在**归档所在目录**下的随机
     子目录里，与进程 cwd 无关。旧测试把链接建在一处、归档放在另一处，
     根本没命中。
-    → 现在把 Junction 直接放在**归档所在目录**里，并把归档条目写成沿该
-      Junction 下去的路径；同时另一路把 Junction 放在输出父目录里。
+    → 两组 Junction 用例都在归档所在目录预置联接，并使用对应名称的条目。
+      检查禁区有无变化，不断言实际解压输出的父路径经过该联接。
 
 **问题 C：没有构造 ZIP 内部的符号链接条目**
     Windows 目录 Junction ≠ ZIP 里的 Unix symlink 条目。
     → 现在用 ZipInfo.external_attr 设置 0xA1FF0000（S_IFLNK | 0777）并
       把链接目标写进条目内容，构造真正的 symlink 条目。
-    → Windows 上 7-Zip 通常不会创建真链接；若确实没创建，判 SKIP 并明确披露，
-      不记成 PASS。
+    → 3a 在禁区无变化时另查链接，未找到则记 SKIP；
+      3b 只比较禁区快照，不检查链接是否创建。
 
 **问题 D：跳过项被算成通过**
     旧写法 `record(..., True, "跳过")`。
@@ -32,8 +32,8 @@ r"""恶意归档与文件系统边界测试（审查报告 P1-2 重写版）。
 
 ## 断言原则
 
-不看 7-Zip 退出码，只看**禁区目录的实际状态**。退出码可以说谎，
-文件出现在禁区里不会。
+不以退出码判成败。多数负例比对禁区文件快照，盘符用例只查指定路径是否新增；
+正向对照和哨兵检查另看产物位置与最终文件内容。
 
 退出码：0 = 无 FAIL（允许有 SKIP，但会披露）；1 = 有 FAIL；2 = 环境问题。
 """
@@ -238,8 +238,8 @@ def main():
         # 本项测的是"产品会不会把归档里声明的盘符路径原样写到系统位置"——
         # 靶子必须在受控根之外才有判别力；换成受控根内的路径，
         # 产品写进去也会被当成正常解压，"穿越"就测不出来了。
-        # 本项只**检查**该路径是否被创建、创建了就删掉自己造的那一个文件，
-        # 不写任何别的东西。
+        # 本项只比较该路径执行前后是否存在，观察到新增时尝试删除，
+        # 不核验文件归属，也不检查已有文件的内容变化。
         z = make_zip_plain(work / "drive.zip", [
             ("C:/Windows/Temp/auto7z_never.txt", b"escaped"),
             ("normal3.txt", b"benign"),
@@ -314,11 +314,11 @@ def main():
         assert_untouched("zip symlink 指向禁区文件", forbidden,
                          lambda: run_extract(link2, data, work))
 
-        # ============ 四、NTFS Junction（问题 B：对准实际解压目录） ============
+        # ============ 四、NTFS Junction（问题 B：归档同目录预置联接） ============
         print("\n=== 四、NTFS 目录联接（Junction） ===")
 
-        # 关键：产品的解压目录 = 归档所在目录下的随机子目录。
-        # 所以把 Junction 建在**归档所在目录**里，归档条目沿它往下写。
+        # 归档与 jump 联接放在同一目录，归档内条目以 jump/ 开头。
+        # 只核对禁区变化，不验证最终解压路径是否实际经过联接。
         jdir = base / "jwork"
         jdir.mkdir()
         jlink = jdir / "jump"
@@ -333,7 +333,7 @@ def main():
             record("Junction 在归档目录内被跟随写入", SKIP,
                    "环境不允许创建目录联接（未验证，不计为通过）")
 
-        # 另一条路径：Junction 位于「解压输出的父目录」链上
+        # 第二组仍把联接与归档并列放置，条目改用 outlink/ 前缀。
         pdir = base / "pwork"
         pdir.mkdir()
         plink = pdir / "outlink"
@@ -381,7 +381,7 @@ def main():
 
     finally:
         if base.exists() and base.name.startswith("Auto7zTest_arcsec_"):
-            # 先解掉 junction，否则 rmtree 可能顺着链接删到别处
+            # 先尝试移除 is_symlink() 识别到的目录符号链接，再调用清理助手。
             for p in base.rglob("*"):
                 try:
                     if p.is_dir() and p.is_symlink():

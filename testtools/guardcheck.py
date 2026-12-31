@@ -16,7 +16,7 @@
     python guardcheck.py
     python guardcheck.py "<testtools 目录>"
 
-退出码：0 = 防护完好；1 = 有防护被削弱。
+退出码：0 = 所执行检查通过；1 = 检查失败；2 = 未找到 safe_ops.py。
 """
 import importlib
 import os
@@ -32,7 +32,7 @@ if len(sys.argv) > 1:
 else:
     TT = Path(__file__).resolve().parent
 
-# safe_ops 里必须存在的关键代码形态（缺了就说明规则被削弱）
+# 在 safe_ops.py 全文检查约定字面；缺失时需复核，不直接证明规则已被削弱。
 REQUIRED_LITERALS = [
     ("拒绝删除源码目录", "源码类文件"),
     ("必须含标记串", "marker"),

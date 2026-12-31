@@ -298,9 +298,8 @@ def main():
     if mover.is_file():
         text = mover.read_text(encoding="utf-8", errors="replace")
         body = "\n".join(l for l in text.splitlines() if not l.strip().startswith("//"))
-        check("E1 MoveDataDirectory 使用了 MigrationDirectoryLock",
-              "MigrationDirectoryLock.AcquireOrCreate" in body
-              or "MigrationDirectoryLock.TryAcquire" in body)
+        check("E1 有源正向事务使用目标发布锁",
+              "MigrationDirectoryLock.AcquireForPublish(targetDirectory, true, out _)" in body)
 
         # **只锁目标目录，且必须在复制之前。**
         #
@@ -319,43 +318,40 @@ def main():
         # 只审查正向搬迁函数；失败后的反向复制持有另一目标锁。
         move_body = body[body.index("public static bool MoveDataDirectory("):]
         move_body = move_body[:move_body.index("private static bool ValidateMigrationPaths(")]
-        lock_count = move_body.count("MigrationDirectoryLock.AcquireOrCreate") \
-            + move_body.count("MigrationDirectoryLock.TryAcquire")
-        check("E2 只锁定目标目录（锁源目录会造成删除自锁）",
-              lock_count == 1, "出现次数=%d" % lock_count)
-
-        # 锁必须出现在复制之前。
-        #
-        # 用 AcquireOrCreate 作锚点：目标不存在时它同时也是「创建」，
-        # 早先那种「TryAcquire 拿不到锁就照样 CreateDirectory + 复制」的形态
-        # 已经被 BUG-05 的修复取代了。
-        lock_pos = body.find("MigrationDirectoryLock.AcquireOrCreate")
-        if lock_pos < 0:
-            lock_pos = body.find("MigrationDirectoryLock.TryAcquire")
-        copy_pos = body.find("CopyThenDeleteSource(")
-        check("E3 锁定发生在复制之前", 0 <= lock_pos < copy_pos,
+        forward = move_body.partition("using (MigrationGate.SuspendWrites())")[2]
+        lock_call = "MigrationDirectoryLock.AcquireForPublish(targetDirectory, true, out _)"
+        lock_count = forward.count("MigrationDirectoryLock.Acquire") + forward.count("MigrationDirectoryLock.TryAcquire")
+        check("E2 正向持闸时只锁目标目录（锁源目录会造成删除自锁）",
+              lock_count == 1 and lock_call in forward, "出现次数=%d" % lock_count)
+        copy_pos = forward.find("CopyThenDeleteSourceCore(sourceDirectory, targetDirectory, journal, dirLock);")
+        lock_pos = forward.find(lock_call)
+        check("E3 锁定发生在传入清单及发布锁复制之前", 0 <= lock_pos < copy_pos,
               "锁位置=%d，复制位置=%d" % (lock_pos, copy_pos))
+        refuse = ''.join(forward.split())
+        check("E4 无锁或发现待恢复事务时拒绝搬迁",
+              "if(dirLock==null||HasPendingRecovery(sourceDirectory)||HasPendingRecovery(targetDirectory))returnfalse;"
+              "CopyThenDeleteSourceCore(" in refuse)
 
-        check("E4 拿不到锁时放弃搬迁（失败路径存在）",
-              "targetLockError != null" in body)
-
-        # 删源前的最后一道复查 + 不递归删除。
-        check("E5 删除源目录前最后一刻复查它不是重解析点",
-              "ExistsAsReparsePoint(sourceDirectory)" in body)
+        # RequireCopiedDirectory 同时核对两侧清单与目录身份；身份读取拒绝链接。
+        check("E5 删除空源前要求两侧目录仍与清单相符且身份核验拒绝重解析点",
+              "RequireCopiedDirectory(sourceDirectory,targetDirectory,journal);Directory.Delete(sourceDirectory,false);" in refuse
+              and "!TryGetDirectoryIdentity(source, true, out FileIdentity original) || !receipt.Source.SameAs(original)" in body
+              and "!TryGetDirectoryIdentity(target, false, out FileIdentity destination) || !receipt.Target.SameAs(destination)" in body
+              and "if (!SupportsIdentity(path) || HasReparsePointAncestor(path)) return false;" in body)
         check("E6 源目录用不递归删除（recursive:false，避免误删新冒出的内容）",
-              "Directory.Delete(sourceDirectory, false)" in body,
+              "Directory.Delete(sourceDirectory, false)" in forward,
               "找到非递归删除" if "Directory.Delete(sourceDirectory, false)" in body
               else "仍是递归删除")
 
         check("E7 遍历每一层时复查重解析点（第一道防线仍在）",
-              "if (IsReparsePoint(sourceDirectory)) return;" in body)
+              "if (ExistsAsReparsePoint(sourceDirectory)) throw" in body
+              and "if (ExistsAsReparsePoint(targetDirectory)) throw" in body)
 
         # BUG-05：目标不存在时也必须有锁 —— 判据是「先建再锁」，
         # 而不是「先查存在性、拿不到锁就继续」。
-        check("E8 目标用 AcquireOrCreate（建与锁合并，覆盖「目标尚不存在」）",
-              "AcquireOrCreate(targetDirectory" in body,
-              "找到 AcquireOrCreate" if "AcquireOrCreate(targetDirectory" in body
-              else "仍是 TryAcquire 后直接 CreateDirectory")
+        check("E8 缺源分支也必须取得并复核目标锁",
+              "MigrationDirectoryLock.AcquireOrCreate(targetDirectory, out _)" in move_body
+              and "return emptyTarget != null && emptyTarget.VerifyUnchanged(out _);" in move_body)
     else:
         check("E1 DataDirectoryMover.cs 存在", False, str(mover))
 

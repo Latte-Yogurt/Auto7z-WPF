@@ -1,78 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-r"""前端外观冻结：XAML 内容指纹基线。
+r"""前端外观冻结：逐文件比对 XAML 全文 SHA-256，仅把 CRLF 归一成 LF。
 
-## 为什么单独做这一个
+默认只读内置基线和项目 XAML，不需要 TEMP，不改道、不生成报告或基线。
+与 appearancecheck.py 的布局语义检查独立，空白、缩进、属性顺序同样参与冻结。
 
-用户对本轮有一条硬性约束：**不要修改我的前端外观**。
-
-`appearancecheck.py` 已经验了「颜色集中定义」「布局数值未漂移」，
-但那两个都是**语义**层面的检查 —— 它们允许「把 `Width="100"` 改成
-`Width="120"` 之外的等价重排」，也允许调整元素顺序。
-换句话说：它们通过，不等于外观没被动过。
-
-要真正守住「外观不变」，最直接的办法是**记下每个 XAML 的内容指纹**，
-下次比对。指纹一致 ⇒ 一个字节都没改。
-
-## 指纹怎么定义
-
-用 **SHA-256 全文哈希**，不是行数或元素数。理由：
-  · 行数相同而内容不同（改了一个颜色值）→ 行数检查会漏，哈希不会；
-  · 元素数相同而属性值不同 → 同理。
-
-要求「逐字节相同」是刻意的：外观文件一旦允许「等价改写」，
-review 时就得重新判断哪些改写是等价的 —— 那正是要避免的成本。
-
-## 换行符
-
-仓库里的 XAML 有 LF 也有 CRLF。归一化到 LF 再算哈希，
-避免「只是换行符被编辑器改了」被报成外观变更。
-除此之外不做任何归一化 —— 空白、缩进、属性顺序都算外观的一部分。
+如需读取历史补充指纹，显式指定 --temp-baseline DIR。调用者须先独占隔离目录，
+将 TEMP、TMP 设为 AUTO7Z_SAFE_ROOT 下的 DIR，准备好其中已有的
+_reports/uifreeze/uifreeze_baseline.json。只补新文件，不覆盖内置值，不回落源码树。
 """
+import sys
+
+if __name__ == "__main__":
+    # 不要求调用者传 -B；导入项目路径助手时也不写 __pycache__。
+    sys.dont_write_bytecode = True
+
+import argparse
 import hashlib
 import json
 import os
-import sys
+import re
+import stat
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
-P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
-SRC = Path(P) / "Auto7z_WPF" / "Auto7z_WPF"
-# [test_temp] 导入即改道
-# 本脚本在模块级把 %TEMP% 拼进常量。若不先改道，直接运行
-# `python uifreeze_check.py` 会把产物建到 AppData\Local\Temp\ **根层**，
-# 而不是 test_temp 管理的 Auto7z-WPF_Test_temp\ 里面。
-try:
-    import os as _o, sys as _s
-    _d = _o.path.dirname(_o.path.abspath(__file__))
-    if _d not in _s.path:
-        _s.path.insert(0, _d)
-    import test_temp as _t
-    _t.activate_env()
-except Exception:
-    pass
-# [test_temp] 改道结束
-
-SDK = os.path.join(os.environ.get("TEMP", r"C:\Windows\Temp"), "Auto7zTest_data", "uifreeze")
-
-results = []
-
-
-def check(name, ok, detail=""):
-    results.append({"name": name, "ok": ok, "detail": detail})
-    print(("  OK   " if ok else "  !!   ") + name + ("  --- " + detail if detail else ""))
-
-
-def xaml_files():
-    out = []
-    for f in SRC.rglob("*.xaml"):
-        s = str(f)
-        if "\\obj" in s or "\\bin" in s or "\\objgui" in s:
-            continue
-        out.append(f)
-    return sorted(out)
+def xaml_files(src):
+    excluded = {"obj", "objgui", "objwatchdog", "bin"}
+    return sorted(f for f in src.rglob("*.xaml")
+                  if not excluded.intersection(f.relative_to(src).parts[:-1]))
 
 
 def fingerprint(path):
@@ -90,147 +45,115 @@ def fingerprint(path):
 # 回归立刻报「项数变了」）。
 # 固化进代码之后：删掉任何缓存/临时文件都不影响比对，回归项数恒为 2。
 #
-# 值来自 2026-11-25 的实测指纹；这些 XAML 至今没被改过。
+# 2026-12-30 按已提交的 2.6.0 UI 重构（eed6b57）重新冻结 11 份 XAML。
+# 包括标题栏、焦点环、独立取色器及配套三语资源；仅归一化 CRLF。
 BASELINE = {
-    "AboutWindow.xaml":    "8d27499b7eed32136df1e9222dfe1820824a3d816724e7369b3647f8a0157c63",
-    "App.xaml":            "0a5c2260e80cd98ac941434aaba0f3e6eea6dc7d440f22501e90a5a45e419aeb",
-    "MainWindow.xaml":     "1d601ea68c63b907d76ee0d2fc6d28a2920f606feb134b6d4ceb330f35551ce2",
-    "MessageWindow.xaml":  "7d5620a73a777d0900cf49e69cc3d92a99069eed71b4513425e4b41611a95a7e",
-    "PasswordWindow.xaml": "5150b73e8ac5465a70efe9c0aa9c81b40642e76960e2b4a26875f7e2be329de2",
-    "ProcessWindow.xaml":  "21d41cabc5ed6c6ebccd3c3ba1b557d9012305d2ae90df6b7ee0f17189fdb2b7",
-    "UIResource.xaml":     "553558567f0f78f43532a9010cc24b0363ba6e095c6168979342809f86962891",
-    "en-US.xaml":          "d855b708bd5b2d48f96a61b4ef4e0e552a73b85a3ab5602de3005afb6657d9bd",
-    "zh-CN.xaml":          "33721e8ee4b5e50e28b68d302b367e08be365432dd4e1411ac580314a4b5fea4",
-    "zh-TW.xaml":          "8e7603e5ff6d3d10a2a17c5d1a6f2990db425525ca354018fefd92e14785bdb7",
+    "AboutWindow.xaml":      "d4b38f2b0b2c706daaf43f28a94cac64e93a22e4d196bb9a146d6921b38a0214",
+    "App.xaml":              "0a5c2260e80cd98ac941434aaba0f3e6eea6dc7d440f22501e90a5a45e419aeb",
+    "MainWindow.xaml":       "1fed0d65c11ae19e2284905286427330214279021fef4e4f8428915cfa774a6b",
+    "MessageWindow.xaml":    "7555e3e2757a97f0037d7e12a7e627d0d8390b01adad9c62d10bb033fb0d1757",
+    "PasswordWindow.xaml":   "77a836f7be658af4bf91d2d0d9cf4466f4d6f77edf8db6066928dd0225f5d96d",
+    "ProcessWindow.xaml":    "911c613a51d017ccaf3a2d886659122ff42af754043d372039175a64f45337e3",
+    "ThemeColorPicker.xaml": "f10275a4b912ee6f044a331636c3d4af1fefc30d9c615f035c77a5cbfc215ac2",
+    "UIResource.xaml":       "6e967e33d5dd91b33a5c51133f0d062416cc4c99019fa14fbad81a69e52c6e50",
+    "en-US.xaml":            "1b1ad2e1f5c2e4d2aa921fa442ea83a177d228d0815ebf9a9831635e00e14be9",
+    "zh-CN.xaml":            "4d699f4c81d89c1aaa842d12cd1b8162b0c6e3688642c3a3314a95cdee1bd49e",
+    "zh-TW.xaml":            "947e23ef540c078dbb6d03d1e64909cf9a5f0d4dac01e753b87956b5546e0e8d",
 }
 
-# 仍然保留外部 json 的读写能力，但**只作为补充**：
-# 外部文件里有、代码里没有的条目才被采用（便于将来单独追加新 XAML 的基线），
-# 代码里的值优先 —— 这样删掉外部文件不会让比对退化成"首次运行"。
-BASELINE_PATH = Path(__file__).parent / "uifreeze_baseline.json"
+
+def temp_baseline(directory):
+    """只读已准备好的补充文件。隔离和持锁仍由调用方负责。"""
+    root = Path(directory)
+    safe = Path(os.environ.get("AUTO7Z_SAFE_ROOT", ""))
+    if (not root.is_absolute() or not safe.is_absolute() or safe == safe.parent
+            or safe not in root.parents or ".." in root.parts or root.drive.startswith("\\")):
+        raise ValueError("须提供 AUTO7Z_SAFE_ROOT 下独占的本地绝对 TEMP 子目录")
+    for key in ("TEMP", "TMP"):
+        if Path(os.environ.get(key, "")) != root:
+            raise ValueError(f"{key} 必须与 --temp-baseline 指定的受控 TEMP 一致")
+
+    target = root / "_reports" / "uifreeze" / "uifreeze_baseline.json"
+    for part in [*reversed(target.parents), target]:
+        info = part.lstat()
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError(f"受控 TEMP 路径不可含链接或重解析点：{part}")
+        if not (stat.S_ISREG if part == target else stat.S_ISDIR)(info.st_mode):
+            raise ValueError(f"受控 TEMP 路径类型不符：{part}")
+    extra = json.loads(target.read_text(encoding="utf-8"))
+    if not isinstance(extra, dict) or not all(
+            Path(k).name == k and k.endswith('.xaml') and isinstance(v, str)
+            and re.fullmatch(r'[0-9a-f]{64}', v) for k, v in extra.items()):
+        raise ValueError("补充基线必须是 XAML 文件名到 SHA-256 的映射")
+    return extra
 
 
-# 基线本该写在哪：**受控临时目录**，不是源码树。
-#
-# 原先 `save_baseline()` 直接写 `Path(__file__).parent / "uifreeze_baseline.json"`，
-# 也就是 `testtools\` 里面 —— 每跑一次就在源码树里多一个 .json，
-# 既不属于源码也没人清理，还让「本次改动了哪些文件」的核对多出假差异。
-#
-# 现在的顺序：
-#   1. 源码树里已有基线（历史遗留 / 人工放的）→ 读它，兼容旧习惯；
-#   2. 否则读受控临时目录里的那份；
-#   3. 都没有 → 记到受控临时目录。
-# 这样既不破坏已有的基线，也不再往源码树里写新文件。
-def _baseline_candidates():
-    out = [BASELINE_PATH]
-    try:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import test_temp
-        out.append(test_temp.report_path("uifreeze_baseline.json", sub="uifreeze"))
-    except Exception:
-        pass
-    return out
-
-
-def _writable_baseline_path():
-    """返回应当写入的基线路径：优先受控临时目录，退而求其次才是源码树。"""
-    try:
-        import test_temp
-        return test_temp.report_path("uifreeze_baseline.json", sub="uifreeze")
-    except Exception:
-        return BASELINE_PATH
-
-
-def load_baseline():
-    """返回基线字典。
-
-    **代码里固化的 BASELINE 是权威值**，外部 json 只用来补它没有的条目。
-    这样即使外部文件被清理删掉，比对也不会退化成"首次运行"——
-    回归项数恒为 2，不会因为清了缓存就报「项数变了」。
-    """
-    merged = dict(BASELINE)
-    for cand in _baseline_candidates():
-        if Path(cand).is_file():
-            try:
-                extra = json.loads(Path(cand).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(extra, dict):
-                # 只补空缺，不覆盖代码里的权威值
-                for k, v in extra.items():
-                    if merged.get(k) is None:
-                        merged[k] = v
-    # 全都拿不到才返回 None（正常不会发生，因为代码里已有值）
-    if not any(v for v in merged.values()):
-        return None
-    return merged
-
-
-def save_baseline(data):
-    target = _writable_baseline_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8")
-
-
-def main():
-    os.makedirs(SDK, exist_ok=True)
-
+def check_static(src, baseline):
+    """只读比对，不读环境变量；两项分别核对内容与文件集合。"""
     print("=" * 76)
     print("前端外观冻结（XAML 内容指纹）")
     print("=" * 76)
-
-    files = xaml_files()
+    files = xaml_files(src)
     actual = {}
+    duplicates = []
     for f in files:
-        actual[f.name] = fingerprint(f)
+        if f.name in actual:
+            duplicates.append(f.relative_to(src).as_posix())
+        else:
+            actual[f.name] = fingerprint(f)
 
     print("\n当前 %d 个 XAML：" % len(files))
     for name in sorted(actual):
         print("    %-24s %s" % (name, actual[name][:16]))
 
-    baseline = load_baseline()
+    changed = [n for n in actual if n in baseline and actual[n] != baseline[n]]
+    added = [n for n in actual if n not in baseline] + duplicates
+    removed = [n for n in baseline if n not in actual]
+    print("\n【与基线比对】")
+    for n in changed:
+        print("    !! 已变更 %-24s %s -> %s" % (n, baseline[n][:12], actual[n][:12]))
+    for n in added:
+        print("    +  新增   %s" % n)
+    for n in removed:
+        print("    -  删除   %s" % n)
+    if not (changed or added or removed):
+        print(f"    {len(actual)} 个 XAML 归一化换行后全部与基线一致")
 
-    if baseline is None:
-        # 首次运行：把当前状态记为基线
-        save_baseline(actual)
-        print("\n【首次运行】已把当前状态记为基线 -> %s" % _writable_baseline_path())
-        check("UIFREEZE-1 已建立 XAML 内容基线", True,
-              "%d 个文件" % len(actual))
-        print("\n注意：基线是「此刻」的状态。若要断言「本轮没改外观」，")
-        print("      必须在改动**之前**就存在基线 —— 首次运行只能记录，不能证明。")
-    else:
-        changed = [n for n in actual if n in baseline and actual[n] != baseline[n]]
-        added = [n for n in actual if n not in baseline]
-        removed = [n for n in baseline if n not in actual]
-
-        print("\n【与基线比对】")
-        if changed:
-            for n in changed:
-                print("    !! 已变更 %-24s %s -> %s"
-                      % (n, baseline[n][:12], actual[n][:12]))
-        if added:
-            for n in added:
-                print("    +  新增   %s" % n)
-        if removed:
-            for n in removed:
-                print("    -  删除   %s" % n)
-        if not (changed or added or removed):
-            print("    10 个 XAML 全部与基线逐字节一致")
-
-        check("UIFREEZE-1 XAML 内容未被修改",
-              len(changed) == 0,
-              "变更 %d 个：%s" % (len(changed), changed) if changed else "0 个变更")
-        check("UIFREEZE-2 XAML 文件集合未变",
-              len(added) == 0 and len(removed) == 0,
-              "新增 %s 删除 %s" % (added, removed) if (added or removed) else "无增删")
-
+    results = [
+        ("UIFREEZE-1 XAML 内容未被修改", not changed,
+         "变更 %d 个：%s" % (len(changed), changed) if changed else "0 个变更"),
+        ("UIFREEZE-2 XAML 文件集合未变", not added and not removed,
+         "新增 %s 删除 %s" % (added, removed) if (added or removed) else "无增删"),
+    ]
+    for name, ok, detail in results:
+        print(("  OK   " if ok else "  !!   ") + name + "  --- " + detail)
     print("\n" + "=" * 76)
-    bad = [r for r in results if not r["ok"]]
-    print("共 %d 项，通过 %d，失败 %d" % (len(results), len(results) - len(bad), len(bad)))
-    print("FAIL" if bad else "PASS")
-    return 1 if bad else 0
+    passed = sum(ok for _, ok, _ in results)
+    print("共 %d 项，通过 %d，失败 %d" % (len(results), passed, len(results) - passed))
+    print("PASS" if passed == len(results) else "FAIL")
+    return 0 if passed == len(results) else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="只读检查 XAML 内容指纹与文件集合", allow_abbrev=False)
+    parser.add_argument("project", nargs="?", type=Path, help="项目根目录（默认自动定位）")
+    parser.add_argument("--temp-baseline", metavar="DIR", help="读取受控 TEMP 内已有的补充指纹")
+    args = parser.parse_args(argv)
+    baseline = dict(BASELINE)
+    if args.temp_baseline is not None:
+        try:
+            extra = temp_baseline(args.temp_baseline)
+        except (OSError, ValueError) as exc:
+            parser.error(f"拒绝读取 TEMP 补充基线：{exc}")
+        for name, value in extra.items():
+            baseline.setdefault(name, value)
+    project = args.project
+    if project is None:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from projectpaths import project_root
+        project = project_root()
+    return check_static(project / "Auto7z_WPF" / "Auto7z_WPF", baseline)
 
 
 if __name__ == "__main__":

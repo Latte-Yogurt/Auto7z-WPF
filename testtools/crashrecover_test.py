@@ -37,6 +37,7 @@ from product_naming import (  # noqa: E402  契约词真值来自产品源码
     folder_tags, is_product_dir_name, product_dir_name,
 )
 from safe_ops import SafeTemp, safe_rmtree
+import log_evidence as logs
 
 # 数据目录改道必须在导入 config_guard **之前**：配置与状态文件路径都在那一刻算出来。
 # 本套件要直接写 TaskState.json / job.lock 来伪造崩溃残留，不隔离的话
@@ -102,24 +103,6 @@ def read_state():
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except Exception:
         return None
-
-
-def read_issue_log():
-    """把本套件数据根下所有 Issue 日志拼起来返回。
-
-    崩溃恢复的动作必须能被事后追溯，而产品的 Warning/Error 都落在
-    `Auto7z_Issue_*.log`。测试只需要「日志里有没有提到这次删除」，不需要关心文件名。
-    """
-    logs = LOCAL / "Logs"
-    if not logs.is_dir():
-        return ""
-    chunks = []
-    for f in sorted(logs.glob("Auto7z_Issue_*.log")):
-        try:
-            chunks.append(f.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            continue
-    return "\n".join(chunks)
 
 
 def write_state_raw(text):
@@ -236,6 +219,7 @@ def scenario_b(res, app):
     cleanup_state_files()
 
     # 启动压缩，等锁 + active 都出现后强杀
+    baseline = logs.snapshot_logs(LOCAL)
     proc = subprocess.Popen([str(app), "-z", str(big)], stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, env=PRODUCT_ENV)
     try:
@@ -288,17 +272,9 @@ def scenario_b(res, app):
         res.add("B: 状态落为 done", ok_done, "state=%s" % (state2.get("JobState") if state2 else "(空)"))
         res.add("B: 锁已删除", ok_lock, "锁%s" % ("已删" if ok_lock else "仍在"))
 
-        # **删除动作必须留痕。**
-        #
-        # 早先这条路径完全静默：只删不记。于是最常见的现场毫无线索 ——
-        # 用户崩溃后重启、半套分卷被恢复流程删掉，日志里一个字都没有，
-        # 开发者只能靠猜「我压了一大半的东西去哪了」。
-        # 崩溃清理删的是用户的磁盘内容，必须能回答「谁、凭什么、删了哪里」。
-        log_text = read_issue_log()
-        mentioned = str(output_dir).lower() in log_text.lower()
-        res.add("B: 清理动作写进了日志且带路径", mentioned,
-                "日志提到该目录" if mentioned
-                else ("日志里没有这次删除的记录（长度=%d）" % len(log_text)))
+        # 用本次任务快照核对两条标准警告中的目录和关联号。
+        logs.check_recovery(res, "B: 默认等级下清理依据与结果可关联且目录匹配", LOCAL,
+                            baseline, output_dir, state, minimum='Warning')
     finally:
         try:
             proc.kill()

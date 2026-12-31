@@ -180,13 +180,13 @@ def main():
         check("改 CompressionLevel 后产出大小真的不同", False,
               "Store=%s Ultra=%s（有一侧没产出）" % (size_store, size_ultra))
     else:
-        # Store 至少比 Ultra 大 20%
+        # Store 比 Ultra 大超过 20% 才通过
         changed = size_store > size_ultra * 1.2
         check("改 CompressionLevel 后产出大小真的不同", changed,
               "Store=%d Ultra=%d 比值=%.2fx" %
               (size_store, size_ultra, float(size_store) / max(size_ultra, 1)))
 
-    # 3c. ErrorLevel 改动 → 日志级别真的变化
+    # 3c. ErrorLevel=Error 时只检查读到的日志文本不含 [INFO]，不做级别间对比
     w_c, d_c, env_c = prep("cfg_err", ErrorLevel="Error")
     f_c = os.path.join(w_c, "z.txt")
     open(f_c, "w", encoding="utf-8").write("cfg3")

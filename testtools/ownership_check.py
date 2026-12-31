@@ -102,6 +102,34 @@ using System.Reflection;
 // 反射调用 TaskStateService.DeleteOutputDirectory(outputDir, jobId)。
 class OwnerProbe
 {
+    private static bool Witness(Type service, string dir, string job, string plan, bool holdFiles)
+    {
+        Type receipt = service.Assembly.GetType("Auto7z_WPF.Services.ArchiveReceipt");
+        if (receipt == null) return false;
+        var streams = new System.Collections.Generic.List<FileStream>();
+        try
+        {
+            if (holdFiles)
+            {
+                foreach (string file in Directory.GetFiles(dir))
+                {
+                    if (Path.GetFileName(file) != ".auto7z-owner")
+                        streams.Add(new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete));
+                }
+            }
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            object record = Activator.CreateInstance(receipt, flags, null, new object[] { Path.Combine(dir, ".auto7z-owner"), job, plan }, null);
+            using (var writer = System.Diagnostics.Process.GetCurrentProcess())
+                receipt.GetMethod("Observe", flags).Invoke(record, new object[] { writer });
+        }
+        finally
+        {
+            foreach (var stream in streams) stream.Dispose();
+        }
+        string[] lines = File.ReadAllLines(Path.Combine(dir, ".auto7z-owner"));
+        return lines.Length == 4 && lines[3].StartsWith("files-v1:", StringComparison.Ordinal);
+    }
+
     static int Main(string[] args)
     {
         string exe = args[0];
@@ -119,6 +147,7 @@ class OwnerProbe
         Type t = asm.GetType("Auto7z_WPF.Services.TaskStateService");
         if (t == null) { Console.WriteLine("NO_TYPE"); return 2; }
 
+        if (args.Length == 4) return Witness(t, dir, jobId, args[3], true) ? 0 : 3;
         MethodInfo m = null;
         foreach (MethodInfo cand in t.GetMethods(BindingFlags.NonPublic | BindingFlags.Static))
         {
@@ -163,6 +192,10 @@ def build_probe():
         print("     探针编译失败: " + (rc.stderr or rc.stdout or "")[:800])
         return None
     return out
+
+
+def register_files(probe, directory, job_id, plan):
+    subprocess.run([str(probe), EXE, str(directory), job_id, plan], check=True, timeout=30)
 
 
 def run_probe(probe, directory, job_id):
@@ -296,7 +329,7 @@ def run_checks():
         check("A5 恢复流程把 jobId 传下去了",
               "DeleteOutputDirectory(outputDir, jobId)" in body)
         check("A6 删除前检查重解析点", "HasReparsePointAncestor" in body)
-        check("A7 任务开始时写标记", "WriteOwnerMarker(outputDirectory, jobId)" in body)
+        check("A7 任务开始时写标记", "WriteOwnerMarker(outputDirectory, jobId, archiveName)" in body)
         check("A8 正常结束时删标记（不污染交付目录）",
               "RemoveOwnerMarker(outputDir)" in body
               or "RemoveOwnerMarker(" in body.split("MarkTaskFinished")[-1])
@@ -306,7 +339,11 @@ def run_checks():
     work = Path(SDK) / "b"
     work.mkdir(parents=True, exist_ok=True)
     name = product_dir_name("compressed")
-    d = mkdir_with_marker(work, name, GOOD_JOB)
+    d = work / name
+    d.mkdir()
+    (d / MARKER).write_text(GOOD_JOB + "\n2026-12-01T00:00:00Z\narchive:archive.7z\n", encoding="utf-8")
+    (d / "archive.7z.002").write_bytes(b"REAL_FRAGMENT")
+    register_files(probe, d, GOOD_JOB, "archive.7z")
 
     val, out = run_probe(probe, d, GOOD_JOB)
     gone = not d.exists()
@@ -328,8 +365,8 @@ def run_checks():
     check("C2 返回 RetainedSafely（如实报告安全保留）", val == "RetainedSafely",
           "RESULT=%s" % val)
 
-    # ================= H 无标记的不完整分卷集合 → 整套删除 =================
-    print("\n【H】无所有权标记的失败任务分卷（即使缺少 .001）必须整套删除")
+    # ================= H 无标记的同名文件 → 整套保留 =================
+    print("\n【H】无标记时文件名不能证明归属，续卷与用户数据一并保留")
     work = Path(SDK) / "h"
     work.mkdir(parents=True, exist_ok=True)
     name = product_dir_name("orphanvolumes")
@@ -344,9 +381,9 @@ def run_checks():
     remaining_volumes = sorted(p.name for p in d.glob("games.7z.[0-9][0-9][0-9]")) if d.exists() else []
     temp_gone = not (d / "games.7z.005.tmp").exists()
     user_file_kept = (d / "user-note.txt").is_file()
-    check("H1 缺少首卷时仍删除全部续卷", not remaining_volumes,
+    check("H1 无标记保留全部同名续卷", len(remaining_volumes) == 3,
           "残留卷=%s" % remaining_volumes)
-    check("H2 同时删除写入中的临时卷", temp_gone)
+    check("H2 无标记保留同名临时卷", not temp_gone)
     check("H3 保留不相关用户文件", user_file_kept)
     check("H4 因用户文件仍在而保留目录", d.exists() and val == "RetainedSafely",
           "RESULT=%s 目录%s" % (val, "保留" if d.exists() else "已删"))
@@ -359,7 +396,11 @@ def run_checks():
     for number in (2, 3, 4):
         (fail_dir / ("failed.7z.%03d" % number)).write_bytes(b"FAILED_VOLUME")
 
-    recovery_rc, failed_state, failed_lock = recover_stale_task(fail_dir, uuid.uuid4().hex, data_root)
+    failed_id = uuid.uuid4().hex
+    (fail_dir / MARKER).write_text(failed_id + "\n2026-12-16T00:00:00Z\narchive:failed.7z\n", encoding="utf-8")
+    (fail_dir / "failed.7z.005.tmp").write_bytes(b"WRITE_FRAGMENT")
+    register_files(probe, fail_dir, failed_id, "failed.7z")
+    recovery_rc, failed_state, failed_lock = recover_stale_task(fail_dir, failed_id, data_root)
     failed_volumes = sorted(fail_dir.glob("failed.7z.[0-9][0-9][0-9]")) if fail_dir.exists() else []
     check("I1 恢复入口删除缺少首卷的失败续卷", not failed_volumes and not fail_dir.exists(),
           "残留卷=%s 目录%s" % ([p.name for p in failed_volumes], "存在" if fail_dir.exists() else "已删"))
@@ -373,10 +414,12 @@ def run_checks():
           "create=%s 7z_t=%s 卷数=%d" % (create_rc, sevenz_test_rc, len(volumes)))
     complete_names = sorted(p.name for p in volumes)
 
+    complete_id = uuid.uuid4().hex
+    (complete_dir / MARKER).write_text(complete_id + "\n2026-12-16T00:00:00Z\narchive:game.7z\n", encoding="utf-8")
     recovery_rc, complete_state, complete_lock = recover_stale_task(
-        complete_dir, uuid.uuid4().hex, data_root)
+        complete_dir, complete_id, data_root)
     preserved_names = sorted(p.name for p in complete_dir.glob("game.7z.[0-9][0-9][0-9]"))
-    check("I4 7-Zip 判完整后所有分卷均保留", bool(complete_names) and preserved_names == complete_names,
+    check("I4 7-Zip 判完整后所有分卷均保留", bool(complete_names) and preserved_names == complete_names and not (complete_dir / MARKER).exists(),
           "恢复前=%s 恢复后=%s" % (complete_names, preserved_names))
     check("I5 完整任务状态收敛并释放锁", recovery_rc == 0 and complete_state.get("JobState") == "done" and not complete_lock,
           "exit=%s state=%s lock=%s" % (recovery_rc, complete_state.get("JobState"), complete_lock))

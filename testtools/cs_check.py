@@ -67,8 +67,8 @@ def check_naming(sources, findings):
         if p.suffix != ".xaml":
             continue
         text = read(p)
-        for m in re.finditer(r"<(\w+)([^>]*?x:Name=\"([^\"]+)\"[^>]*?)/?>", text, re.S):
-            elem, name = m.group(1), m.group(3)
+        for m in re.finditer(r'<((?:\w+:)?\w+)\s[^>]*?\bx:Name="([^"]+)"[^>]*>', text, re.S):
+            elem, name = m.group(1), m.group(2)
             name_to_elem[(p.name, name)] = elem
 
             # ① 类型词不符
@@ -80,6 +80,9 @@ def check_naming(sources, findings):
                     #   Border 名字里带 Window/Border（窗口边框）
                     #   RadioButton_ 前缀是命名约定，RadioButton 本就是 Button 的子类
                     if word == "Button" and elem == "Grid":
+                        continue
+                    # 自绘标题按钮提供 Button 自动化语义，但不是 WPF Button 子类。
+                    if word == "Button" and elem == "local:CaptionButton" and name in ("CloseButton", "MinimizeButton"):
                         continue
                     if word == "Image" and elem == "StackPanel":
                         continue

@@ -28,7 +28,7 @@ from pathlib import Path
 def decode_console_output(data):
     """把子进程的控制台输出解成文本。
 
-    Windows 上这些子进程（tasklist、portable.exe）按 **OEM 代码页** 输出，
+    Windows 上这些子进程（如 tasklist）按 **OEM 代码页** 输出，
     中文系统上是 GBK/CP936，不是 UTF-8。
     而 Python 3.15 起默认是 UTF-8 模式（PEP 686），
     locale.getpreferredencoding() 在那里返回的就是 utf-8，
@@ -929,69 +929,10 @@ def main():
     if n:
         bad("残留 7z 进程: %d" % n)
 
-    # T22 便携模式(调用应用里的真实逻辑)
+    # No build permits bypassing Shell registration. Do not compile or run the old probe.
     say("")
     say("##### T22: 便携模式 #####")
-    try:
-        csc = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-        src = WORKSPACE / "testtools" / "cs" / "portable" / "portable.cs"
-        # 编译产物放受控临时目录，不要往产品的 bin 目录里扔 exe
-        exe = TEMP.path / "portable.exe"
-        refs = [
-            r"C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.7.2\PresentationFramework.dll",
-            r"C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.7.2\PresentationCore.dll",
-            r"C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.7.2\WindowsBase.dll",
-            r"C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.7.2\System.Xaml.dll",
-        ]
-        if os.path.exists(csc) and src.exists():
-            args = [csc, "/nologo", "/out:" + str(exe)]
-            for r in refs:
-                args.append("/r:" + r)
-            args.append(str(src))
-            build = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if build.returncode == 0:
-                # 第一个参数是"报告写到哪"。
-                # 原来传的是工程根(WORKSPACE)，portable.exe 会把 portable.txt
-                # 直接丢在工程根目录里 —— 那是产品代码的地盘，不该留测试产物。
-                # 改成传到受控临时目录，跟着其它临时产物一起被统一清理。
-                out = subprocess.run([str(exe), str(TEMP.path), str(APP)],
-                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     env=PRODUCT_ENV)
-                # 同 T21：辅助程序按控制台代码页输出中文，不能用默认的 UTF-8 解码
-                text = decode_console_output(out.stdout)
-                for line in text.splitlines():
-                    if line.strip():
-                        say("  " + line.strip())
-
-                # 退出码 3 = 被测程序是 Release，没有 SkipShellMenuSync。
-                # 那不是失败：Release 里本来就不该带测试开关（这是有意为之）。
-                # 只是便携模式没法在不弹 UAC 的前提下测，明确跳过。
-                if out.returncode == 3 or "RELEASE_NO_TEST_HOOK" in text:
-                    say("  被测程序为 Release 构建，无测试开关；")
-                    say("  便携模式改由 Debug 构建覆盖（--config Debug），本项跳过")
-                else:
-                    # 断言: 切过去、切回来、目录都清干净
-                    #
-                    # 便携状态不再写进配置：它由「程序目录旁有没有 .config\Auto7z」决定。
-                    # 所以这里只断言两件事 —— 内存状态对不对、磁盘目录搬得干不干净。
-                    # 配置里的 IsPortable 键属于历史键，既不读也不写，旧文件残留它不影响使用，
-                    # 因此不再断言它（断言一个刻意不维护的键只会变成假失败）。
-                    if "IsPortable = True" not in text:
-                        bad("便携模式: 没有切到便携模式")
-                    if "IsPortable = False" not in text:
-                        bad("便携模式: 没有切回普通模式")
-                    if "普通目录还在 = True" in text:
-                        bad("便携模式: 旧目录没有移除")
-                    if "便携目录还在 = True" in text:
-                        bad("便携模式: 切回后便携目录仍在")
-                    if "便携目录在磁盘上 = True" in text.split("### 切回普通模式")[-1]:
-                        bad("便携模式: 切回后便携数据目录仍在磁盘上")
-            else:
-                say("  (编译辅助程序失败, 已跳过)")
-        else:
-            say("  (没有 csc, 已跳过)")
-    except Exception as e:
-        bad("便携模式测试异常: %s" % e)
+    bad("BLOCKED_SAFE: 未执行便携切换、目录迁移及壳同步；需另审隔离驱动，不能计作通过")
 
     # 测试收尾：把右键菜单注销掉。
     #
@@ -1164,3 +1105,4 @@ def run():
 
 if __name__ == "__main__":
     run()
+    raise SystemExit(1 if ISSUES else 0)

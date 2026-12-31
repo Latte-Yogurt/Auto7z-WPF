@@ -66,10 +66,11 @@ class Progprep
         {
             Source = new Uri("pack://application:,,,/Auto7z;component/Resources/WindowDirectory/UIResource.xaml", UriKind.Absolute)
         });
-        app.Resources.MergedDictionaries.Add(new ResourceDictionary
+        if (language != "zh-CN" && language != "zh-TW" && language != "en-US") return 2;
+        var expected = new ResourceDictionary
         {
             Source = new Uri("pack://application:,,,/Auto7z;component/Resources/Languages/" + language + ".xaml", UriKind.Absolute)
-        });
+        };
 
         L("##### 「准备中…」文案验证 (" + language + ") #####");
 
@@ -79,17 +80,24 @@ class Progprep
 
         var vm = Activator.CreateInstance(vmType);
 
-        // 让 ViewModel 用指定语言（它自己会切资源字典）
+        // Exercise only the resource service, never the ViewModel's Shell sync.
         try
         {
-            var langProp = vmType.GetProperty("CurrentLanguage");
-            if (langProp != null) langProp.SetValue(vm, language);
-            vmType.GetMethod("ApplyLanguage").Invoke(vm, null);
+            vmType.GetProperty("CurrentLanguage").SetValue(vm, language);
+            var service = asm.GetType("Auto7z_WPF.Services.LanguageService", true);
+            service.GetMethod("SwitchLanguage").Invoke(Activator.CreateInstance(service), new object[] { language });
             D(app);
+            var merged = app.Resources.MergedDictionaries;
+            var state = asm.GetType("Auto7z_WPF.Services.AppState", true);
+            if (merged.Count != 2 || !merged[1].Source.OriginalString.EndsWith("Resources/Languages/" + language + ".xaml", StringComparison.Ordinal)
+                || (string)state.GetField("CurrentLanguage").GetValue(null) != language
+                || !object.Equals(merged[1]["ProcessWaiting"], expected["ProcessWaiting"]))
+                throw new InvalidOperationException("Wrong language dictionary or state");
         }
         catch (Exception ex)
         {
-            L("  (语言设置失败，继续: " + ex.Message + ")");
+            L("  !! Language switch failed: " + ex.Message);
+            return 1;
         }
 
         object preparing = Enum.Parse(stageType, "Preparing");
@@ -146,10 +154,7 @@ class Progprep
               "值='" + afterFin + "'");
 
         // A6 语言相关
-        bool expectZh = language.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
-        bool hasZh = prepText.Contains("准备中") || prepText.Contains("準備中");
-        bool hasEn = prepText.IndexOf("Preparing", StringComparison.OrdinalIgnoreCase) >= 0;
-        Check("A6 文案跟随语言", expectZh ? hasZh : hasEn,
+        Check("A6 文案跟随语言", !string.IsNullOrWhiteSpace(prepText) && prepText == (string)expected["ProcessWaiting"],
               "语言=" + language + " 文案='" + prepText + "'");
 
         L("");

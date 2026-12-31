@@ -642,7 +642,7 @@ def t_extract_logical_name(res, data):
     """逻辑名 x.7z、磁盘上只有 x.7z.001。
 
     产品三处代码都写了「只有 .001 落地」的回退
-    （IsSplitArchive / ResolveFirstVolumePath / TryPrepareExtractOutput），
+    （IsSplitArchive / ResolveFirstVolumePath / TryPrepareExtractOutputForTask），
     但 SetPendingFiles 先要求 File.Exists(逻辑名) —— 那一关就把它挡掉了：
     退出码 2，压根没开始解压。这条断言按「应当回退」写，所以当前是失败项。
     """

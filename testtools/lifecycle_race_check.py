@@ -22,7 +22,7 @@ BUG-04 的窗口是：
 测试把监听线程精确停在这个点上（而不是靠概率撞），再在此时启动 Dispose：
 
     观察点被进入 → 通知主线程 → 主线程开始 Dispose
-                 → 观察点再等 150ms 确保 `_running` 已置 false → 放行
+                 → 观察到 `_running` 已置 false 后才放行
 
 此时两种实现的**可观测差异**是确定的：
 
@@ -41,6 +41,8 @@ BUG-04 的窗口是：
 变异测试用它确认这个检查器**真的会红**，而不是永远绿。
 """
 import json
+import hashlib
+import re
 import os
 import subprocess
 import sys
@@ -49,13 +51,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
-from safe_ops import safe_rmtree
-
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
-SDK = os.path.join(os.environ.get("TEMP", r"C:\Windows\Temp"), "Auto7zTest_data", "lifecycle")
+SDK = os.path.join(os.environ.get("TEMP", r"C:\Windows\Temp"),
+                   "Auto7zTest_data", "lifecycle-" + os.urandom(8).hex())
 
 JOIN_TIMEOUT_MS = 2000       # 产品侧 ListenerJoinTimeoutMs，判据的基准线
-PARK_MS = 150                # 观察点放行前额外等待，确保 _running 已置 false
 
 results = []
 
@@ -66,8 +66,10 @@ def check(name, ok, detail=""):
 
 
 def skip(name, why):
-    results.append({"name": name, "ok": True, "detail": "跳过: " + why})
-    print("  --   " + name + "  --- 跳过: " + why)
+    # A missing hook/mutex is not evidence of success. Keep it explicit so the
+    # summary cannot turn an uncovered configuration into a green result.
+    results.append({"name": name, "ok": False, "covered": False, "detail": "未覆盖: " + why})
+    print("  --   " + name + "  --- 未覆盖: " + why)
 
 
 def exe_stamp(exe):
@@ -78,7 +80,7 @@ def exe_stamp(exe):
     于是会得出「检查器有效」的相反结论。实际上检查器连被测代码都没跑。
     """
     try:
-        return os.path.getmtime(exe)
+        return os.path.getmtime(exe), hashlib.sha256(Path(exe).read_bytes()).hexdigest()
     except OSError:
         return None
 
@@ -94,15 +96,13 @@ using System.Threading;
 // 再启动 Dispose，观察监听线程是否被卡在 WaitForConnection 上。
 class LifecycleRaceProbe
 {
-    const int ParkMs = ''' + str(PARK_MS) + r''';
-
     static ManualResetEvent entered = new ManualResetEvent(false);
-    static ManualResetEvent release = new ManualResetEvent(false);
-
+    static volatile bool stoppedBeforeRelease;
     static void L(string s) { Console.WriteLine(s); }
 
     static int Main(string[] args)
     {
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         string exe = args[0];
 
         AppDomain.CurrentDomain.AssemblyResolve += (s, e) =>
@@ -113,6 +113,7 @@ class LifecycleRaceProbe
         };
 
         Assembly asm = Assembly.LoadFrom(exe);
+        L("LOADED|" + asm.Location);
         Type svcType = asm.GetType("Auto7z_WPF.Services.SingleInstanceService");
         Type hookType = asm.GetType("Auto7z_WPF.Services.TestHooks");
         if (svcType == null) { L("NO_TYPE SingleInstanceService"); return 2; }
@@ -128,18 +129,17 @@ class LifecycleRaceProbe
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
         if (setter == null) { L("NO_HOOK_METHOD"); return 2; }
 
+        object svc = Activator.CreateInstance(svcType);
+        FieldInfo running = svcType.GetField("_running", BindingFlags.NonPublic | BindingFlags.Instance);
+        if (running == null) { L("NO_RUNNING_FIELD"); return 2; }
         Action hook = delegate
         {
+            if (!(bool)running.GetValue(svc)) return;
             entered.Set();
-            release.WaitOne(10000);
-            // 这 150ms 是关键：给 Dispose 足够时间把 _running 置 false。
-            // 放行之后线程要么看到 false 自行退出（修好的实现），
-            // 要么照旧发布管道并阻塞（没复查的实现）。
-            Thread.Sleep(ParkMs);
+            // Observe the actual transition rather than assuming a sleep proves it.
+            stoppedBeforeRelease = SpinWait.SpinUntil(() => !(bool)running.GetValue(svc), 10000);
         };
         setter.Invoke(null, new object[] { hook });
-
-        object svc = Activator.CreateInstance(svcType);
         MethodInfo acquire = svcType.GetMethod("TryAcquire");
         MethodInfo start = svcType.GetMethod("StartListener");
         MethodInfo dispose = svcType.GetMethod("Dispose");
@@ -163,10 +163,7 @@ class LifecycleRaceProbe
         }
         L("  观察点已进入（线程停在「通过检查 / 尚未建管道」之间）");
 
-        // 放行观察点，让线程在「_running 已被置 false」的状态下继续往下走。
         Stopwatch sw = Stopwatch.StartNew();
-        release.Set();
-
         dispose.Invoke(svc, null);
         sw.Stop();
         long disposeMs = sw.ElapsedMilliseconds;
@@ -176,7 +173,9 @@ class LifecycleRaceProbe
             BindingFlags.NonPublic | BindingFlags.Instance);
         Thread th = (Thread)listenerField.GetValue(svc);
 
-        bool aliveAfterJoin = (th != null && th.IsAlive);
+        if (!stoppedBeforeRelease || th == null) { L("UNVERIFIED_TIMING"); return 2; }
+        L("STOP_BEFORE_RELEASE=True");
+        bool aliveAfterJoin = th.IsAlive;
         // Dispose 已经 Join 过；还活着就再给 3 秒，区分「只是慢」与「真卡住」。
         if (aliveAfterJoin && th.Join(3000)) aliveAfterJoin = th.IsAlive;
         L("  监听线程 IsAlive = " + aliveAfterJoin);
@@ -203,7 +202,7 @@ def build_probe():
     cs.write_text(PROBE_CS, encoding="utf-8")
     out = Path(SDK) / "probe.exe"
     rc = subprocess.run(
-        [r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "/nologo",
+        [r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe", "/nologo", "/codepage:65001",
          "/out:" + str(out), str(cs)],
         capture_output=True, text=True, encoding="utf-8", errors="replace")
     if rc.returncode != 0:
@@ -262,19 +261,38 @@ def scan_publish_recheck():
     return True, "发布管道与 !_running 复查在同一把生命周期锁内"
 
 
-def kill_strays():
-    if os.name != "nt":
-        return
-    for n in ("Auto7z.exe", "Auto7zGUI.exe"):
-        subprocess.run(["taskkill", "/F", "/IM", n],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
+def existing_product_processes():
+    """Return process-list evidence without signalling or taking over anything."""
+    try:
+        pr = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"], capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, "无法读取进程列表：%s" % exc
+    if pr.returncode != 0:
+        return None, "tasklist rc=%s" % pr.returncode
+    names = []
+    for line in pr.stdout.splitlines():
+        fields = line.split('","')
+        if fields:
+            name = fields[0].strip('"').lower()
+            if name in ("auto7z.exe", "auto7zgui.exe", "auto7zwatchdog.exe"):
+                names.append(line.strip())
+    return names, ""
 
 def main():
-    if os.path.isdir(SDK):
-        safe_rmtree(SDK)
-    os.makedirs(SDK, exist_ok=True)
-    kill_strays()
+    existing, detail = existing_product_processes()
+    if existing is None or existing:
+        if existing is None:
+            results.append({"name": "启动前产品进程归属检查", "ok": False,
+                            "covered": False, "detail": "未覆盖: " + detail})
+        else:
+            results.append({"name": "启动前产品进程归属检查", "ok": False,
+                            "covered": False,
+                            "detail": "未覆盖: 已存在产品进程，不能按名结束或接管: " +
+                                      "; ".join(existing)})
+        return finish()
+    os.makedirs(SDK, exist_ok=False)
 
     print("=" * 76)
     print("单实例监听线程竞态：确定性验证（BUG-04）")
@@ -294,71 +312,58 @@ def main():
 
     for cfg, exe in configs:
         if not os.path.isfile(exe):
-            check("[%s] 可执行文件存在" % cfg, False, exe)
+            skip("[%s] 可执行文件不存在" % cfg, exe)
             continue
 
         env = dict(os.environ)
-        env["AUTO7Z_DATA_ROOT"] = str(Path(SDK) / "data")
-        os.makedirs(env["AUTO7Z_DATA_ROOT"], exist_ok=True)
+        env["AUTO7Z_DATA_ROOT"] = str(Path(SDK) / ("data-" + cfg))
+        os.makedirs(env["AUTO7Z_DATA_ROOT"], exist_ok=False)
 
         before = exe_stamp(exe)
-        pr = subprocess.run([str(probe), exe], capture_output=True, text=True,
-                            encoding="utf-8", errors="replace", env=env, timeout=180)
-        after = exe_stamp(exe)
-        text = (pr.stdout or "") + (pr.stderr or "")
-        print("   [%s]" % cfg)
-        for line in text.strip().splitlines():
-            print("     " + line)
-
-        # 运行期间二进制被换掉 = 测的不是同一份代码，结果不可信。
-        check("[%s] 探针运行期间可执行文件未被替换" % cfg, before == after,
-              "mtime %s -> %s" % (before, after))
-
-        if "NO_HOOKS" in text:
-            # Release 里 TestHooks 整个类型不存在，这是设计，不是缺陷。
-            skip("[%s] 确定性竞态验证" % cfg,
-                 "Release 无 TestHooks（观察点仅 Debug 存在），已由 Debug 覆盖")
+        try:
+            pr = subprocess.run([str(probe), exe], capture_output=True, env=env, timeout=180)
+            text = pr.stdout.decode("utf-8", errors="strict")
+        except (UnicodeError, OSError, subprocess.TimeoutExpired) as exc:
+            skip("[%s] 确定性竞态验证" % cfg, str(exc))
             continue
-        if "SKIP_NO_MUTEX" in text:
-            skip("[%s] 确定性竞态验证" % cfg, "拿不到单实例权（有残留实例）")
-            continue
+        print("   [%s]\n%s" % (cfg, text))
+        evaluate(cfg, exe, before, exe_stamp(exe), pr.returncode, text, pr.stderr)
 
-        ms = None
-        exited = False
-        for line in text.splitlines():
-            line = line.strip()
-            if line.startswith("RESULT_MS="):
-                try:
-                    ms = int(line.split("=", 1)[1])
-                except ValueError:
-                    ms = None
-            elif line.startswith("RESULT_EXITED="):
-                exited = line.split("=", 1)[1].strip().lower() == "true"
-
-        if ms is None:
-            check("[%s] 确定性竞态验证" % cfg, False,
-                  "探针未回报耗时，输出：" + text.strip().replace("\n", " | ")[:200])
-            continue
-
-        check("[%s] Dispose 未等满 Join 上限（线程没阻塞在 WaitForConnection）" % cfg,
-              ms < JOIN_TIMEOUT_MS,
-              "Dispose=%dms，上限=%dms" % (ms, JOIN_TIMEOUT_MS))
-        check("[%s] 监听线程在 Dispose 后确实退出" % cfg, exited,
-              "IsAlive=%s" % (not exited))
-
-    kill_strays()
     return finish()
+
+
+def evaluate(cfg, exe, before, after, rc, text, stderr):
+    label = "[%s] 确定性竞态验证" % cfg
+    lines = [line.strip() for line in text.splitlines()]
+    loaded = [line[7:] for line in lines if line.startswith("LOADED|")]
+    if (before is None or before != after or len(loaded) != 1 or not os.path.isabs(loaded[0]) or
+            os.path.normcase(loaded[0]) != os.path.normcase(os.path.abspath(exe)) or stderr):
+        return skip(label, "映像归属、运行前后哈希或错误流无法核实")
+    if "NO_HOOKS" in lines or "SKIP_NO_MUTEX" in lines:
+        return skip(label, "缺少观察点或单实例权；rc=%s" % rc)
+    ms = [line[10:] for line in lines if line.startswith("RESULT_MS=")]
+    exited = [line for line in lines if line.startswith("RESULT_EXITED=")]
+    if (lines.count("TryAcquire = True") != 1 or sum(line.startswith("观察点已进入") for line in lines) != 1 or
+            lines.count("STOP_BEFORE_RELEASE=True") != 1 or len(ms) != 1 or not re.fullmatch(r"[0-9]+", ms[0]) or
+            exited not in (["RESULT_EXITED=True"], ["RESULT_EXITED=False"])):
+        return skip(label, "缺失或重复的时序/退出证据；rc=%s" % rc)
+    check(label + "：退出码和完成标记", rc == 0 and lines[-1] == "PASS" and lines.count("PASS") == 1,
+          "rc=%s" % rc)
+    check(label + "：Dispose 未等满 Join 上限", int(ms[0]) < JOIN_TIMEOUT_MS, "Dispose=%sms" % ms[0])
+    check(label + "：监听线程确实退出", exited == ["RESULT_EXITED=True"])
 
 
 def finish():
     print("\n" + "=" * 76)
     bad = [r for r in results if not r["ok"]]
-    print("共 %d 项，通过 %d，失败 %d" % (len(results), len(results) - len(bad), len(bad)))
+    uncovered = [r for r in results if not r.get("covered", True)]
+    print("共 %d 项，通过 %d，失败 %d，未覆盖 %d" %
+          (len(results), len(results) - len(bad), len(bad) - len(uncovered), len(uncovered)))
     if bad:
         for b in bad:
             print("  " + b["name"] + "  " + b["detail"])
-        print("FAIL")
-        code = 1
+        print("UNVERIFIED" if uncovered else "FAIL")
+        code = 2 if uncovered else 1
     else:
         print("发布/停止竞态窗口已关闭")
         print("PASS")
