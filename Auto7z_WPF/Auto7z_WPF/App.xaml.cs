@@ -21,30 +21,17 @@ namespace Auto7z_WPF
 
         private void Application_Startup(object sender, StartupEventArgs e)
         {
-
+            string[] startupArgs = e.Args;
 #if DEBUG
-            // 测试注入只存在于 Debug 构建；它故意复用「拖入主窗口」之后的同一条路径，
-            // 所以测到的是真实的入队逻辑，而不是另开一条只有测试才走的旁路。
-            if (TestHooks.TryParseFeed(e.Args, out string[] feedPaths))
+            // 注入的路径不能当作外壳协议或命令行开关解析；只有恢复开关优先于注入。
+            if (TestHooks.TryParseFeed(startupArgs, out string[] feedPaths))
             {
-                LogService.CleanupOldLogs();
-                _singleInstance = new SingleInstanceService();
-                if (!_singleInstance.TryAcquire())
-                {
-                    SingleInstanceService.SendToRunningInstance(feedPaths);
-                    Shutdown();
-                    return;
-                }
-
-                StartNormalMode();
-
-                (Current.MainWindow as MainWindow)?.EnqueueFiles(feedPaths);
-                return;
+                startupArgs = Array.FindAll(startupArgs, arg =>
+                    string.Equals(arg, ShellCommandService.SwitchRecover, StringComparison.OrdinalIgnoreCase));
             }
 #endif
 
-
-            ShellCommandService.Parse(e.Args, out List<string> paths, out string mode,
+            ShellCommandService.Parse(startupArgs, out List<string> paths, out string mode,
                 out bool register, out bool unregister, out bool help, out bool fromShell,
                 out List<string> unknownSwitches, out List<string> conflictingSwitches,
                 out bool recover);
@@ -62,8 +49,8 @@ namespace Auto7z_WPF
             // 也就是「共享内存路径 + 模式开关」。它当然带开关，但它要的是
             // 无主窗口的小进度窗（ShellMenuTaskRunner），不是命令行管道。
             //
-            // 所以正确判据是：来自外壳扩展（fromShell）或拖拽（dragAndDrop）一律走无主窗口流程，
-            // 只有「用户真的在敲命令」才算命令行语义。曾经漏掉这一条，导致右键菜单
+            // 正常任务中，外壳扩展（fromShell）或拖拽（dragAndDrop）采用无主窗口语义；
+            // 帮助、未知或冲突开关例外，交给命令行管道处理。曾经漏掉来源判据，导致右键菜单
             // 既不出进度窗、又把模式开关当成普通开关塞进命令行管道，两个菜单项都变成压缩。
 
 #if GUI_ENTRY
@@ -75,7 +62,8 @@ namespace Auto7z_WPF
             bool dragAndDrop = LaunchContext.IsDragAndDrop(paths.Count > 0);
 #endif
 
-            bool shellMenuSemantics = fromShell || dragAndDrop;
+            // 显式帮助只打印用法，即使还传入了路径，也不能转交或启动任务。
+            bool shellMenuSemantics = !help && (fromShell || dragAndDrop);
 
             bool hasSwitch = unknownSwitches.Count > 0 || conflictingSwitches.Count > 0
                              || help || register || unregister
@@ -86,23 +74,24 @@ namespace Auto7z_WPF
 
 #if GUI_ENTRY
             // 图形入口：
-            //   - 外壳扩展 / 拖拽 → 无主窗口流程（不借控制台，也不开主窗口）
-            //   - 其余带开关      → 命令行管道（先借父控制台）
+            //   - 外壳扩展 / 拖拽 → 通常采用无主窗口语义，帮助和参数错误除外
+            //   - 其余带开关      → 命令行管道（先尝试借用父控制台）
             //   - 无参数          → 主窗口
-            bool consoleSemantics = mustRejectUnknown
-                                    || (!shellMenuSemantics && (hasSwitch || help || register || unregister));
+            bool consoleSemantics = StartupRoute.UsesConsolePipeline(shellMenuSemantics, mustRejectUnknown,
+                hasSwitch, help, register, unregister, guiEntry: true);
 
             if (consoleSemantics) ConsoleAttach.TryAttachToParent();
             else ConsoleAttach.HideOwnConsoleWindow();
 #else
-            // 命令行入口：除了外壳扩展，其余一律命令行语义。
-            bool consoleSemantics = !shellMenuSemantics || mustRejectUnknown;
+            // 控制台入口：外壳或拖拽语义通常绕过命令行管道；未知或冲突开关仍须拒绝。
+            bool consoleSemantics = StartupRoute.UsesConsolePipeline(shellMenuSemantics, mustRejectUnknown,
+                hasSwitch, help, register, unregister, guiEntry: false);
 
-            // 拖拽进来的父进程是 explorer，它的控制台用户看不见；双击时本来也没有控制台。
-            // 只有「用户自己敲命令」这一种才值得把父控制台接过来。
+            // 控制台入口通常已有控制台。是否尝试复用或附加控制台，与是否走命令行管道分开判断。
+            // 有路径且不是外壳或拖拽来源时会尝试；帮助、注册和注销也会触发尝试。
             bool consoleMode = paths.Count > 0 && !fromShell && !dragAndDrop;
 
-            if (consoleMode || help || register || unregister)
+            if (StartupRoute.ShouldAttachForConsoleEntry(consoleMode, help, register, unregister))
             {
                 ConsoleAttach.TryAttachToParent();
             }
@@ -116,43 +105,51 @@ namespace Auto7z_WPF
             // 便携状态不读配置，只看磁盘（程序目录旁有没有 .config 目录），避免自相矛盾。
             //
             // 副作用顺序：AppPaths.IsPortable 现在只改状态、不重置日志（那会造成
-            // AppPaths ↔ LogService 循环依赖）。日志句柄必须在数据目录**定下来之后**
+            // AppPaths ↔ LogService 循环依赖）。日志路径缓存必须在数据目录**定下来之后**
             // 显式重置 —— 否则后续日志仍写进上一次算出的那棵树。
-            // 这里先设模式、再重置句柄，顺序不能反。
-            AppPaths.IsPortable = AppPaths.DetectPortableFromDisk();
+            // 这里先设模式、再重置路径缓存，顺序不能反。
+            // 仅恢复模式读取看门狗传递的数据根模式；常规启动仍按磁盘判定，不据环境值验证调用方。
+            string recoveryMode = recover ? Environment.GetEnvironmentVariable("AUTO7Z_RECOVERY_MODE") : null;
+            AppPaths.IsPortable = recoveryMode == "portable"
+                || (recoveryMode != "local" && AppPaths.DetectPortableFromDisk());
+            // 绑定当前根并只读加载日志等级；恢复、看门狗及无 VM 入口也使用同一门槛。
             LogService.ResetLogFiles();
 
-            // 便携模式下外壳扩展不该在系统里留痕迹，这里一并清掉可能存在的旧注册。
-            ShellRegistrationService.UnregisterQuietlyIfPortable();
-
-            // 崩溃恢复：上次进程若被强杀，会留下 state=active 的残留状态与半截产物目录，
-            // 在这里按状态文件清理残片（分卷残片/半截归档），再继续正常启动。
-            TaskStateService.CleanupStaleTask();
-
-            // —— 看门狗拉起的那一趟 ——
-            //
-            // 主程序被强杀后，Auto7zWatchdog.exe 会用 `-recover` 把自己再拉起一次，
-            // 目的只有一件：让上面那句 CleanupStaleTask 真的执行一遍。
-            // 它到达这里时恢复已经做完了，剩下的只是"按命令行语义干净退出"。
-            //
-            // **这一句的位置就是无限递归被断开的地方。**
-            //
-            // 环路是「主程序 → 起看门狗 → 看门狗 → 起主程序 → 又起看门狗」。
-            // 它在两处同时被切断，任何一处成立就够：
-            //
-            //   1. 这个 return 在任何任务逻辑之前 —— 恢复实例永远走不到
-            //      MarkTaskStarted，而看门狗只在 MarkTaskStarted 建锁成功之后才启动
-            //      （见 WatchdogLauncher.Start 的调用点）；
-            //   2. 看门狗给恢复实例带上了 AUTO7Z_NO_WATCHDOG=1，
-            //      WatchdogLauncher.IsSuppressed 见到它一律不启动。
-            //
-            // 恢复实例因此是最末端的叶子：它崩了就崩了，残留仍在盘上，
-            // 下次用户正常打开程序时照常清理 —— 与今天的行为完全一致，不会更差。
+            // 恢复实例只清理、退出。必须在启动看门狗之前返回，手动 -recover 也不例外；
+            // 看门狗拉起的实例还带有 AUTO7Z_NO_WATCHDOG=1，作为独立的第二道防线。
             if (recover)
             {
+                TaskStateService.CleanupStaleTask();
                 RunRecoveryOnly();
                 return;
             }
+
+            // 两个主入口共用：数据根已确定，尚未分流到注入、命令行、单实例或任务。
+            WatchdogLauncher.Start();
+
+#if DEBUG
+            // 复用拖入主窗口后的真实入队路径，不把测试注入送进外壳注册或任务清理。
+            if (feedPaths != null)
+            {
+                LogService.CleanupOldLogs();
+                _singleInstance = new SingleInstanceService();
+                if (!_singleInstance.TryAcquire())
+                {
+                    var result = SingleInstanceService.Deliver(feedPaths, null);
+                    if (result == HandoffResult.Accepted) Shutdown();
+                    else FailHandoff(result, false);
+                    return;
+                }
+
+                StartNormalMode();
+                (Current.MainWindow as MainWindow)?.EnqueueFiles(feedPaths);
+                return;
+            }
+#endif
+
+            // 便携模式仅在已有权限时尝试撤销本副本的完整登记，不在这里提权或清理其他副本。
+            ShellRegistrationService.UnregisterQuietlyIfPortable();
+            TaskStateService.CleanupStaleTask();
 
             // 命令行语义一律在这条分支上处理 —— 两个入口共用，不再各写一份。
             // 未知开关必须报错并以退出码 2 结束：静默忽略会让调用方把「参数写错」
@@ -167,30 +164,14 @@ namespace Auto7z_WPF
             LogService.CleanupOldLogs();
 
             _singleInstance = new SingleInstanceService();
-            bool acqMain = _singleInstance.TryAcquire();
-            if (!acqMain)
+            if (!_singleInstance.TryAcquire())
             {
-                if (paths.Count > 0)
+                if (paths.Count == 0)
                 {
-                    // 带上模式：右键解压的 -uz 不能在交接这一步丢掉。
-                    bool handed = SingleInstanceService.SendToRunningInstance(paths.ToArray(), mode);
-                    if (!handed)
-                    {
-                        // 已有实例还没把监听管道挂上，交接必然失败。
-                        // 这时宁可自己接着做，也不能把用户选中的文件丢掉。
-                        if (fromShell || dragAndDrop)
-                        {
-                            RunFromShellMenu(paths.ToArray(), mode);
-                        }
-                        else
-                        {
-                            RunFromCommandLine(paths.ToArray(), mode);
-                        }
-                        return;
-                    }
+                    Shutdown();
+                    return;
                 }
-                Shutdown();
-                return;
+                if (!TakeOverOrExit(paths.ToArray(), mode, shellMenuSemantics)) return;
             }
 
             string currentDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
@@ -218,11 +199,11 @@ namespace Auto7z_WPF
         /// 命令行管道的唯一实现，两个可执行体共用。
         ///
         /// 处理顺序与退出码契约严格对应：
-        ///   2 = 根本没跑（未知开关 / 参数缺失）
-        ///   0 = 用法打印成功，或任务全部成功
-        ///   1 = 任务跑了但失败或被取消
+        ///   2 = 根本没跑（未知或冲突开关、缺少可处理的输入）
+        ///   0 = 打印用法、注册或注销成功、任务全部成功，或无跳过地确认整批入队（非执行完成）
+        ///   1 = 注册、注销或任务失败，任务取消、跳过部分输入，或交接失败 / 结果未知
         ///
-        /// 图形入口进入这里之前已经借到了父控制台，所以 Console.WriteLine 能落到用户的窗口里；
+        /// 图形入口在进入这里之前已尝试借用父控制台，让输出能落到调用方的窗口里；
         /// 借不到（双击启动、父进程是 explorer）时输出会落空，但退出码依旧正确 ——
         /// 这正是脚本需要的那个信号。
         /// </summary>
@@ -234,7 +215,7 @@ namespace Auto7z_WPF
         /// <param name="fromShell">参数是否来自共享内存（右键菜单）。</param>
         /// <param name="unknownSwitches">无法识别的开关，非空即拒绝。</param>
         /// <param name="conflictingSwitches">互斥的开关被同时给出，非空即拒绝。</param>
-        /// <param name="dragAndDrop">是否由 explorer 拖拽启动。</param>
+        /// <param name="dragAndDrop">拖拽语义标记：图形入口看有无路径，控制台入口还检查父进程；此方法不再据此分流。</param>
         private void RunConsolePipeline(string[] paths, string mode, bool register, bool unregister,
             bool help, bool fromShell, List<string> unknownSwitches, List<string> conflictingSwitches,
             bool dragAndDrop)
@@ -242,8 +223,8 @@ namespace Auto7z_WPF
             // 一次把全部未知开关都报出来：只报第一个的话，用户改掉它还会再撞上下一个。
             if (unknownSwitches.Count > 0)
             {
-                Console.WriteLine(EnumText.GetErrorText(
-                    "Err_UnknownSwitch", "无法识别的选项：{0}", string.Join(" ", unknownSwitches)));
+                Console.WriteLine(ShellRegistrationService.GetConsoleText("Err_UnknownSwitch", "{0}"),
+                    string.Join(" ", unknownSwitches));
                 ShellRegistrationService.WriteUsage();
                 Shutdown(2);
                 return;
@@ -255,9 +236,9 @@ namespace Auto7z_WPF
             // 而它其实存在、只是不能和另一个同时用。
             if (conflictingSwitches.Count > 0)
             {
-                Console.WriteLine(EnumText.GetErrorText(
-                    "Err_ConflictingSwitch", "选项不能同时使用：{0}",
-                    string.Join(" 与 ", conflictingSwitches)));
+                string separator = ShellRegistrationService.GetConsoleText("Console_OptionSeparator", ", ");
+                Console.WriteLine(ShellRegistrationService.GetConsoleText("Err_ConflictingSwitch", "{0}"),
+                    string.Join(separator, conflictingSwitches));
                 ShellRegistrationService.WriteUsage();
                 Shutdown(2);
                 return;
@@ -290,13 +271,13 @@ namespace Auto7z_WPF
             if (unregister)
             {
                 // 同上：注销失败（dll 缺失且注册表仍有残留、UAC 被拒）必须返回 1。
-                bool unregistered = ShellRegistrationService.UnregisterWithElevation();
+                bool unregistered = ShellRegistrationService.UnregisterProductWithElevation();
                 ShellRegistrationService.WriteRegistrationResult(unregistered, registering: false);
                 Shutdown(unregistered ? 0 : 1);
                 return;
             }
 
-            // 只剩模式开关、没有路径：没有可处理的东西，按「根本没跑」处理。
+            // 无路径且非外壳来源（如只给模式开关或未传参数），按「根本没跑」处理。
             if (paths.Length == 0 && !fromShell)
             {
                 ShellRegistrationService.WriteUsage();
@@ -310,25 +291,49 @@ namespace Auto7z_WPF
             LogService.CleanupOldLogs();
 
             _singleInstance = new SingleInstanceService();
-            bool acqMain = _singleInstance.TryAcquire();
-            if (!acqMain)
-            {
-                // 交接必须带上模式开关：否则已在运行的实例会按自己的模式处理这批路径，
-                // 「右键解压」就会变成压缩。
-                bool handed = SingleInstanceService.SendToRunningInstance(paths, mode);
-                if (!handed)
-                {
-                    // 已有实例还没把监听管道挂上，交接必然失败。
-                    // 宁可自己接着做，也不能把用户选中的文件丢掉。
-                    RunFromCommandLine(paths, mode);
-                    return;
-                }
-
-                Shutdown();
-                return;
-            }
-
+            if (!_singleInstance.TryAcquire() && !TakeOverOrExit(paths, mode, false)) return;
             RunFromCommandLine(paths, mode);
+        }
+
+        // true 只有一种含义：本线程已重新取得单实例权，可以进入本地任务。
+        // 接收进程的当前目录、界面模式都可能不同。交接前按发送端语义固定输入。
+        private bool TakeOverOrExit(string[] paths, string mode, bool interactive)
+        {
+            var normalized = ArchiveBatchPlan.PrepareHandoff(paths, ShellCommandService.ParseOperationMode(mode));
+            if (normalized.Length == 0)
+            {
+                Console.WriteLine(EnumText.GetErrorText("Err_InputNotFound", "找不到指定的文件或目录：{0}", string.Join("; ", paths)));
+                Shutdown(2);
+                return false;
+            }
+            var result = _singleInstance.HandOffOrAcquire(normalized, mode ?? "-a");
+            if (result == HandoffResult.LocalOwner) return true;
+            if (result != HandoffResult.Accepted)
+            {
+                FailHandoff(result, interactive);
+                return false;
+            }
+            // ACK 仅表示已入队；任务执行结果仍由接收端报告。
+            int skipped = paths.Length - normalized.Length;
+            if (skipped > 0)
+                Console.WriteLine(EnumText.GetErrorText("Log_InputRejected", "{0} 个输入路径不存在或不可访问，已跳过", skipped));
+            Shutdown(skipped == 0 ? 0 : 1);
+            return false;
+        }
+
+        private void FailHandoff(HandoffResult result, bool interactive)
+        {
+            string message = result == HandoffResult.Unknown
+                ? ShellRegistrationService.GetConsoleText("Err_HandoffUnknown", "无法确认请求是否已入队。请先检查当前实例和输出，勿直接重复提交。")
+                : ShellRegistrationService.GetConsoleText("Err_HandoffUnavailable", "另一实例未接收请求，本次未执行。请在该实例结束后重试。");
+            try
+            {
+                new LogService().WriteLog(result + ": " + message, LogService.ErrorLevel.Error);
+            }
+            catch { /* 日志不可写也必须告知调用方 */ }
+            if (interactive) MessageBox.Show(message, "Auto7z", MessageBoxButton.OK, MessageBoxImage.Warning);
+            else Console.Error.WriteLine(message);
+            Shutdown(1);
         }
 
         private void RunFromCommandLine(string[] paths, string mode)
@@ -337,7 +342,7 @@ namespace Auto7z_WPF
             viewModel.LoadConfig();
             viewModel.ApplyLanguage();
 
-            if (mode != null) viewModel.CurrentOperationMode = ShellCommandService.ParseOperationMode(mode);
+            viewModel.CurrentOperationMode = ShellCommandService.ParseOperationMode(mode);
 
             viewModel.SetPendingFiles(paths);
             if (!viewModel.HasPendingFiles)
@@ -351,7 +356,7 @@ namespace Auto7z_WPF
                 return;
             }
 
-            // 混合批里丢了部分输入：不能只写一条默认级别看不到的 WARNING 就完事。
+            // 混合批里丢了部分输入：除了写 Warning（默认级别允许记录），还要向控制台报告。
             // README 的退出码契约写明「1 = 任务跑了但失败、被取消，或有文件被跳过」，
             // 部分输入被丢弃正属这一档；控制台也要说一句，否则脚本无从察觉少处理了东西。
             bool someInputRejected = viewModel.LastRejectedInputCount > 0;
@@ -363,7 +368,7 @@ namespace Auto7z_WPF
             }
 
             var runner = new ConsoleTaskRunner(viewModel);
-            runner.Run(paths, mode);
+            runner.RunPrepared(mode);
 
             // 用 Shutdown 而不是 Environment.Exit：日志与配置才有机会正常落盘。
             _singleInstance.Dispose();
@@ -375,9 +380,11 @@ namespace Auto7z_WPF
         {
             var viewModel = new Auto7zViewModel();
             viewModel.LoadConfig();
+            WindowTheme.Publish(viewModel.ThemeMode, viewModel.ThemeColor,
+                Appearance.IsDark(viewModel.ThemeMode, viewModel.ThemeMode == "Auto" && Appearance.ReadSystemDark()));
             viewModel.ApplyLanguage();
 
-            if (mode != null) viewModel.CurrentOperationMode = ShellCommandService.ParseOperationMode(mode);
+            viewModel.CurrentOperationMode = ShellCommandService.ParseOperationMode(mode);
 
             var runner = new ShellMenuTaskRunner(viewModel);
             runner.Run(paths, mode);
@@ -399,10 +406,10 @@ namespace Auto7z_WPF
         /// 进程不会退出 —— 看门狗拉起的那"一次额外的进程"就会变成常驻。
         /// 必须显式关掉它。
         ///
-        /// 为什么单独 KillAllRunningProcesses：父进程被强杀后 7z.exe 会成为孤儿并继续
-        /// 往分卷里写。恢复流程里的 KillOrphanSevenZip 已经处理了那种情况，
-        /// 但它只认"组件目录下那个 7z.exe"；这里是同一件事的另一半兜底 ——
-        /// 被本恢复实例间接拉起来的子进程不该被留在世上。
+        /// 为什么单独 KillAllRunningProcesses：父进程被强杀后，7z.exe 可能仍在写分卷。
+        /// 恢复中的 KillOrphanSevenZip 需核实任务、登记的子进程及组件路径等信息，
+        /// 不能只凭程序名或路径结束进程。这里则只对本恢复实例跟踪的子进程
+        /// 尝试终止并有界等待，不代替恢复时的归属核验。
         /// </summary>
         private void RunRecoveryOnly()
         {
@@ -412,7 +419,7 @@ namespace Auto7z_WPF
             }
             catch
             {
-                // 收尾失败不影响退出：进程马上要结束了，系统会回收它自己那棵子树。
+                // 收尾异常不阻止恢复实例退出；退出本身并不保证子进程也已结束。
             }
 
             // 退出码固定 0：这一趟存在的意义是"恢复已经跑过了"，
@@ -432,8 +439,7 @@ namespace Auto7z_WPF
             //
             // 交接里带着模式：右键「解压」送进来的 -uz 必须在接收方也生效，
             // 否则界面停在压缩模式时，这批路径会被压成包。
-            _singleInstance.StartListener(
-                (files, handedMode) => mainWindow.EnqueueFiles(files, handedMode));
+            _singleInstance.StartQueueListener(mainWindow.TryEnqueueFiles);
         }
 
         private void CheckInstallDirectory(string currentDir)
@@ -442,8 +448,8 @@ namespace Auto7z_WPF
 
             try
             {
-                // 只记日志不拦启动：组件与配置都写在 %LOCALAPPDATA%\Auto7z，
-                // 程序目录不可写并不影响功能，装在 Program Files 下反而是常态。
+                // 安装目录不可写只记日志，不在此处拦截启动。组件与配置使用 AppPaths 选定的数据目录；
+                // 普通模式默认在 %LOCALAPPDATA% 下，也可改道；便携模式使用程序旁的 .config。
                 if (!FileSystemHelper.IsDirectoryWritable(currentDir))
                 {
                     new LogService().WriteLog(

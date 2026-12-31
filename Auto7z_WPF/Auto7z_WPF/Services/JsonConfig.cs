@@ -8,7 +8,7 @@ namespace Auto7z_WPF.Services
 {
     /// <summary>
     /// 配置文件的最小 JSON 读写实现，只覆盖本项目需要的形态：
-    /// 顶层一个对象，值为字符串、整数、布尔，此外不接受任何复杂结构。
+    /// 顶层一个对象，值为字符串、数值、布尔或 null，此外不接受任何复杂结构。
     ///
     /// 为什么不用现成的库：.NET Framework 4.7.2 没有内置的 JSON 解析器，
     /// 引 NuGet 或现成序列化器都会带来反射与额外的清单解析，而配置只有二十来个键、
@@ -22,17 +22,29 @@ namespace Auto7z_WPF.Services
     {
         #region 解析
         /// <summary>
-        /// 把 JSON 文本解析成键值字典，值统一表示为 string（布尔写成 true/false、整数写成十进制）。
-        /// 非法文本返回 null —— 调用方据此走「重建默认配置」的路径。
+        /// 把 JSON 文本解析成键值字典，布尔值转为 True/False，数字保留原文。
+        /// 非法文本返回 null，由调用方决定尝试恢复、使用默认值还是拒绝写入。
         /// </summary>
         public static Dictionary<string, string> Parse(string text)
         {
+            return ParseCore(text, new Dictionary<string, string>(32, StringComparer.OrdinalIgnoreCase));
+        }
+
+        // 仅配置读改写需要原始 token；公开 Parse 和任务状态仍返回原有字符串字典。
+        internal sealed class Document : Dictionary<string, string>
+        {
+            internal readonly Dictionary<string, string> Tokens =
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            internal Document() : base(32, StringComparer.OrdinalIgnoreCase) { }
+        }
+
+        internal static Document ParseDocument(string text) => ParseCore(text, new Document()) as Document;
+
+        private static Dictionary<string, string> ParseCore(string text, Dictionary<string, string> result)
+        {
             if (string.IsNullOrEmpty(text)) return null;
-
-            // 键数量固定在一二十个，容量给 32 避免扩容，同时不浪费。
-            var result = new Dictionary<string, string>(32, StringComparer.OrdinalIgnoreCase);
-
-            int position = 0;
+            int position = text[0] == '\uFEFF' ? 1 : 0;
             SkipWhitespace(text, ref position);
 
             // 顶层必须是对象：数组或裸值都不是本项目的配置形态。
@@ -55,10 +67,12 @@ namespace Auto7z_WPF.Services
                 if (!TryConsume(text, ref position, ':')) return null;
                 SkipWhitespace(text, ref position);
 
+                int start = position;
                 if (!TryParseValue(text, ref position, out string value)) return null;
 
                 // 后出现的键覆盖先出现的：与主流 JSON 解析器的行为一致。
                 result[key] = value;
+                if (result is Document document) document.Tokens[key] = text.Substring(start, position - start);
 
                 SkipWhitespace(text, ref position);
                 if (position >= text.Length) return null;
@@ -92,7 +106,7 @@ namespace Auto7z_WPF.Services
             while (position < text.Length)
             {
                 char ch = text[position];
-                if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\uFEFF') break;
+                if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') break;
                 position++;
             }
         }
@@ -139,7 +153,7 @@ namespace Auto7z_WPF.Services
                 return true;
             }
 
-            // 数值：本项目只写整数，但读取时容忍小数与指数，按原样收下由上层解析失败后回落默认值。
+            // 读取时保留合法数字文本（含小数、指数），由上层按键解释；未更新的扩展项可按原文写回。
             return TryParseNumber(text, ref position, out value);
         }
 
@@ -229,10 +243,15 @@ namespace Auto7z_WPF.Services
                         case 'u':
                             // \uXXXX：取四位十六进制。代理对会被拆成两个 \u，这里原样拼回，交给调用方当普通字符处理。
                             if (position + 4 >= text.Length) return false;
-                            if (!int.TryParse(text.Substring(position + 1, 4), NumberStyles.HexNumber,
-                                    CultureInfo.InvariantCulture, out int code))
+                            int code = 0;
+                            for (int i = 1; i <= 4; i++)
                             {
-                                return false;
+                                char digit = text[position + i];
+                                code <<= 4;
+                                if (digit >= '0' && digit <= '9') code += digit - '0';
+                                else if (digit >= 'A' && digit <= 'F') code += digit - 'A' + 10;
+                                else if (digit >= 'a' && digit <= 'f') code += digit - 'a' + 10;
+                                else return false;
                             }
                             builder.Append((char)code);
                             position += 4;
@@ -267,6 +286,12 @@ namespace Auto7z_WPF.Services
         /// </summary>
         public static string Build(IReadOnlyList<KeyValuePair<string, string>> entries, IReadOnlyList<bool> isBoolean)
         {
+            return BuildWithExtensions(entries, isBoolean, entries.Count, null);
+        }
+
+        internal static string BuildWithExtensions(IReadOnlyList<KeyValuePair<string, string>> entries,
+            IReadOnlyList<bool> isBoolean, int firstExtension, Document original)
+        {
             var builder = new StringBuilder(256);
             builder.Append("{\n");
 
@@ -279,9 +304,14 @@ namespace Auto7z_WPF.Services
                 AppendEscaped(builder, key);
                 builder.Append("\": ");
 
-                // 布尔与整数按原生 JSON 标量写出，字符串加引号 —— 这样任何 JSON 解析器都能正确还原类型。
+                // 优先保留未更新的扩展标量原文；否则先按布尔标记、再按整数文法写出，其余加引号。
                 bool raw = isBoolean != null && i < isBoolean.Count && isBoolean[i];
-                if (raw)
+                if (i >= firstExtension && original != null && original.Tokens.TryGetValue(key, out string token))
+                {
+                    // 仅复用已由扫描器完整验证、且未被显式更新的扩展标量。
+                    builder.Append(token);
+                }
+                else if (raw)
                 {
                     // JSON 只认小写的 true/false；C# 的 bool.ToString() 给出 "True"/"False"，
                     // 直接写出去就是非法 JSON，Python 的 json / JS 的 JSON.parse 都会报错。
@@ -340,8 +370,9 @@ namespace Auto7z_WPF.Services
         {
             if (value == null) return;
 
-            foreach (char ch in value)
+            for (int i = 0; i < value.Length; i++)
             {
+                char ch = value[i];
                 switch (ch)
                 {
                     case '"': builder.Append("\\\""); break;
@@ -352,7 +383,9 @@ namespace Auto7z_WPF.Services
                     case '\r': builder.Append("\\r"); break;
                     case '\t': builder.Append("\\t"); break;
                     default:
-                        if (ch < ' ')
+                        // 单独代理码元必须转义，免得编码器把原有的合法转义静默替换成 U+FFFD。
+                        if (ch < ' ' || (char.IsSurrogate(ch)
+                            && !char.IsSurrogatePair(value, i) && !(i > 0 && char.IsSurrogatePair(value, i - 1))))
                         {
                             builder.Append("\\u").Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
                         }
@@ -365,40 +398,29 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        /// <summary>
-        /// 写入文件：UTF-8 无 BOM。
-        ///
-        /// <paramref name="allowedRoot"/> 是**必填**的（不是可选参数）：目标必须实际落在该根目录之内，
-        /// 否则抛 <see cref="UnauthorizedAccessException"/>。
-        ///
-        /// 为什么坚持必填：早先它是可选参数、默认不校验，于是「加了边界校验，但某个调用点漏传」
-        /// 会安静地过关 —— 这比完全没有校验更难发现，因为看着像已经守住了。
-        /// 改成必填后，新增写盘点必须显式回答「允许写到哪」，漏了就是编译错误。
-        /// 本程序所有写盘目标都由自己的目录推导（配置目录、状态目录、日志目录），
-        /// 因此这条校验眼下不会拦下任何一次正常写入；它是那道「将来把输出目录做成可配置」
-        /// 时**必须先有**的闸门 —— 少了它，一个被改成相对路径或带 ".." 的配置键
-        /// 就能把写盘带到数据目录之外。
-        ///
-        /// **用的是文件系统边界而不是字符串前缀判断。**
-        /// 纯字符串判断只能证明「路径写法在根下面」，证明不了「字节会落到根下面」：
-        /// 根目录本身若是 Junction，字符串在内部而数据在另一块磁盘上。
-        /// 写入是不可逆的副作用，判据必须看实际位置。
-        /// 待写文件本身通常还不存在 —— 检查会在第一个不存在的层级停下，
-        /// 它已有的祖先目录仍会被逐级验证。
-        ///
-        /// 非法路径直接抛出而不是静默改道：改道会让调用方以为写成功了，
-        /// 而文件其实在别处（或根本没写）。
-        /// </summary>
-        public static void WriteFile(string path, string content, string allowedRoot)
+        // StreamReader 自动识别 BOM 时会换回带替换回退的编码器。显式识别原先支持的
+        // UTF-8、UTF-16/32 LE/BE，解码异常由配置层按损坏处理，I/O 错误则原样上传。
+        internal static string ReadText(Stream stream)
         {
-            if (!FileSystemHelper.IsWithinFilesystemBoundary(path, allowedRoot))
-            {
-                throw new UnauthorizedAccessException(
-                    "拒绝写入数据目录以外的路径：" + path + "（允许的根：" + (allowedRoot ?? "<null>") + "）");
-            }
+            byte[] bytes;
+            int count = checked((int)stream.Length);
+            using (var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true))
+                bytes = reader.ReadBytes(count);
+            if (bytes.Length != count) throw new EndOfStreamException();
+            Encoding encoding = new UTF8Encoding(false, true);
+            if (count >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+                encoding = new UTF32Encoding(true, false, true);
+            else if (count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+                encoding = count >= 4 && bytes[2] == 0 && bytes[3] == 0
+                    ? (Encoding)new UTF32Encoding(false, false, true) : new UnicodeEncoding(false, false, true);
+            else if (count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+                encoding = new UnicodeEncoding(true, false, true);
 
-            // 无 BOM：与 .sha256 产物同一约定，带 BOM 的文件会让不少解析器把首个键当成无效内容。
-            File.WriteAllText(path, content, new UTF8Encoding(false));
+            // 整段严格解码，连文件末尾的残缺多字节序列也不能忽略。最多去掉最前的一枚 BOM。
+            string text = encoding.GetString(bytes);
+            if (text.Length == 0 || text[0] != '\uFEFF') return text;
+            if (text.Length > 1 && text[1] == '\uFEFF') throw new DecoderFallbackException();
+            return text.Substring(1);
         }
         #endregion
     }

@@ -7,14 +7,14 @@ using System.Reflection;
 namespace Auto7z_WPF.Services
 {
     /// <summary>
-    /// 启动并托管外部看门狗进程（<c>Auto7zWatchdog.exe</c>）。
+    /// 通过中继尝试启动外部看门狗进程（<c>Auto7zWatchdog.exe</c>）。
     ///
     /// ## 它补的是哪一段
     ///
     /// 崩溃恢复（<see cref="TaskStateService.CleanupStaleTask"/>）只在**下次启动**时跑。
     /// 用户压了 100 GB、进程被任务管理器结束、然后再也没打开过程序 ——
     /// 那些分卷残片就永远躺在盘上。看门狗补的就是「崩溃之后没人再启动程序」这一段：
-    /// 主进程横死时，它把主程序再拉起来一次，让启动恢复照常发生。
+    /// 确认主进程退出且命中归属锁时，它尝试拉起主程序执行启动恢复。
     ///
     /// ## 为什么是独立进程而不是进程内线程
     ///
@@ -31,65 +31,70 @@ namespace Auto7z_WPF.Services
     /// </summary>
     public static class WatchdogLauncher
     {
-        /// <summary>看门狗的可执行文件名，与产品同目录。</summary>
         /// <summary>
-        /// 看门狗的<b>程序集名</b>（不含扩展名），与产品同目录。
+        /// 看门狗的定位键，与产品同目录。
+        /// 值为看门狗的<b>程序集名</b>（不含扩展名）。
         ///
         /// 刻意<b>不是</b>文件名：文件名是约定，用户改名就失效
         /// （<c>Auto7zWatchdog (1).exe</c>、杀软改名、绿色版解压工具改名）。
-        /// 程序集名由 <c>&lt;AssemblyName&gt;</c> 在编译期钉死在 PE 头里，改名改不掉。
+        /// 先查约定文件名，未命中时按版本资源的内部名匹配，不读取 CLR 程序集清单。
         ///
         /// 实测：<c>InternalName = AssemblyName + ".exe"</c>，而三个 exe 的
-        /// <c>ProductName</c> 都是 <c>Auto7z_WPF</c> —— 所以只能靠 InternalName 区分。
+        /// <c>ProductName</c> 都是 <c>Auto7z_WPF</c> —— 所以回退时用 InternalName 区分。
         /// </summary>
         private const string WatchdogAssemblyName = "Auto7zWatchdog";
 
         /// <summary>
         /// 「本进程不要启动看门狗」的变量。
         ///
-        /// 三道防线里最外面的一道，与看门狗侧的常量同名同义：
+        /// 与看门狗侧的常量同名同义：
         ///   · 看门狗拉起恢复实例时设置它；
-        ///   · <see cref="Start"/> 见到它就整体放弃。
+        ///   · <see cref="Start"/> 在变量非空且不为 0 或读取异常时放弃启动。
         ///
-        /// 真正起作用的其实是「只在建锁成功之后才启动看门狗」这条结构约束 ——
-        /// 恢复实例压根走不到 <c>MarkTaskStarted</c>。但那条约束依赖调用点不变；
-        /// 将来有人把启动挪到 Application_Startup，第一条就断了，这一条还能挡住
-        /// 无限进程链。**安全边界上多一道只花一行代码，漏一道就是一串进程。**
-        ///
-        /// 同一个变量还有第三种用法：测试需要确定性地观察「没有看门狗时」的行为，
-        /// 也把它设上。一个变量一个含义 —— 「本进程不起看门狗」，不再分叉。
+        /// 恢复实例在 Application_Startup 中先于启动点返回；这个变量是额外保障，
+        /// 也供测试独立关闭看门狗。
         /// </summary>
         public const string SuppressVariable = "AUTO7Z_NO_WATCHDOG";
 
         /// <summary>
-        /// 本进程是否已经启动过一个看门狗。
+        /// 本进程是否已占用看门狗的启动名额（包括启动中或中继超时、结果未知）。
         ///
-        /// **一个进程最多一个。** 看门狗的判据是「监视的 PID 死了且盘上还留着锁」，
+        /// **按进程占位。** 看门狗在确认目标退出后检查任务锁是否匹配，
         /// 与具体是哪个任务无关，所以一个就够；每跑一个任务就再起一个，
         /// 只会让后来的那些在主进程退出后逐个空转一遍。
         /// </summary>
         private static bool _started;
+        private static bool _retryPending;
 
         private static readonly object _syncRoot = new object();
 
         /// <summary>
-        /// 启动看门狗监视本进程。**必须在 <c>MarkTaskStarted</c> 建锁成功之后调用。**
-        ///
-        /// 放在那里而不是启动路径上，是整套机制能够终止的**唯一原因**：
-        /// 只有真正开始干活、且已经在磁盘上留下锁的进程才需要被监视。
-        /// 恢复实例（<c>-recover</c>）跑完清理就退出，它从不建锁、从不起看门狗 ——
-        /// 于是「主程序 → 看门狗 → 主程序 → 看门狗」这条链在恢复实例处终止。
-        ///
-        /// 任何一步失败都只记日志、绝不抛：看门狗是兜底，不是主流程的一部分。
-        /// 起不来看门狗时程序行为与今天完全一致（下次启动照常清理）。
+        /// 主程序启动时调用，早于任何任务。看门狗等本进程退出后才检查任务锁。
+        /// 启动失败不终止主流程；可能短暂等待中继，下次正常启动仍会检查残留。
         /// </summary>
         public static void Start()
+        {
+            StartCore(false);
+        }
+
+        /// <summary>首次 TryLaunch 返回 false 时可补试一次；抑制、缺件和中继等待超时不触发补试。</summary>
+        internal static void RetryIfNeeded()
+        {
+            lock (_syncRoot)
+            {
+                if (!_retryPending) return;
+                _retryPending = false;
+            }
+            StartCore(true);
+        }
+
+        private static void StartCore(bool retry)
         {
             try
             {
                 if (IsSuppressed())
                 {
-                    // 恢复实例走这里。留一条 Info：排查「为什么没看到看门狗」时，
+                    // 尝试按 Info 记录（受常规日志级别过滤）：排查「为什么没看到看门狗」时，
                     // 这条能直接区分「被抑制」与「启动失败」。
                     Log("看门狗已由环境变量 " + SuppressVariable + " 抑制，本进程不启动看门狗",
                         LogService.ErrorLevel.Info);
@@ -100,19 +105,19 @@ namespace Auto7z_WPF.Services
                 if (watchdogPath == null)
                 {
                     // 部署缺件（用户只拷了主程序）。降级运行是安全的：
-                    // 崩溃残留仍会在下次启动时被清理，只是少了「自动再启动」这一层。
+                    // 下次启动仍会检查崩溃残留，只是少了「自动再启动」这一层。
                     //
                     // **只写日志，不打扰用户。** 早先这里会记一个状态、让调用方弹
                     // MessageWindow 提醒；实测那个提示会在**每次任务开始前**弹出，
-                    // 而看门狗缺失只是少了一层兜底（残留仍会在下次启动时清理）——
+                    // 而看门狗缺失只是少了一层兜底（下次启动仍会检查残留）——
                     // 为它打断用户很恼火，也容易让人误以为任务出了问题。
-                    // 静默降级才最不影响使用体验：需要排查的人去查问题日志即可。
+                    // 静默降级才最不影响使用体验：日志级别允许时可查问题日志。
                     //
-                    // 写两条：
+                    // 尝试按 Warning 记录两条：
                     //   · 第一条是给排查者看的技术细节（哪个程序集名、该在哪找）；
                     //   · 第二条取 Warn_WatchdogMissing 语言键，说的是「用户能看懂的后果」
                     //     —— 这个键留在三语词典里就是为这条日志准备的，不取用它就成了死键。
-                    Log("未找到程序集名为 " + WatchdogAssemblyName + " 的看门狗（应与主程序同目录），"
+                    Log("WD.MISSING 未找到程序集名为 " + WatchdogAssemblyName + " 的看门狗（应与主程序同目录），"
                         + "本次不启动看门狗；崩溃残留仍会在下次启动时清理",
                         LogService.ErrorLevel.Warning);
 
@@ -132,13 +137,16 @@ namespace Auto7z_WPF.Services
 
                 if (!TryLaunch(watchdogPath))
                 {
-                    // 允许下一次任务再试：一次资源紧张导致的启动失败不该永久关闭保护。
-                    lock (_syncRoot) { _started = false; }
+                    lock (_syncRoot)
+                    {
+                        _started = false;
+                        _retryPending = !retry;
+                    }
                 }
             }
             catch (Exception ex)
             {
-                Log("启动看门狗失败：" + ex.Message + "；崩溃残留将留待下次启动清理",
+                Log("WD.FAILED 启动看门狗失败：" + FailureDetail(ex) + "；崩溃残留将留待下次启动清理",
                     LogService.ErrorLevel.Warning);
             }
         }
@@ -160,35 +168,75 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        private static bool TryLaunch(string watchdogPath)
+        // 中继与监视进程各自提供启动证据。取元数据失败也不能让中继被误判为启动失败。
+        private static void RecordRelay(Process relay, string trace, int pid, string started)
         {
             try
             {
+                string message = string.Format(CultureInfo.InvariantCulture,
+                    "WD.RELAY trace={0} targetPid={1} targetUtc={2} relayPid={3} entry={4}",
+                    trace, pid, string.IsNullOrEmpty(started) ? "unknown" : started,
+                    relay.Id, Assembly.GetEntryAssembly().GetName().Name);
+                new LogService().WriteLog(message, LogService.ErrorLevel.Info);
+            }
+            catch { /* 日志失败不影响监视。 */ }
+        }
+
+        private static string FailureDetail(Exception error)
+        {
+            return "type=" + error.GetType().Name + " hresult=0x" + error.HResult.ToString("X8", CultureInfo.InvariantCulture);
+        }
+
+        private static bool TryLaunch(string watchdogPath)
+        {
+            string trace = "none";
+            try
+            {
+                // 关掉 Process 句柄不会解除父子关系。只让短命中继创建看门狗，
+                // 中继退出后 Windows 仍记录它的 PID，但主进程的存活子树中已没有看门狗。
+                // 不指定第三方父进程，也绝不在中继失败时改回直接启动。
+                const string command = "/d /e:on /v:on /c start \"\" /b \"!AUTO7Z_WATCHDOG_PATH!\" !AUTO7Z_WATCHDOG_ARGS!";
+                string arguments = BuildArguments(out int pid, out string started);
+                // cmd 有 8191 字符上限；给固定命令留足空间，宁可报错也不转发截断的路径。
+                if (command.Length + watchdogPath.Length + arguments.Length > 8191)
+                    throw new PathTooLongException("看门狗启动命令过长");
+
                 var startInfo = new ProcessStartInfo
                 {
-                    FileName = watchdogPath,
-                    Arguments = BuildArguments(),
+                    FileName = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                    Arguments = command,
                     UseShellExecute = false,
-
-                    // 看门狗是 WinExe，本来就没有控制台；这里显式写上是为了
-                    // 「将来若把它改成 Console 子系统」时不会突然冒出一个黑窗口。
                     CreateNoWindow = true,
                     WorkingDirectory = Path.GetDirectoryName(watchdogPath)
                 };
-
-                using (Process watchdog = Process.Start(startInfo))
+                // /d 禁止 AutoRun；命令本身固定，路径和参数只在元字符解析后延迟展开一次，
+                // 保留文件名中的 %、!、^、& 等。仅修改中继的环境，不改主进程环境。
+                startInfo.EnvironmentVariables["AUTO7Z_WATCHDOG_PATH"] = watchdogPath;
+                startInfo.EnvironmentVariables["AUTO7Z_WATCHDOG_ARGS"] = arguments;
+                // 每次尝试独立关联，既不改变六参契约，也不让旧看门狗因未知开关而静默退出。
+                trace = Guid.NewGuid().ToString("N");
+                startInfo.EnvironmentVariables["AUTO7Z_WATCHDOG_TRACE"] = trace;
+                using (Process relay = Process.Start(startInfo))
                 {
-                    // **立刻放手，不等它。** 等待会把任务线程拖在这里，
-                    // 而且看门狗的运行时长本来就等于主进程剩余的全部生命周期。
-                    // 句柄关掉不影响它继续运行 —— 它已经是独立进程了。
-                    if (watchdog == null) return false;
+                    if (relay == null) throw new InvalidOperationException("未能创建看门狗启动中继");
+                    RecordRelay(relay, trace, pid, started);
+                    // /b 不开新窗口；start 不等待看门狗。只短暂等待中继，超时不能判定
+                    // 是否已经创建成功，不能补起第二个看门狗，更不能强杀中继。
+                    if (!relay.WaitForExit(1500))
+                        Log("WD.TIMEOUT trace=" + trace + " 看门狗启动中继未及时退出，启动结果未知，不重复启动", LogService.ErrorLevel.Warning);
+                    else if (relay.ExitCode != 0)
+                    {
+                        Log("WD.FAILED trace=" + trace + " 看门狗启动中继退出码：" + relay.ExitCode
+                            + "；崩溃残留将留待下次启动清理", LogService.ErrorLevel.Warning);
+                        return false;
+                    }
                 }
 
                 return true;
             }
             catch (Exception ex)
             {
-                Log("看门狗进程启动失败（" + watchdogPath + "）：" + ex.Message
+                Log("WD.FAILED trace=" + trace + " 看门狗进程启动失败：" + FailureDetail(ex)
                     + "；崩溃残留将留待下次启动清理",
                     LogService.ErrorLevel.Warning);
                 return false;
@@ -198,26 +246,34 @@ namespace Auto7z_WPF.Services
         /// <summary>
         /// 组装看门狗参数。
         ///
-        /// 全部是「看门狗自己算不出来、只能由被监视方提供」的事实：
+        /// 向看门狗提供六项参数：
         ///   · <c>--pid</c>      我自己是谁
         ///   · <c>--start</c>    我这个 PID 是什么时候起来的（识破 PID 重用）
-        ///   · <c>--data</c>     数据目录在哪（job.lock 与日志都在它下面；
-        ///                       测试的改道变量也一并生效，不需要额外传参）
+        ///   · <c>--data</c>     启动时的数据目录（含改道），作为初始日志根
+        ///   · <c>--local-data</c> 与 <c>--portable-data</c> 普通与便携模式的候选目录
         ///   · <c>--launcher</c> 崩溃后拉起哪个 exe（就是我自己，不能靠猜）
         ///
         /// 「当前任务」不在其中：看门狗不需要知道是哪个任务。
-        /// 它的判据只有一条 —— 我监视的 PID 死了，而盘上还留着锁。
+        /// 确认监视目标已退出且命中归属锁后，看门狗才尝试拉起恢复实例。
         ///
-        /// 路径可能含空格，所以一律加引号并转义内部的引号自己 ——
+        /// 路径可能含空格，字符串参数仅外包双引号，空值也保留一对引号 ——
         /// 不用 <c>ProcessStartInfo.ArgumentList</c>（.NET Framework 4.7.2 没有它）。
         /// </summary>
-        private static string BuildArguments()
+        private static string BuildArguments(out int pid, out string started)
         {
-            int pid = Process.GetCurrentProcess().Id;
+            using (var current = Process.GetCurrentProcess()) pid = current.Id;
+            started = GetCurrentProcessStartTimeUtc();
+
+            // 启动后仍可切换便携模式。保留 --data，并让同一个看门狗知道两种位置。
+            string currentData = AppPaths.DataDirectory;
+            string localData = Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName);
+            string portableData = Path.Combine(AppPaths.GetPortableRootDirectory(), AppPaths.DataFolderName);
 
             return "--pid " + pid.ToString(CultureInfo.InvariantCulture)
-                   + " --start " + Quote(GetCurrentProcessStartTimeUtc())
-                   + " --data " + Quote(AppPaths.DataDirectory)
+                   + " --start " + Quote(started)
+                   + " --data " + Quote(currentData)
+                   + " --local-data " + Quote(localData)
+                   + " --portable-data " + Quote(portableData)
                    + " --launcher " + Quote(CurrentExecutablePath());
         }
 
@@ -225,16 +281,16 @@ namespace Auto7z_WPF.Services
         /// 当前进程的启动时间（UTC ISO-8601，"o" 格式）。
         ///
         /// 与 job.lock 第 4 行用同一个格式与同一个来源，看门狗两侧才能按同一条判据比对。
-        /// 取不到时返回空串：那时看门狗退回「只比 PID」，
-        /// 比因为一句诊断信息缺失就完全不起看门狗要好。
+        /// 取不到时保留旧参数形态，由看门狗尝试从同一任务锁补齐；无法核实则不等待。
         /// </summary>
         private static string GetCurrentProcessStartTimeUtc()
         {
             try
             {
-                return Process.GetCurrentProcess().StartTime
-                    .ToUniversalTime()
-                    .ToString("o", CultureInfo.InvariantCulture);
+                using (var current = Process.GetCurrentProcess())
+                {
+                    return current.StartTime.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
+                }
             }
             catch
             {
@@ -275,13 +331,13 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        /// <summary>看门狗的完整路径；同目录下没有这个文件时返回 null。</summary>
         /// <summary>
-        /// 看门狗的完整路径；按<b>程序集名</b>在程序目录里找，找不到返回 null。
+        /// 在程序目录里查找看门狗，未找到或查询失败返回 null。
+        /// 优先约定文件名，未命中时由 <see cref="ExecutableLocator"/> 查版本资源内部名。
         ///
-        /// 找不到有两种原因，处置相同（都不启动、日志各写一条）：
-        ///   · 看门狗被改名 → <see cref="ExecutableLocator"/> 读 PE 头能找到它；
-        ///   · 看门狗真的不在（只拷了主程序、被杀软隔离）→ 找不到，降级运行。
+        /// 改名与缺件的处理不同：
+        ///   · 改名后若仍能定位，继续尝试启动；
+        ///   · 返回 null 时，启动方尝试记两条 Warning 并降级运行。
         /// </summary>
         private static string GetWatchdogPath()
         {

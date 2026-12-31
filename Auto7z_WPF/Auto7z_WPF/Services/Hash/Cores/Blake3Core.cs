@@ -5,7 +5,7 @@ namespace Auto7z_WPF.Services
     /// <summary>
     /// BLAKE3（默认 32 字节输出）。
     ///
-    /// 与 BLAKE2 的差别不在压缩函数，而在结构：BLAKE3 是一棵二叉 Merkle 树。
+    /// 本实现不仅有自己的压缩函数，整体结构也是一棵二叉 Merkle 树。
     /// 数据按 1024 字节切成 chunk，chunk 内再按 64 字节切成 block；chunk 内的 block
     /// 依次压成链值（CV），chunk 之间再两两配对压成父节点，最后剩一个节点时以 ROOT
     /// 标志做最后一次压缩，取前 8 个字就是摘要。
@@ -106,8 +106,8 @@ namespace Auto7z_WPF.Services
             }
             else
             {
-                // 栈顶是最后完成的那个 chunk，从它开始自下而上合并；
-                // 与栈上已有的左子树比，它永远在右边。
+                // 最后一个 chunk 尚未入栈，先算出它的链值作为右侧起点；
+                // 从栈顶向下依次取左子树，与当前右侧结果合并。
                 CompressChunk(0u);
 
                 for (int left = _stackDepth - 1; left >= 0; left--)
@@ -164,7 +164,7 @@ namespace Auto7z_WPF.Services
         /// 第 k 层装着 2^k 个 chunk 合成的链值，收尾时从栈顶往下并上去就是整棵树的根。
         ///
         /// 不用「攒齐全部 chunk 再两两合并」：那会把内存变成 O(n)，而这里恒为 O(log n)。
-        /// 最后一个 chunk **不进栈** —— 收尾时它自己是右子树，直接参与最上层的合并。
+        /// 最后一个 chunk **不进栈**，收尾时从它开始与栈中各子树逐层合并。
         /// </summary>
         private void FoldChunk()
         {
@@ -185,7 +185,7 @@ namespace Auto7z_WPF.Services
             _chunkCounter = _chunkCounter + 1;
         }
 
-        /// <summary>父节点的块就是左右两个链值首尾相接（128 字节 = 满块），计数器为 0。</summary>
+        /// <summary>父节点的块就是左右两个链值首尾相接（64 字节，恰好一块），计数器为 0。</summary>
         private void SetParentBlock(uint[] left, uint[] right)
         {
             for (int i = 0; i < 8; i++) _block[i] = left[i];

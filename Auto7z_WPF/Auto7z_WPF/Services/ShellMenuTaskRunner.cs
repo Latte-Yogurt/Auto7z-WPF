@@ -1,5 +1,7 @@
 using System;
+using System.ComponentModel;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Threading;
 using Auto7z_WPF.Models;
@@ -35,15 +37,41 @@ namespace Auto7z_WPF.Services
 
             // 从菜单点进来期望「点了就走」，只开进度窗口；完整主窗口会连带加载目录树等初始状态，既慢又突兀。
             var progress = new ProcessWindow();
+            // Show 之前就接收本轮取消；BeginTask 链接令牌时也会接住先到的信号。
+            using (var cancellation = new CancellationTokenSource())
+            {
+                _viewModel.ShellCancellation = cancellation.Token;
+                progress.CancelRequested += cancellation.Cancel;
+                try
+                {
+                    RunWithProgress(mode, progress);
+                }
+                finally
+                {
+                    progress.CancelRequested -= cancellation.Cancel;
+                    _viewModel.ShellCancellation = CancellationToken.None;
+                }
+            }
+        }
+
+        private void RunWithProgress(string mode, ProcessWindow progress)
+        {
+            void OnProgressClosing(object sender, CancelEventArgs e)
+            {
+                e.Cancel = true;
+                progress.RequestCancel();
+            }
+
+            progress.Closing += OnProgressClosing;
             progress.Show();
 
             // **在 worker 启动之前就把「准备中…」写进窗口。**
             //
-            // 窗口的 XAML 默认文案已经是 ProcessWaiting，所以这里看起来像是重复设置；
-            // 但那条默认值只在 XAML 加载成功、且资源字典里有这个键时才生效。
+            // 窗口的 XAML 绑定 Status，默认文案由进度窗口的 ViewModel 取 ProcessWaiting；
+            // 资源缺失时该默认值可能为空。
             // 更重要的是：它只是**初始值**，一旦有进度事件进来就会被覆盖，
             // 而进度事件之间可能有几十秒的空档（扫体积、建目录、提取组件）。
-            // 显式写一次，把「窗口一出现就有话说」变成代码保证而不是 XAML 的副作用。
+            // 这里显式写入准备阶段的文案，不依赖 Status 的默认值。
             progress.SetStatus(_viewModel.GetStageText(ProgressStage.Preparing));
             progress.SetProgress(0);
 
@@ -57,7 +85,7 @@ namespace Auto7z_WPF.Services
             // 这里只提供"worker 是否还在跑"这个事实。
             // `body` 在守卫建立之后才被赋值，所以 lambda 里要防它还是 null 的那一瞬。
             Thread body = null;
-            var outcome = new WorkerOutcome();
+            var outcome = new TaskCompletionSource<Exception>();
 
             using (var guard = new LostWakeupGuard(() => body != null && body.IsAlive))
             {
@@ -70,70 +98,44 @@ namespace Auto7z_WPF.Services
                 };
                 body.Start();
 
-                var cancelTimer = new DispatcherTimer(DispatcherPriority.Background)
-                {
-                    Interval = TimeSpan.FromMilliseconds(150)
-                };
-                cancelTimer.Tick += (s, e) =>
-                {
-                    if (!progress.Cancelled) return;
-                    cancelTimer.Stop();
-                    _viewModel.CancelCurrentTask();
-                };
-                cancelTimer.Start();
-
-                progress.Closing += (s, e) =>
-                {
-                    if (progress.AllowClose) return;
-                    // 任务还没结束就点关闭时不能直接关窗，先转成取消请求，
-                    // 等后台线程真正收尾后再由 AllowClose 放行。
-                    e.Cancel = true;
-                    progress.RequestCancel();
-                };
-
-                try
-                {
-                    // 一直等到 worker 真正结束。**这里没有超时**：
-                    // 任务跑 11 小时是它的正常耗时，不是故障。
-                    // 唯一的放开途径是 worker 自己在结束时置 Continue，
-                    // 以及守卫在「worker 已结束而唤醒信号丢了」时补上的那一次。
-                    guard.Wait();
-                }
-                finally
-                {
-                    cancelTimer.Stop();
-                }
+                // 等待 frame 退出，不是 Join worker。**这里没有任务超时**：
+                // 任务跑 11 小时是它的正常耗时，不是故障。
+                // 通常由 worker 在收尾时请求将 Continue 置为 false，
+                // 若唤醒信号丢失，则由守卫在发现 worker 已结束时补醒。
+                guard.Wait();
             }
 
-            progress.AllowClose = true;
+            // Dispatcher 退出也可能结束等待。只有收到本次任务结果，才能撤下关窗保护。
+            if (!outcome.Task.IsCompleted)
+            {
+                Failed = true;
+                return;
+            }
+
+            progress.Closing -= OnProgressClosing;
             progress.Close();
 
-            if (outcome.Failure != null)
+            Exception failure = outcome.Task.Result;
+            if (failure != null)
             {
                 Failed = true;
                 new LogService().WriteLog(
-                    EnumText.GetErrorText("Log_TaskException", "任务执行异常：{0}", outcome.Failure.Message),
+                    EnumText.GetErrorText("Log_TaskException", "任务执行异常：{0}", failure.Message),
                     LogService.ErrorLevel.Error);
             }
         }
         #endregion
 
         #region 后台任务体
-        /// <summary>后台任务的产出。异常在这里交接给 UI 线程，而不是靠闭包写外部变量。</summary>
-        private sealed class WorkerOutcome
-        {
-            /// <summary>任务抛出的异常；正常结束为 null。</summary>
-            public Exception Failure;
-        }
-
         /// <summary>
         /// 后台任务的全部内容。
         ///
         /// 抽成独立方法是为了让 <see cref="Run"/> 保持成
         /// 「建窗口 → 起线程 → 等 → 收尾」这一条直线，读的人不必在闭包里翻找。
         /// </summary>
-        private void RunWorker(string mode, ProcessWindow progress, DispatcherFrame frame, WorkerOutcome outcome)
+        private void RunWorker(string mode, ProcessWindow progress, DispatcherFrame frame, TaskCompletionSource<Exception> outcome)
         {
+            Exception failure = null;
             try
             {
                 Action<ProgressInfo> report = info =>
@@ -159,13 +161,15 @@ namespace Auto7z_WPF.Services
             {
                 // 先存下来，等进度窗口关掉之后再写日志：
                 // 在窗口生命周期里抛出去会把 PushFrame 的等待一起打断。
-                outcome.Failure = ex;
+                failure = ex;
             }
             finally
             {
-                // 让 PushFrame 退出是**无条件**的：这一句放在 if (app != null) 里，
-                // 一旦 Application.Current 在任务收尾时已经变成 null（进程退出中），
-                // 就再也没有人唤醒 UI 线程，而 worker 又是非后台线程，整个进程挂死。
+                // 先交接实际结果，再通知等待方；正常返回时没有异常。
+                outcome.SetResult(failure);
+                // finally 中始终尝试唤醒：有 Application 时先投递到 Dispatcher，
+                // 没有 Application 或投递抛异常时直接尝试置位。
+                // 若仍漏掉唤醒，守卫可在 worker 退出后通过 UI 定时器补醒。
                 // 唤醒动作对 Dispatcher 而言是幂等的，重复置 false 没有副作用。
                 WakeWait(frame);
             }
@@ -174,9 +178,9 @@ namespace Auto7z_WPF.Services
         /// <summary>
         /// 补上那次唤醒。
         ///
-        /// 投递失败时会直接置位 —— 这条路径本该走不到，而 <see cref="LostWakeupGuard"/>
+        /// 无 Application 或投递抛异常时尝试直接置位，<see cref="LostWakeupGuard"/>
         /// 的轮询是它的兜底。**不留日志**：这里写日志同样要取写入闸，
-        /// 而此刻进程可能正在退出，写出去也是丢弃。
+        /// 此刻进程可能正在退出，不能保证日志落盘。
         /// </summary>
         private static void WakeWait(DispatcherFrame frame)
         {
@@ -201,7 +205,7 @@ namespace Auto7z_WPF.Services
             }
             catch
             {
-                // 有意忽略：连置位都失败说明协作者已经销毁，只能交给守卫的轮询。
+                // 有意忽略：直接置位失败时仍有守卫的轮询兜底。
             }
         }
         #endregion

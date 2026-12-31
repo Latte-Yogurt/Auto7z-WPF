@@ -18,7 +18,7 @@ namespace Auto7z_WPF.Services
         /// 实测修复前后都通过，那种测试只能证明「没崩」，不能证明「窗口被关掉了」。
         /// 只有在这里开一个固定的缝，让测试把监听线程精确停在窗口中间，
         /// 再在此时调用 Dispose，才能区分两种实现：
-        ///   · 有生命周期锁：Dispose 看到 `_running=false` 生效，监听线程随即退出；
+        ///   · 有生命周期锁：Dispose 在锁内置停，监听线程复查后关闭新管道并退出；
         ///   · 没有锁（旧实现）：Dispose 读到 `_currentPipe` 为 null 后直接返回，
         ///     监听线程随后创建管道并永久阻塞在 WaitForConnection。
         ///
@@ -55,8 +55,8 @@ namespace Auto7z_WPF.Services
                     requested = true;
                     continue;
                 }
-                // 只收 --feed 之后的参数：前面的仍归命令行解析，
-                // 这样同一次启动不会因为测试开关而改变正常参数的语义。
+                // 只收 --feed 之后非空白且非 --feed 的参数；启用注入时，
+                // 启动入口仅从全部参数中保留恢复开关交给常规解析。
                 if (requested) collected.Add(arg);
             }
 

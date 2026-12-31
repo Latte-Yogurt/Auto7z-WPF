@@ -1,7 +1,10 @@
 using System;
-using System.Diagnostics;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Text;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -30,313 +33,198 @@ namespace Auto7z_WPF.Services
             string portableRoot = AppPaths.GetPortableRootDirectory();
             string target = Path.Combine(portableRoot, AppPaths.DataFolderName);
 
-            // **先记下目标数据目录本来在不在**（P1-2 后半句）。
-            //
-            // 便携判据是 `Directory.Exists(程序目录下的 .config)`。
-            // 而 `MoveDataDirectory` 里的 `AcquireOrCreate(target)` 在首次切便携时
-            // 会**连带建出 `.config` 这个父目录** —— 之后任何一步失败都只是
-            // `return false`，没有回滚。于是磁盘上留下：
-            //
-            //     <.config>\Auto7z\   只搬了一半的文件
-            //     <.config>\          存在 ⇒ 下次启动判定为便携
-            //
-            // 数据没丢（源目录完整），但**程序会以便携模式去读一棵残缺的目录**，
-            // 用户看到的是「文件不见了」。这与 P1-2 上半句（源不能被提前删）
-            // 是同一件事的两面：搬迁要么整体成功，要么磁盘上看不出它发生过。
-            bool targetExistedBefore = Directory.Exists(target);
-
-            // **记下搬迁前源目录的完整文件清单**（数量 + 总长度）。
-            //
-            // 存在的理由是「删源先于失败判定」这条真实的数据丢失路径：
-            // `CopyThenDeleteSource` 内部的 `DeleteSourceTree` 会在**校验之前**
-            // 逐文件删除源。若随后 `VerifyUnchanged` / 源是否已空 / 源是否被换成链接
-            // 任一判定失败，`MoveToPortable` 会认为「整棵目标是本次刚建的半成品」并递归删掉它
-            // —— 源已被删空、目标被删，两份都不存在。
-            //
-            // 有了这份清单就能判断「源是否被动过」：动过的源不允许触发回滚删除。
-            SourceInventory before = SourceInventory.Capture(
-                Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName));
-
-            bool moved = MoveDataDirectory(
-                Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName),
-                target);
-
-            if (!moved && !targetExistedBefore)
-            {
-                // 只回滚「整棵目标树都是本次刚建的」**且源确实一个文件都没少**的情况。
-                //
-                // 目标原本就存在时，里面可能有上一轮的数据，不能整棵删。
-                // 源在这次搬迁里被动过（有文件被删掉）时更不能删目标 ——
-                // 那可能是**唯一**的一份完整数据。
-                if (before.StillIntact(Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName)))
-                {
-                    RollBackPartiallyMovedTarget(target, portableRoot);
-                }
-            }
-
-            return moved;
+            string source = Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName);
+            return MoveWithRollback(source, target, portableRoot);
         }
 
-        /// <summary>
-        /// 搬迁前对源数据目录做的「文件数量 + 总长度」快照，用来判断
-        /// **失败之后源是否已经被动过**。
-        ///
-        /// 存在的理由是「提交（删源）发生在失败判定之前」这条数据丢失路径：
-        /// `CopyThenDeleteSource` 内部的 `DeleteSourceTree` 会在
-        /// `VerifyUnchanged` / 「源已空」/「源不是链接」这三道判定**之前**
-        /// 逐文件删除源。任何一个判定随后失败，`MoveToPortable` 都会把整套目标
-        /// 当作「本次刚建的半成品」递归删掉 —— 源已删空、目标被删，两份都不存在。
-        ///
-        /// 判据取「文件数 + 总长度」，而不是逐个文件的哈希：
-        ///   · 逐个哈希在几万个文件的数据目录上会让切换模式多等十几秒；
-        ///   · 这里只需要回答「有没有文件被删掉」这一个问题，
-        ///     数量与总长度对「删掉部分源文件」足够敏感。
-        /// 取不到（目录不存在 / 无权枚举）时视为「内容未知」，一律**不**允许回滚删除 ——
-        /// 宁可留下一棵半成品目标树，也不能删掉唯一一份数据。
-        /// </summary>
-        private sealed class SourceInventory
+        // 不能凭「文件数 + 总长度」回滚整棵目标树：同长替换不会改变总量，
+        // 目标中也可能混有其他进程在搬迁期间新建的文件。只撤销本轮已证实的副本。
+        private sealed class CopyJournal
         {
-            private readonly bool _captured;
-            private readonly int _fileCount;
-            private readonly long _totalLength;
+            public readonly Dictionary<string, CopiedFile> Files =
+                new Dictionary<string, CopiedFile>(StringComparer.Ordinal);
+            public readonly Dictionary<string, CopiedDirectory> Directories =
+                new Dictionary<string, CopiedDirectory>(StringComparer.Ordinal);
+            public readonly List<string> CreatedDirectories = new List<string>();
+            public readonly List<string> Removed = new List<string>();
+            public string PendingPath;
+            public FileStream Pending;
+            public bool CleanupStarted;
+            public bool NewTarget;
+            public bool Finished;
+            public readonly List<Replacement> Replacements = new List<Replacement>();
+            public string TargetRoot;
+            public string RecoveryRoot;
+            public MigrationDirectoryLock RecoveryLock;
+            public FileStream Index;
+        }
 
-            private SourceInventory(bool captured, int fileCount, long totalLength)
+        // 自动搬迁涉及删除原件；不把路径、大小、时间当作不可靠文件索引的替代品。
+        internal static bool SupportsIdentity(string path)
+        {
+            try
             {
-                _captured = captured;
-                _fileCount = fileCount;
-                _totalLength = totalLength;
+                string root = Path.GetPathRoot(Path.GetFullPath(path));
+                if (string.IsNullOrEmpty(root) || root.Length != 3 || root[1] != ':') return false;
+                var drive = new DriveInfo(root);
+                return (drive.DriveType == DriveType.Fixed || drive.DriveType == DriveType.Removable)
+                    && string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase);
             }
-
-            /// <summary>采集快照；目录不存在时也算采集成功（0 个文件）。</summary>
-            public static SourceInventory Capture(string directory)
+            catch
             {
-                try
+                return false;
+            }
+        }
+
+        // 同步入口，提示只归本次调用者；搬迁中不可经 LogService 写回正在移动的目录。
+        [ThreadStatic] private static string _lastMigrationWarning;
+        internal static string LastMigrationWarning
+        {
+            get { return _lastMigrationWarning; }
+            private set { _lastMigrationWarning = value; }
+        }
+
+        private const string RecoverySuffix = ".auto7z-rollback";
+
+        private const string PendingSuffix = ".auto7z-pending";
+
+        private static string RecoveryPath(string directory, string suffix = RecoverySuffix)
+        {
+            string full = TrimTrailingSeparators(Path.GetFullPath(directory));
+            return Path.Combine(Path.GetDirectoryName(full), "." + Path.GetFileName(full) + suffix);
+        }
+
+        private static bool IsRecoveryDirectory(string directory)
+        {
+            string name = Path.GetFileName(directory);
+            return name.EndsWith(RecoverySuffix, StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith(PendingSuffix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool HasPendingRecovery(string directory)
+        {
+            try
+            {
+                string current = TrimTrailingSeparators(Path.GetFullPath(directory));
+                if (current.Split(Path.DirectorySeparatorChar).Any(IsRecoveryDirectory))
                 {
-                    if (!Directory.Exists(directory)) return new SourceInventory(true, 0, 0);
-
-                    int count = 0;
-                    long total = 0;
-
-                    foreach (string file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+                    LastMigrationWarning = "不能在旧版恢复区内搬迁：" + current;
+                    return true;
+                }
+                // 子树迁移也不能绕过父级待处理的恢复区；不向认可根之外探测兄弟项。
+                while (!string.IsNullOrEmpty(current) && IsUnderKnownRoot(current))
+                {
+                    // 普通根可以是盘符根；Auto7z 同级的两种记录已在上一层检查，卷根自身没有同级项。
+                    string parent = Path.GetDirectoryName(current);
+                    if (parent == null && current.Length == 3 && current[1] == ':'
+                        && string.Equals(current, Path.GetPathRoot(current), StringComparison.OrdinalIgnoreCase)) break;
+                    if (string.IsNullOrEmpty(parent)) throw new IOException("无法确认迁移记录的父目录。");
+                    foreach (string suffix in new[] { PendingSuffix, RecoverySuffix })
                     {
-                        count++;
-
-                        try
+                        string recovery = RecoveryPath(current, suffix);
+                        // 不靠解析内容放行：即使空文件、损坏、异型项或不可读也须人工处置。
+                        if (IsUnderKnownRoot(recovery) && (HasReparsePointAncestor(recovery)
+                            || ProbeDirectory(recovery) != DirectoryProbe.Missing))
                         {
-                            total += new FileInfo(file).Length;
-                        }
-                        catch
-                        {
-                            // 单个文件读不到长度：数量仍在计数，长度偏小会让判定更保守
-                            // （偏小等于「看起来被动过」，不会误放行回滚删除）。
+                            LastMigrationWarning = "迁移记录或恢复区已存在或不可安全访问，请先核对并另存，勿直接删除："
+                                + recovery;
+                            return true;
                         }
                     }
-
-                    return new SourceInventory(true, count, total);
+                    current = parent;
                 }
-                catch
-                {
-                    return new SourceInventory(false, 0, 0);
-                }
+                return false;
             }
-
-            /// <summary>
-            /// 源目录是否仍是搬迁前那一份**完整**内容。
-            /// 采集失败（内容未知）时返回 false —— 失败侧一律不允许删目标。
-            /// </summary>
-            public bool StillIntact(string directory)
+            catch
             {
-                if (!_captured) return false;
-
-                SourceInventory now = Capture(directory);
-                if (!now._captured) return false;
-
-                // 文件数不能少、总长度不能小。允许「变多/变大」（有别的进程在写），
-                // 那种情况下目标里可能缺内容，但源确实还在，删除目标同样是错的 —— 所以
-                // 只要与快照**不完全一致**就拒绝回滚。
-                return now._fileCount == _fileCount && now._totalLength == _totalLength;
+                LastMigrationWarning = "无法核对待处理的迁移记录：" + directory;
+                return true;
             }
         }
 
-        /// <summary>
-        /// 搬迁失败后，把**本次新建出来的**目标数据目录与 `.config` 根一起收回去。
-        ///
-        /// 只在「搬迁前目标数据目录不存在」时调用 —— 那棵树整个是本次创建的，
-        /// 里面不可能有用户既有数据，删除它不会造成损失。
-        ///
-        /// **为什么必须做**：便携判据只看 `.config` 目录是否存在。留下它，
-        /// 下次启动就会按便携模式读一棵只搬了一半的目录（见 P1-2 与 G7-01）。
-        ///
-        /// **失败不改结论**：回滚本身出错时，本次搬迁仍然是失败的。
-        /// 残留的 `.config` 会在下次启动被识别成便携 —— 这是已知的降级，
-        /// 但比「假装搬迁成功」安全得多。
-        /// </summary>
-        /// <param name="targetDirectory">目标数据目录（便携根下的 Auto7z 子目录）。</param>
-        /// <param name="portableRoot">便携根（程序目录下的 .config）。</param>
-        /// <param name="removePortableRoot">
-        /// 是否顺带清掉便携根。
-        ///
-        /// 只有「目标就在便携根之下」时才为 true —— 那时目标树删空之后 `.config`
-        /// 应当已空，可以一并收掉。
-        ///
-        /// **反向搬迁（便携 → 普通）必须传 false**：那时目标在 `%LOCALAPPDATA%` 之下，
-        /// 而**源**（`{便携根}/Auto7z`）仍然完好地躺在便携根里。清掉便携根会把
-        /// 唯一一份完好数据连根删掉 —— 这正是回滚要避免的事。
-        /// </param>
-        private static void RollBackPartiallyMovedTarget(string targetDirectory, string portableRoot,
-            bool removePortableRoot = true)
+        private static bool MoveWithRollback(string source, string target, string portableRootToRemove,
+            string portableSource = null)
         {
+            LastMigrationWarning = null;
+            if (!SupportsIdentity(source) || !SupportsIdentity(target))
+            {
+                LastMigrationWarning = "无法确认本地 NTFS 文件身份，已拒绝自动搬迁。";
+                return false;
+            }
+            var journal = new CopyJournal
+            {
+                NewTarget = ProbeDirectory(target) == DirectoryProbe.Missing
+            };
+            bool complete = false;
             try
             {
-                if (Directory.Exists(targetDirectory))
+                if (!MoveDataDirectoryCore(source, target, journal))
                 {
-                    // 与所有不可逆删除一样，先过白名单闸门：
-                    // 只允许删 `{便携根}/Auto7z` 与 `{本地根}/Auto7z` 之下。
-                    if (!IsSafeToDeleteRecursively(targetDirectory)) return;
-                    if (HasReparsePointAncestor(targetDirectory)) return;
-
-                    DeleteRollbackTree(targetDirectory, targetDirectory);
+                    if (journal.NewTarget && !journal.CleanupStarted && journal.Finished
+                        && IsSafeToDeleteRecursively(target) && !HasReparsePointAncestor(target))
+                    {
+                        RemoveEmptyDirectory(target);
+                        if (portableRootToRemove != null) RemoveEmptyDirectory(portableRootToRemove);
+                    }
+                    return false;
                 }
-
-                if (!removePortableRoot) return;
-
-                // 目标树既然是我们建出来的，`.config` 此刻应当已空；
-                // `RemoveEmptyDirectory` 只在**确实为空**时删它 ——
-                // 里面若还有别的东西（不是本程序的），一律不动。
-                RemoveEmptyDirectory(portableRoot);
+                if (portableSource != null)
+                {
+                    RemoveEmptyDirectory(portableSource);
+                    if (ProbeDirectory(portableSource) != DirectoryProbe.Missing)
+                    {
+                        LastMigrationWarning = "便携标识仍存在：" + portableSource;
+                        return false;
+                    }
+                }
+                complete = true;
+                return complete;
             }
-            catch
+            finally
             {
-                // 回滚失败保持原状，由调用方报「搬迁失败」。
+                try { FinishReplacements(journal, complete); }
+                finally { FinishPending(journal, complete); }
+                // 失败时模式未切换，尽可能补回仍在使用的配置；保留目标与持久记录，不自动重试。
+                if (!complete && journal.Removed.Count != 0 && (portableSource != null || portableRootToRemove != null))
+                    RestoreRemovedFiles(source, target, journal);
+                if (!complete && portableRootToRemove != null && ProbeDirectory(portableRootToRemove) != DirectoryProbe.Missing)
+                    LastMigrationWarning = "便携目录仍存在，下次启动可能切换模式，请先核对：" + portableRootToRemove
+                        + Environment.NewLine + LastMigrationWarning;
+                if (!complete && journal.CleanupStarted)
+                    LastMigrationWarning = "已开始清理源目录，未撤销目标副本。请先核对并另存两侧数据。"
+                        + LastMigrationWarning;
             }
         }
 
-        /// <summary>
-        /// 回滚用的递归删除：删文件、再自底向上删空目录，**不跟随重解析点**。
-        ///
-        /// 与 <see cref="DeleteSourceTree"/> 的区别：
-        /// 那个只删「确认与目标一致」的源文件（用于搬迁成功后的清源）；
-        /// 这里删的是**我们自己刚复制出来的半成品**，无需比对，
-        /// 但仍必须拒绝进入链接 —— 那条边界与删除目标是否可信无关。
-        ///
-        /// 每层用 `Directory.Delete(path, false)` 单层删除：递归参数会在
-        /// 「判断为空」之后把新冒出来的内容一起删掉，这里宁可失败也不多删。
-        /// </summary>
-        /// <param name="currentDirectory">当前目录。</param>
-        /// <param name="rootDirectory">本次回滚的根（边界校验用）。</param>
-        private static void DeleteRollbackTree(string currentDirectory, string rootDirectory)
+        private static void UndoCopies(CopyJournal journal)
         {
-            string fullRoot;
-            string fullCurrent;
-            try
+            if (journal.CleanupStarted) return;
+            FinishReplacements(journal, false);
+            foreach (var pair in journal.Files)
             {
-                fullRoot = Path.GetFullPath(rootDirectory);
-                fullCurrent = Path.GetFullPath(currentDirectory);
+                if (pair.Value.Replaced) continue;
+                // 方向与清源相反。原件和副本都要复核；路径或内容改变就保留副本。
+                var reverse = new CopiedFile { Source = pair.Value.Target, Target = pair.Value.Source };
+                DeleteOnlyIfSameFileObject(pair.Value.TargetPath, pair.Key, reverse);
             }
-            catch
+            for (int i = journal.CreatedDirectories.Count - 1; i >= 0; i--)
             {
-                return;
-            }
-
-            bool underRoot = string.Equals(fullCurrent, fullRoot, StringComparison.OrdinalIgnoreCase)
-                || IsPathInside(fullCurrent, fullRoot);
-            if (!underRoot) return;
-
-            if (!Directory.Exists(currentDirectory)) return;
-
-            // 链接一律不进入：它的内容不归本次回滚管。
-            if (ExistsAsReparsePoint(currentDirectory)) return;
-
-            string[] files;
-            try
-            {
-                files = Directory.GetFiles(currentDirectory);
-            }
-            catch
-            {
-                return;
-            }
-
-            foreach (string file in files)
-            {
-                if (ExistsAsReparsePoint(file)) continue;
-                try
-                {
-                    File.Delete(file);
-                }
-                catch (IOException)
-                {
-                    // 被占用：保留该文件。外层据此看到「目标还没清干净」，
-                    // 但仍然只会报「搬迁失败」——不会假装成功。
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    // 无权限删：同上，保留。回滚是尽力而为，不是搬迁成功的前提。
-                }
-            }
-
-            string[] children;
-            try
-            {
-                children = Directory.GetDirectories(currentDirectory);
-            }
-            catch
-            {
-                // 目录枚不出来（刚被删掉、或权限不足）：这一层不再往下走。
-                // 保留它比盲目递进更安全 —— 递进的目标是删除，而这里已经不知道有什么。
-                return;
-            }
-
-            foreach (string child in children)
-            {
-                if (ExistsAsReparsePoint(child)) continue;
-                DeleteRollbackTree(child, rootDirectory);
-            }
-
-            if (ExistsAsReparsePoint(currentDirectory)) return;
-
-            try
-            {
-                if (Directory.EnumerateFileSystemEntries(currentDirectory).Any()) return;
-                Directory.Delete(currentDirectory, false);
-            }
-            catch (IOException)
-            {
-                // 还占着或有新内容冒出来：保留空目录。`RemoveEmptyDirectory` 随后
-                // 只在真正为空时才删便携根，所以残留不会导致误判便携。
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // 无权限：保留。同上，回滚失败不影响「本次搬迁失败」这个结论。
+                string path = journal.CreatedDirectories[i];
+                if (!HasReparsePointAncestor(path)) RemoveEmptyDirectory(path);
             }
         }
 
-        /// <summary>便携模式 → 普通模式：把数据目录搬回 %LOCALAPPDATA%，并清掉空的 .config。</summary>
+        /// <summary>便携模式 → 普通模式：把数据目录搬回本地根（默认 %LOCALAPPDATA%），并清掉空的 .config。</summary>
         /// <returns>搬移是否成功。</returns>
         public static bool MoveToLocal()
         {
+            LastMigrationWarning = null;
             string portableRoot = AppPaths.GetPortableRootDirectory();
             string source = Path.Combine(portableRoot, AppPaths.DataFolderName);
             string target = Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName);
 
-            // **反向搬迁必须与正向对称地带回滚三件套。**（D2-202）
-            //
-            // `MoveToPortable` 早先补过这三样（见它的注释与 P1-2 的说明），
-            // 而本方法一直是裸的 `MoveDataDirectory` + `if (moved) RemoveEmptyDirectory`。
-            // 后果与正向那条完全同构，只是方向相反：
-            //
-            //   `CopyThenDeleteSource` 是「先完整复制、再逐文件删源」，失败判定发生在
-            //   删源之后。因此失败时**源（便携树）可能已残缺**，而 `.config` 因为
-            //   `!moved` 不会被删 —— 下次启动 `DetectPortableFromDisk` 只看 `.config`
-            //   存在就仍判便携，于是程序去读一棵**已经搬空了**的 `.config\Auto7z`，
-            //   `ConfigService` 找不到配置 → `CreateDefaultConfig` → 用户设置被静默重置
-            //   （真数据其实还躺在 `%LOCALAPPDATA%\Auto7z`，但程序永远不去那里找）。
-            //
-            // 三件套的含义与正向一致：
-            //   ① `targetExistedBefore` —— 目标原本就在时，里面可能有上一轮数据，不能整棵删；
-            //   ② `SourceInventory` —— 记录搬迁前源的「文件数 + 总长度」；
-            //   ③ `StillIntact` —— 源一个文件都没少才允许回滚删除目标
-            //      （源被动过时目标可能是唯一一份完整数据，删了就是真数据丢失）。
+            if (HasPendingRecovery(source) || HasPendingRecovery(target)) return false;
+            if (ProbeDirectory(portableRoot) != DirectoryProbe.Missing && !CanClearDirectory(portableRoot)) return false;
             // .config 中有外来内容时先拒绝，避免搬空源后下次启动读到默认配置。
             try
             {
@@ -346,57 +234,86 @@ namespace Auto7z_WPF.Services
             }
             catch (Exception ex)
             {
-                Trace.WriteLine("[Auto7z] 无法确认便携根可清理：" + ex.Message);
+                LastMigrationWarning = "无法确认便携根可清理：" + ex.GetType().Name + " (0x" + ex.HResult.ToString("X8") + ")";
                 return false;
             }
 
-            bool targetExistedBefore = Directory.Exists(target);
-            SourceInventory before = SourceInventory.Capture(source);
-
-            bool moved = MoveDataDirectory(source, target);
-
-            if (!moved && !targetExistedBefore && before.StillIntact(source))
-            {
-                // 反向回滚**不能**清便携根：源（`{便携根}/Auto7z`）此刻完好地留在那里，
-                // 那是唯一一份完整数据。
-                RollBackPartiallyMovedTarget(target, portableRoot, removePortableRoot: false);
-            }
-
-            // 便携判定看的是 .config 目录本身（见 AppPaths.DetectPortableFromDisk），
-            // 所以取消便携必须真的把它删掉，否则下次启动又会被判成便携、把数据搬回来。
-            if (moved)
-            {
-                RemoveEmptyDirectory(portableRoot);
-                if (Directory.Exists(portableRoot))
-                {
-                    // 无法去掉便携标识：复制回原位置并保留本地副本，维持下次启动的数据可读。
-                    try
-                    {
-                        using (MigrationGate.SuspendWrites())
-                        {
-                            RestoreTargetToSource(target, source);
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Trace.WriteLine("[Auto7z] 便携标识未清除，数据副本保留在 " + target + "：" + ex.Message);
-                    }
-                    return false;
-                }
-            }
-
-            return moved;
+            return MoveWithRollback(source, target, null, portableRoot);
         }
 
-        private static void RestoreTargetToSource(string target, string source)
+        // 只回拷本轮已经提交删除的源项。不得枚举目标树：它可能含与本轮无关的本机数据。
+        private static void RestoreRemovedFiles(string source, string target, CopyJournal journal)
         {
-            if (!ValidateMigrationPaths(target, source, ProbeDirectory(target))) return;
-
-            using (MigrationDirectoryLock restoreLock =
-                MigrationDirectoryLock.AcquireOrCreate(source, out string restoreError))
+            int missing = journal.Removed.Count;
+            try
             {
-                if (restoreError == null) CopyTree(target, source);
+                using (MigrationGate.SuspendWrites())
+                {
+                    if (!ValidateMigrationPaths(target, source, ProbeDirectory(target))) return;
+                    using (var guard = MigrationDirectoryLock.AcquireForPublish(source, true, out _))
+                    {
+                        if (guard == null) return;
+                        foreach (string path in journal.Removed)
+                        {
+                            try
+                            {
+                                CopiedFile receipt = journal.Files[path];
+                                if (!IsPathInside(Path.GetFullPath(path), Path.GetFullPath(source))
+                                    || !IsPathInside(Path.GetFullPath(receipt.TargetPath), Path.GetFullPath(target))
+                                    || !guard.VerifyUnchanged(out _) || HasReparsePointAncestor(path)
+                                    || ProbeDirectory(path) != DirectoryProbe.Missing) continue;
+                                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                                if (!guard.VerifyUnchanged(out _)) continue;
+                                CopyOneFileCore(receipt.TargetPath, path, journal, receipt);
+                                missing--;
+                            }
+                            catch (Exception)
+                            {
+                                // 未补回的项仍计入 missing；继续尝试其它有凭据的项目。
+                            }
+                        }
+                    }
+                }
             }
+            catch (Exception)
+            {
+                // 由 finally 汇总仍需人工核对的项，不向锁内的外部监听器发送路径。
+            }
+            finally
+            {
+                if (missing != 0) LastMigrationWarning = "有 " + missing + " 项未能安全补回，请按记录核对副本："
+                    + target + Environment.NewLine + LastMigrationWarning;
+            }
+        }
+
+        // NTFS 目录没有普通文件的默认 ::$DATA。FileStreamInfo 返回任何流、缓冲不足、
+        // 权限失败等都不准删；只有目录句柄枚举明确返回 ERROR_HANDLE_EOF 才算没有流。
+        private static bool CanClearDirectory(string path)
+        {
+            return TryGetDirectoryIdentity(path, true, out _);
+        }
+
+        private static bool TryGetDirectoryIdentity(string path, bool requireNoStreams, out FileIdentity identity)
+        {
+            identity = default(FileIdentity);
+            const uint backupSemantics = 0x02000000, readAttributes = 0x80;
+            if (!SupportsIdentity(path) || HasReparsePointAncestor(path)) return false;
+            using (var handle = CreateFileW(path, readAttributes, FILE_SHARE_ALL_IDENTITY, IntPtr.Zero,
+                       OPEN_EXISTING_IDENTITY, backupSemantics | FILE_FLAG_OPEN_REPARSE_POINT_IDENTITY, IntPtr.Zero))
+            {
+                if (handle.IsInvalid || !GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION_MOVER info)
+                    || (info.FileAttributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint))
+                       != (uint)FileAttributes.Directory) return false;
+                identity.VolumeSerial = info.VolumeSerialNumber;
+                identity.FileIndex = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+                if (identity.FileIndex == 0) return false;
+                if (!requireNoStreams) return true;
+                byte[] streams = new byte[StreamInfoBufferBytes];
+                if (!GetFileInformationByHandleEx(handle, FileStreamInfo, streams, (uint)streams.Length)
+                    && Marshal.GetLastWin32Error() == ErrorHandleEof) return true;
+            }
+            LastMigrationWarning = "目录有命名流或无法核实，请保留原目录：" + path;
+            return false;
         }
 
         /// <summary>
@@ -404,7 +321,7 @@ namespace Auto7z_WPF.Services
         ///
         /// 便携判定看的是 .config 目录本身，所以「取消便携」必须真的把这个目录删掉。
         /// 目录里还有别的东西时不动它 —— 那些不是本程序的，删掉就是越权。
-        /// 这种情况下取消便携不彻底，日志里会留一条警告。
+        /// 非空时本方法直接返回；取消便携时由调用方复查便携根并按结果设置警告。
         /// </summary>
         public static void RemoveEmptyDirectory(string path)
         {
@@ -413,18 +330,18 @@ namespace Auto7z_WPF.Services
                 if (!Directory.Exists(path)) return;
                 if (Directory.EnumerateFileSystemEntries(path).Any()) return;
 
-                Directory.Delete(path);
+                if (CanClearDirectory(path)) Directory.Delete(path, false);
             }
             catch
             {
-                // 删不掉就留着，一个空目录不影响后续流程。
+                // 删不掉就留着；便携根是否清除由调用方另行判断。
             }
         }
 
         /// <summary>
         /// 判断某个目录是否位于「本程序的数据目录」之内，只有在其内才允许递归删除。
         ///
-        /// 这是不可逆操作的唯一闸门。允许的范围严格限定为：
+        /// 这是删除前的路径守卫之一。允许的范围严格限定为：
         /// <c>{便携根}/Auto7z</c> 与 <c>{本地根}/Auto7z</c> 及其子路径。
         /// </summary>
         /// <param name="directoryPath">待校验的目录。</param>
@@ -486,27 +403,16 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        /// <summary>
-        /// 把 <paramref name="sourceDirectory"/> 的内容整体搬到 <paramref name="targetDirectory"/>，
-        /// 成功后再删掉源目录。
-        ///
-        /// **职责划分（这是本方法存在的核心理由）**：
-        /// 「搬运」与「删除」必须分开，而且删除只发生在最外层一次。
-        ///
-        /// 早先的写法是：递归的合并方法每进一个子目录就先搬文件、**再自己把那个子目录删掉**，
-        /// 然后外层又对**已经被清空的父目录**做一次安全校验加一次整体删除。
-        /// 后果有两个，都是真缺陷：
-        ///   ① 安全守卫守的是一个空路径 —— 它从未保护过任何一次真实删除，
-        ///      真正危险的那些删除（递归里的）完全绕过了它；
-        ///   ② 中途失败时，已删掉一半的子目录救不回来，源目录却还在，
-        ///      留下「两边都不完整」的中间态。
-        ///
-        /// 现在：递归只搬不删；全部搬完后，对源根做一次安全校验，通过才整体删除。
-        /// </summary>
+        /// <summary>先复制整棵树，再逐项核实并清源；失败时保留无法确认归属的文件。</summary>
         /// <param name="sourceDirectory">源目录。</param>
         /// <param name="targetDirectory">目标目录。</param>
         /// <returns>搬迁并清理是否成功。</returns>
         public static bool MoveDataDirectory(string sourceDirectory, string targetDirectory)
+        {
+            return MoveWithRollback(sourceDirectory, targetDirectory, null);
+        }
+
+        private static bool MoveDataDirectoryCore(string sourceDirectory, string targetDirectory, CopyJournal journal)
         {
             try
             {
@@ -514,13 +420,22 @@ namespace Auto7z_WPF.Services
                 //
                 // `Directory.Exists` 在权限不足、路径非法、磁盘不可用等情况下
                 // 一律返回 false。早先直接
-                //     if (!Directory.Exists(source)) { CreateDirectory(target); return true; }
+                //     if (!Directory.Exists(source))
+                //     {
+                //         CreateDirectory(target);
+                //         return true;
+                //     }
                 // 于是「源目录存在但当前进程读不了」会被当成「源目录不存在」——
                 // 目标目录被建出来、原有配置没迁、调用方收到**成功**，
                 // 程序随即切到新数据目录，用户看到的是一套默认配置。
                 // 这是典型的「错误的成功」，比报错难查得多。
                 //
-                // 现在用三态探测区分。
+                // 现在用四态探测区分。
+                if (!SupportsIdentity(sourceDirectory) || !SupportsIdentity(targetDirectory))
+                {
+                    LastMigrationWarning = "无法确认本地 NTFS 文件身份，已拒绝自动搬迁。";
+                    return false;
+                }
                 DirectoryProbe sourceState = ProbeDirectory(sourceDirectory);
 
                 // **源与目标都必须先过前置校验，一个都不能少**（BUG-02）。
@@ -528,18 +443,22 @@ namespace Auto7z_WPF.Services
                 // 早先只校验了源目录，目标目录直接 `Directory.CreateDirectory` 就用。
                 // 后果：程序目录旁的 `.config` 若是指向 D:\ExternalData 的 Junction，
                 // 「普通模式 → 便携模式」就会一路把配置、日志、组件写进那个外部目录，
-                // 用户完全没有这个预期；目标里若已有同名文件，File.Replace 还会替换它。
+                // 目标目录也不能落在任何恢复区；搬迁不能把失败现场当成普通数据搬走。
                 //
                 // 现在两侧对称校验。目标校验必须在 CreateDirectory **之前** ——
                 // 创建动作本身就会落到链接指向的位置，事后再查已经晚了。
                 if (!ValidateMigrationPaths(sourceDirectory, targetDirectory, sourceState))
                     return false;
+                if (HasPendingRecovery(sourceDirectory) || HasPendingRecovery(targetDirectory)) return false;
+                // 即使调用者只选中原源侧的子树再搬往第三处，也不能绕开另一端的模式切换记录。
+                if (HasPendingRecovery(Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName))
+                    || HasPendingRecovery(Path.Combine(AppPaths.GetPortableRootDirectory(), AppPaths.DataFolderName))) return false;
 
                 if (sourceState == DirectoryProbe.Missing)
                 {
-                    // 源不存在：只需要把目标建出来（此时已确认目标路径安全）。
-                    Directory.CreateDirectory(targetDirectory);
-                    return true;
+                    // 仍在创建后按句柄核对，不能把创建期间出现的链接当成正常目标。
+                    using (var emptyTarget = MigrationDirectoryLock.AcquireOrCreate(targetDirectory, out _))
+                        return emptyTarget != null && emptyTarget.VerifyUnchanged(out _);
                 }
 
                 if (sourceState == DirectoryProbe.Unreadable)
@@ -557,7 +476,7 @@ namespace Auto7z_WPF.Services
                 // **从这里开始进入写入隔离**（BUG-01 / BUG-03）。
                 //
                 // 下面每一步都在动被日志、配置、任务状态同时写着的那些文件。
-                // 闸门一关，三个写入方都放弃本次写入；闸门打开后由调用方补写一次。
+                // 普通写入限时等闸，未获准则放弃本次写入；开闸后不自动重放。
                 // 用 using 而不是手动 try/finally：中途任何异常都必须开闸，
                 // 否则此后所有日志与配置写入会永久静默 —— 而程序看起来「一切正常」，
                 // 只是什么都不记录了，这类故障极难排查。
@@ -575,10 +494,10 @@ namespace Auto7z_WPF.Services
                     // 整个搬迁过程**从来没有锁**，T3 那个「别人在这里建联接」的窗口
                     // 完全敞开。
                     //
-                    // AcquireOrCreate 把创建与锁定并成一步，并按句柄复核身份：
-                    // 若建出来（或本来就存在）的是个联接，直接拒绝，绝不沿着它写。
+                    // AcquireForPublish 先经 AcquireOrCreate 创建并打开目标，再重开并复核身份：
+                    // 若打开时末级对象是联接，直接拒绝。
                     //
-                    // 拿不到锁就**放弃搬迁**：说明目录正被别的程序以不兼容的方式打开，
+                    // 拿不到锁就**放弃搬迁**：可能是共享冲突、系统错误，
                     // 或路径上是个链接，此时路径的稳定性无从保证，
                     // 继续搬正是 TOCTOU 想利用的状态。
                     //
@@ -588,27 +507,15 @@ namespace Auto7z_WPF.Services
                     // 对源目录做整体删除 —— 我们把自己的路堵死了，搬迁永远返回失败。
                     // 便携模式回归测试立刻暴露了它（连普通模式都切不过去）。
                     using (MigrationDirectoryLock dirLock =
-                        MigrationDirectoryLock.AcquireOrCreate(targetDirectory, out string targetLockError))
+                        MigrationDirectoryLock.AcquireForPublish(targetDirectory, true, out _))
                     {
-                        if (targetLockError != null) return false;
+                        if (dirLock == null || HasPendingRecovery(sourceDirectory)
+                            || HasPendingRecovery(targetDirectory)) return false;
 
-                        // 源目录侧的保护由「它自己的上一级」提供 —— 见下面这段的说明。
-                        // 目标目录已由上一步建好并锁定，这里不必再建。
-                        CopyThenDeleteSource(sourceDirectory, targetDirectory);
+                        CopyThenDeleteSourceCore(sourceDirectory, targetDirectory, journal, dirLock);
+                        if (!dirLock.VerifyUnchanged(out _)) return false;
 
-                        // **删源之前复核目标目录还是取得锁时那一个**（BUG-05）。
-                        //
-                        // 复制可能持续数秒。目录若在这期间被删掉重建（路径字符串一样、
-                        // 对象已经换了），我们写进去的东西就落在了另一处。
-                        // 卷序列号 + 文件索引是 NTFS 给对象的唯一标识，变了就说明不是同一个。
-                        //
-                        // 此时代码还没删源文件，所以复核失败是**安全的失败**：
-                        // 源数据完好，只是这次没搬成。目标目录已不可信，
-                        // 不在它上面继续任何动作（尤其不能删源）。
-                        if (!dirLock.VerifyUnchanged(out string identityError)) return false;
-
-                        // 递归只搬不删，走到这里源目录应当已经是空的；
-                        // 仍有残留说明有文件没搬走（被占用等），此时不删，交由调用方报失败。
+                        // 保留被占用、已改变或不在复制清单内的项目，并报告迁移未完成。
                         if (Directory.EnumerateFileSystemEntries(sourceDirectory).Any()) return false;
 
                         // **删除之前才复查源目录，并且用「不递归」删除。**
@@ -635,8 +542,7 @@ namespace Auto7z_WPF.Services
                         // `Directory.Delete(path, false)` 作用在联接上时删除的是**联接本身**，
                         // 不会递归进入它指向的目标 —— .NET 对重解析点有这个保护，
                         // 这也是选择「不递归」而不是「递归」的另一个理由。
-                        if (ExistsAsReparsePoint(sourceDirectory)) return false;
-
+                        RequireCopiedDirectory(sourceDirectory, targetDirectory, journal);
                         Directory.Delete(sourceDirectory, false);
                     }
                 }
@@ -645,46 +551,24 @@ namespace Auto7z_WPF.Services
             }
             catch (Exception ex)
             {
-                // **失败原因必须能看见。** 搬迁内部有 7 个不同的失败分支，早先整段
-                // 包在一个无名 catch 里全压成 false，上层只报一句「数据目录没能移动」，
-                // 用户和开发者都拿不到原因（磁盘满/被占用/权限/路径非法）。
-                //
-                // **但不能写进 LogService。**（2026-12-14 回归修复）
-                //
-                // 日志目录跟随当前模式：搬迁失败时 `AppPaths.IsPortable` 还没切过去，
-                // `LogDirectory` 仍指向**源数据目录**下的 `Logs\`。于是这一行日志
-                // 会把 `Logs\Auto7z_Issue_*.log` 写进源目录，使源的文件数从 N 变成 N+1。
-                // 而 `MoveToPortable` 的回滚判据 `SourceInventory.StillIntact` 正是
-                // 「文件数 + 总长度与搬迁前完全一致」—— 日志一写，判据立刻为假，
-                // 回滚被跳过，`.config` 留在磁盘上，下次启动误判便携（P1-2f/2g/2i/2j 全红）。
-                //
-                // 观测手段改用 `Trace`：进程内有调试器/监听器时仍能看到原因，
-                // 且它不落盘、不改变任何目录内容，回滚判据不受影响。
-                try
-                {
-                    Trace.WriteLine(
-                        "[Auto7z] 数据目录搬迁失败：" + ex.GetType().Name + ": " + ex.Message
-                        + "（源=" + sourceDirectory + "，目标=" + targetDirectory + "）");
-                }
-                catch
-                {
-                    // 观测失败不影响返回失败本身。
-                }
+                // 保留已有恢复提示；只把故障类别和码交给调用方，不向正在搬迁的根写日志。
+                LastMigrationWarning = "数据目录搬迁失败：" + ex.GetType().Name + " (0x" + ex.HResult.ToString("X8") + ")"
+                    + (string.IsNullOrEmpty(LastMigrationWarning) ? string.Empty : Environment.NewLine + LastMigrationWarning);
                 return false;
             }
         }
 
         /// <summary>
-        /// 搬迁开始前的**双侧**前置校验：源与目标都必须落在预期位置、都不含重解析点、
+        /// 搬迁开始前的**双侧**前置校验：检查适用的路径范围和双方的重解析点，
         /// 且两者不能是同一处、不能互相包含。
         ///
         /// 这是 BUG-02 的修复落点。校验失败一律返回 false，让调用方报「切换失败」——
         /// 宁可让用户看到一次失败，也不能在用户不知情时把数据写到别处。
         ///
         /// 检查项（顺序按「越便宜越先」排）：
-        ///   1. 双侧路径都必须是合法绝对路径
+        ///   1. 双侧路径都必须能转换为绝对路径
         ///   2. 目标不能在源内部、源也不能在目标内部（互相包含会边搬边改自己）
-        ///   3. 源必须是「可递归删除」的那个数据目录（原有守卫，保留）
+        ///   3. 源未确认缺失时必须通过数据目录的删除守卫
         ///   4. 目标必须落在程序认可的根之下（防止配置改写把目标指到任意路径）
         ///   5. 双侧的每一个现存祖先都不能是重解析点
         ///
@@ -708,7 +592,7 @@ namespace Auto7z_WPF.Services
             }
             catch
             {
-                // 路径非法（含通配符、超长、盘符不存在）：不能开始。
+                // 路径无法规范化（如含非法字符、超长）：不能开始。
                 return false;
             }
 
@@ -723,7 +607,7 @@ namespace Auto7z_WPF.Services
             if (IsPathInside(fullTarget, fullSource) || IsPathInside(fullSource, fullTarget))
             {
                 // 目标在源内部：边搬边把自己刚写出来的文件再搬一遍，永不收敛。
-                // 源在目标内部：搬完之后对源做整体删除，会把刚建好的目标一起删掉。
+                // 源在目标内部：目标树中还包含待清理的源树，二者不独立。
                 return false;
             }
 
@@ -756,8 +640,8 @@ namespace Auto7z_WPF.Services
         ///
         /// 判据与 <see cref="IsSafeToDeleteRecursively"/> 同源，但**语义不同**：
         /// 那个是「允许递归删除哪里」，这个是「允许往哪里写」。
-        /// 两者眼下的范围一致，但将来若要放宽写入（比如允许用户指定数据目录）
-        /// 而收紧删除，就该是两套判据 —— 现在就分成两个方法，免得将来改一处忘一处。
+        /// 删除限于根下的数据目录及其子路径；这里也接受根本身和其他子路径。
+        /// 两套判据不能互换，写入前还要另查重解析点。
         ///
         /// 允许目标等于某个根：`MoveToPortable` 的目标是 `{便携根}/Auto7z`，
         /// 而便携根本身可能就是程序目录下的 `.config`，其下再没有别的层级。
@@ -851,7 +735,7 @@ namespace Auto7z_WPF.Services
             return trimmed;
         }
 
-        /// <summary>源目录探测结果。三态，不能用 bool 代替。</summary>
+        /// <summary>目录探测结果。四态，不能用 bool 代替。</summary>
         private enum DirectoryProbe
         {
             /// <summary>确认存在且可访问。</summary>
@@ -868,7 +752,7 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
-        /// 判断一个目录的三种状态。**不依赖 `Directory.Exists` 的布尔值。**
+        /// 判断一个目录的四种状态。**不依赖 `Directory.Exists` 的布尔值。**
         ///
         /// 做法：用 `File.GetAttributes` 取属性。
         ///   - 成功              → 存在（再看是不是目录）
@@ -878,7 +762,7 @@ namespace Auto7z_WPF.Services
         ///   - 其它（IO、参数）  → 无法判断，按不可达处理（**不能当不存在**）
         /// </summary>
         /// <param name="path">待探测的目录路径。</param>
-        /// <returns>三态结果。</returns>
+        /// <returns>四态结果。</returns>
         private static DirectoryProbe ProbeDirectory(string path)
         {
             if (string.IsNullOrWhiteSpace(path)) return DirectoryProbe.Unreachable;
@@ -969,26 +853,83 @@ namespace Auto7z_WPF.Services
         /// 检查会通过（字符串确实在内部），但实际操作的是**外部磁盘上的真实文件** ——
         /// 可能把用户 `D:\ImportantData` 里的东西搬进数据目录，或者反过来。
         ///
-        /// 现在的做法：目录项带 `FileAttributes.ReparsePoint` 就**整体跳过**
-        /// （既不搬它本身，也不进它内部）。跳过的目录留在源目录里，
-        /// 外层「是否已空」检查会因此返回 false —— 调用方能看到失败，而不是静默误搬。
+        /// 迁移复制遇到重解析点或无法确认的源项就失败，不跟随链接，也不进入清源。
         /// </summary>
-        private static void CopyThenDeleteSource(string sourceDirectory, string targetDirectory)
+        private static void CopyThenDeleteSourceCore(string sourceDirectory, string targetDirectory,
+            CopyJournal copied, MigrationDirectoryLock dirLock)
         {
-            // 第 1 步：**完整复制**。源目录一个字节都不动 —— 中途任何失败都不会
-            // 留下「源已残缺、目标也残缺」的中间态（P1-2）。
-            CopyTree(sourceDirectory, targetDirectory);
+            if (copied == null) throw new ArgumentNullException(nameof(copied));
+            if (dirLock == null || !MigrationGate.IsWritingByCurrentThread
+                || !string.Equals(dirLock.Path, targetDirectory, StringComparison.Ordinal))
+                throw new InvalidOperationException("缺少本次迁移的独占闸或目标目录锁。");
+            try
+            {
+                if (!dirLock.VerifyUnchanged(out string error)) throw new IOException(error);
+                CopyTree(sourceDirectory, targetDirectory, copied);
+                if (!dirLock.VerifyUnchanged(out error)) throw new IOException(error);
+                if (!CopiedFilesUnchanged(copied))
+                    throw new IOException("复制后的文件已变化、被占用或无法确认，已停止清理源目录。");
+                BeginPending(copied, sourceDirectory);
+                if (!dirLock.VerifyUnchanged(out error)) throw new IOException(error);
+                copied.CleanupStarted = true;
+                DeleteSourceTree(sourceDirectory, sourceDirectory, targetDirectory, copied);
+            }
+            catch
+            {
+                // 主搬迁路径仍在写入闸门与目标目录锁内；开始清源后不得撤回目标。
+                if (!copied.CleanupStarted) UndoCopies(copied);
+                throw;
+            }
+        }
 
-            // 第 2 步：复制全部成功之后，才清理源。
-            // 这一步只在上面正常返回时执行；抛异常就直接跳过，源目录保持完整。
-            DeleteSourceTree(sourceDirectory, sourceDirectory, targetDirectory);
+        private struct CopiedFile
+        {
+            public FileIdentity Source;
+            public FileIdentity Target;
+            public string TargetPath;
+            public bool Replaced;
+            public byte[] Digest;
+            public FileSecurity SourceAccess;
+        }
+
+        // 清源会改变目录时间戳；按两侧对象身份复核，不按目录时间戳或是否新建目标来认领。
+        private struct CopiedDirectory
+        {
+            public FileIdentity Source;
+            public FileIdentity Target;
+        }
+
+        private static void RequireCopiedDirectory(string source, string target, CopyJournal copied)
+        {
+            if (!copied.Directories.TryGetValue(source, out CopiedDirectory receipt)
+                || !TryGetDirectoryIdentity(target, false, out FileIdentity destination) || !receipt.Target.SameAs(destination)
+                || !TryGetDirectoryIdentity(source, true, out FileIdentity original) || !receipt.Source.SameAs(original))
+                throw new IOException("目录不在复制清单内、已变化或无法确认，已停止清源：" + source);
+        }
+
+        private static bool CopiedFilesUnchanged(CopyJournal copied)
+        {
+            foreach (var entry in copied.Files)
+            {
+                // 共享读允许复制，但未必允许删除。按提交阶段的共享方式试开，不标记删除。
+                if (HasReparsePointAncestor(entry.Key) || HasReparsePointAncestor(entry.Value.TargetPath)
+                    || (File.GetAttributes(entry.Key) & FileAttributes.ReadOnly) != 0) return false;
+                using (var source = OpenCommitFile(entry.Key, true))
+                using (var target = OpenCommitFile(entry.Value.TargetPath, false))
+                {
+                    if (!TryGetFileIdentity(source, out FileIdentity original) || !entry.Value.Source.SameVersion(original)
+                        || !TryGetFileIdentity(target, out FileIdentity copy) || !entry.Value.Target.SameVersion(copy)
+                        || original.SameAs(copy) || !HasPlainData(source) || !HasPlainData(target)) return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>
         /// 递归**只复制、不删除**：把 <paramref name="sourceDirectory"/> 的内容复制到
         /// <paramref name="targetDirectory"/>，源目录保持完整。
         ///
-        /// 这个「不删」是 P1-2 的核心。早先这里是 `CopyThenDeleteSource`：
+        /// 这个「不删」是 P1-2 的核心。早先复制和清源交织在一起：
         /// 每复制完一个文件就立刻删掉源文件，于是中途任何一个文件失败
         /// （被占用、权限、磁盘满），**前面已经删掉的源文件就回不来了** ——
         /// 源目录残缺、目标目录也残缺，两边都不完整。
@@ -997,8 +938,7 @@ namespace Auto7z_WPF.Services
         ///   1. `CopyTree` 只复制（本方法），源目录**一个字节都不动**
         ///   2. 全部复制成功、外层确认无误后，才由 `DeleteSourceTree` 清理源
         ///
-        /// 于是任何一步失败都退回到「源完整、目标是个可以再来一次的暂存副本」，
-        /// 而不是「两边都缺一块」。
+        /// 清源前失败时源未删；进入清源后目标已可能是唯一副本，失败也保留它及旧版恢复区。
         ///
         /// **遇到重解析点（Junction / SymbolicLink / MountPoint）时不跟随**（2026-11-23 修复）：
         ///
@@ -1010,15 +950,34 @@ namespace Auto7z_WPF.Services
         /// 检查会通过（字符串确实在内部），但实际操作的是**外部磁盘上的真实文件** ——
         /// 可能把用户 `D:\ImportantData` 里的东西搬进数据目录，或者反过来。
         ///
-        /// 现在的做法：目录项带 `FileAttributes.ReparsePoint` 就**整体跳过**
-        /// （既不搬它本身，也不进它内部）。跳过的目录留在源目录里，
-        /// 外层「是否已空」检查会因此返回 false —— 调用方能看到失败，而不是静默误搬。
+        /// 迁移复制遇到重解析点或无法确认的源项就失败，避免漏复制后仍清源。
+        /// 失败后的补回只逐项使用清源收据，不会重新遍历目标树。
         /// </summary>
         /// <param name="sourceDirectory">源目录（只读，不修改）。</param>
-        /// <param name="targetDirectory">目标目录（已存在且已锁定）。</param>
-        private static void CopyTree(string sourceDirectory, string targetDirectory)
+        /// <param name="targetDirectory">目标目录；主搬迁路径由外层持有目标根的发布锁。</param>
+        /// <param name="copied">本轮清源凭据，复制前必须提供。</param>
+        private static void CopyTree(string sourceDirectory, string targetDirectory, CopyJournal copied)
         {
+            if (copied == null) throw new ArgumentNullException(nameof(copied));
+            copied.TargetRoot = TrimTrailingSeparators(Path.GetFullPath(targetDirectory));
+            CopyTreeItems(sourceDirectory, targetDirectory, copied);
+            if (copied.Replacements.Count != 0) PublishReplacements(copied);
+        }
+
+        private static void CopyTreeItems(string sourceDirectory, string targetDirectory, CopyJournal copied)
+        {
+            if (copied == null) throw new ArgumentNullException(nameof(copied));
+            var receipt = new CopiedDirectory();
+            if (!TryGetDirectoryIdentity(sourceDirectory, true, out receipt.Source))
+                throw new IOException("无法确认源目录身份或没有命名流。");
+            if (HasReparsePointAncestor(targetDirectory)) throw new IOException("目标路径含有链接。");
+            bool create = !Directory.Exists(targetDirectory);
             Directory.CreateDirectory(targetDirectory);
+            if (create) copied.CreatedDirectories.Add(targetDirectory);
+            if (ExistsAsReparsePoint(targetDirectory)) throw new IOException("目标目录不可用。");
+            if (!TryGetDirectoryIdentity(targetDirectory, false, out receipt.Target) || receipt.Source.SameAs(receipt.Target))
+                throw new IOException("无法确认独立的目标目录。");
+            copied.Directories.Add(sourceDirectory, receipt);
 
             // **每次进入一层都复查这一层不是重解析点**（BUG-06）。
             //
@@ -1027,17 +986,24 @@ namespace Auto7z_WPF.Services
             // 这一句把检查挪到「动手的那一刻」，窗口缩到最小。
             //
             // 注意仍然无法做到零窗口（路径式 API 的固有限制），
-            // 叠加外层 MigrationDirectoryLock 的目录独占后，
-            // 「把已检查过的目录换成链接」这条主要路径已被堵住。
-            if (IsReparsePoint(sourceDirectory)) return;
+            // 主搬迁路径的 MigrationDirectoryLock 锁定的是目标根，
+            // 不能代替这里对源目录的逐层检查。
+            if (ExistsAsReparsePoint(sourceDirectory)) throw new IOException("无法确认复制源目录。");
 
             foreach (string file in Directory.GetFiles(sourceDirectory))
             {
                 // 文件本身也可能是符号链接：搬它会把「链接」变成「内容」，
-                // 或者把外部文件搬进来。一律跳过，留给调用方处置。
-                if (IsReparsePoint(file)) continue;
+                // 或者把外部文件搬进来。迁移不能跳过后继续清源。
+                if (IsRecoveryDirectory(file))
+                {
+                    LastMigrationWarning = "请先核对并另存已有恢复记录：" + file;
+                    throw new IOException("源目录包含待处理的恢复记录。");
+                }
+                if (ExistsAsReparsePoint(file))
+                    throw new IOException("无法安全迁移源文件，已停止清理源目录。");
 
-                CopyOneFile(file, Path.Combine(targetDirectory, Path.GetFileName(file)));
+                string targetFile = Path.Combine(targetDirectory, Path.GetFileName(file));
+                CopyOneFileCore(file, targetFile, copied, null);
             }
 
             foreach (string directory in Directory.GetDirectories(sourceDirectory))
@@ -1045,11 +1011,20 @@ namespace Auto7z_WPF.Services
                 // **Junction / SymbolicLink / MountPoint 一律不跟随、不搬运。**
                 // 见方法注释里的实测说明：跟随会把外部目录的内容搬进来或搬走。
                 //
-                // 用 fail-closed 的 ExistsAsReparsePoint 而不是 fail-open 的 IsReparsePoint：
+                // 用 fail-closed 的 ExistsAsReparsePoint，而不是旧的 fail-open 遍历判据：
                 // 这里最终要删除整棵子树，判断不了就必须当链接处理。
-                if (ExistsAsReparsePoint(directory)) continue;
+                if (IsRecoveryDirectory(directory))
+                {
+                    LastMigrationWarning = "请先核对并另存已有恢复区：" + directory;
+                    throw new IOException("源目录包含待处理的恢复区。");
+                }
+                if (ExistsAsReparsePoint(directory))
+                    throw new IOException("无法安全迁移源子目录，已停止清理源目录。");
 
-                CopyTree(directory, Path.Combine(targetDirectory, Path.GetFileName(directory)));
+                string childTarget = Path.Combine(targetDirectory, Path.GetFileName(directory));
+                if (HasPendingRecovery(childTarget))
+                    throw new IOException("子目录存在待处理的恢复区。");
+                CopyTreeItems(directory, childTarget, copied);
             }
         }
 
@@ -1058,10 +1033,8 @@ namespace Auto7z_WPF.Services
         ///
         /// 只在 `CopyTree` 完整走完、且外层确认目标可用之后才调用。
         ///
-        /// **只删「确认与目标一致」的源文件。** 删每个文件之前比对一下它的长度与
-        /// 目标副本；对不上就保留（说明复制之后源又被改过），让外层「是否已空」
-        /// 检查报失败。这样即便 P1-3 那道句柄保护在某个文件系统上失效，
-        /// 也只会留下一个「多出来但没丢数据」的源文件，而不是静默丢掉一次写入。
+        /// 清源发现清单外项目、链接或任何不确定性，立即抛出并逐层终止。
+        /// 不靠最后的根目录空检推断安全，也不在失败后继续删除其他原件。
         ///
         /// 目录用 `Directory.Delete(path, false)` 单层删除：
         /// 递归删除会在「判断为空」之后、真正删除之前把新冒出来的内容一起删掉，
@@ -1070,65 +1043,37 @@ namespace Auto7z_WPF.Services
         /// <param name="currentDirectory">当前要清理的目录。</param>
         /// <param name="sourceRoot">本次搬迁的源根（用于边界校验）。</param>
         /// <param name="targetRoot">对应的目标根（用于比对文件长度）。</param>
-        private static void DeleteSourceTree(string currentDirectory, string sourceRoot, string targetRoot)
+        /// <param name="copied">只允许删除本轮已核对的源文件和目录。</param>
+        private static void DeleteSourceTree(string currentDirectory, string sourceRoot, string targetRoot,
+            CopyJournal copied)
         {
-            string fullRoot;
-            string fullCurrent;
-            try
-            {
-                fullRoot = Path.GetFullPath(sourceRoot);
-                fullCurrent = Path.GetFullPath(currentDirectory);
-            }
-            catch
-            {
-                return;
-            }
+            string fullRoot = Path.GetFullPath(sourceRoot);
+            string fullCurrent = Path.GetFullPath(currentDirectory);
 
             // 边界校验：只清理确实位于本次搬迁源目录之下的那一层。
-            bool underRoot = string.Equals(fullCurrent, fullRoot, StringComparison.OrdinalIgnoreCase)
-                || IsPathInside(fullCurrent, fullRoot);
-            if (!underRoot) return;
-
-            if (!Directory.Exists(currentDirectory)) return;
+            bool isRoot = string.Equals(fullCurrent, fullRoot, StringComparison.OrdinalIgnoreCase);
+            if (!isRoot && !IsPathInside(fullCurrent, fullRoot)) throw new IOException("清源路径不在源根内。");
 
             // 对应到目标侧的同一个子目录：源根 → 目标根，保持相对结构。
-            string relative;
-            try
-            {
-                relative = fullCurrent.Substring(fullRoot.Length)
-                    .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            }
-            catch
-            {
-                return;
-            }
-
+            string relative = fullCurrent.Substring(fullRoot.Length)
+                .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             string targetCurrent = string.IsNullOrEmpty(relative)
                 ? targetRoot
                 : Path.Combine(targetRoot, relative);
+            RequireCopiedDirectory(currentDirectory, targetCurrent, copied);
 
             // 先删这一层的文件（已确认复制到目标），再递归清理子目录。
-            string[] files;
-            try
+            foreach (string file in Directory.GetFiles(currentDirectory))
             {
-                files = Directory.GetFiles(currentDirectory);
-            }
-            catch
-            {
-                return;
-            }
-
-            foreach (string file in files)
-            {
-                // 链接不处理：它的「内容」不归本次搬迁管，删它等于删一个指针。
-                if (ExistsAsReparsePoint(file)) continue;
+                if (IsRecoveryDirectory(file) || ExistsAsReparsePoint(file))
+                    throw new IOException("无法安全清理源文件：" + file);
 
                 string fileName = Path.GetFileName(file);
                 string targetFile = Path.Combine(targetCurrent, fileName);
 
                 // **删源必须是「删我们复制过的那一个文件对象」，而不是「删这个路径」。**
                 //
-                // 只比长度不足以判断身份（P1-A）。`CopyOneFile` 用
+                // 只比长度不足以判断身份（P1-A）。`CopyOneFileCore` 用
                 // `FileShare.Read | FileShare.Delete` 打开源文件 —— 共享 Delete 是必需的
                 // （否则无法在持有句柄时完成提交），但它同时允许别的进程在这个文件上
                 // 做**重命名 / 删除**。于是存在这条时序：
@@ -1142,46 +1087,24 @@ namespace Auto7z_WPF.Services
                 // 这不是「长度校验发现不了同长度改写」，而是**文件身份变了**。
                 //
                 // 判据：删除前重新按路径打开一次，比对
-                // 「卷序列号 + 文件索引」，与复制时记录的身份一致才删，
-                // 并用那个句柄自己的删除语义完成删除（大多数情况下仍走 MoveFile 路径）。
-                if (!IsSafeToRemoveSourceFile(file, targetFile)) continue;
-
-                // 身份复核：路径此刻是否仍指向我们复制过的那个文件对象。
-                if (!DeleteOnlyIfSameFileObject(file, targetFile)) continue;
+                // 「卷序列号 + 文件索引」，与复制时记录的身份一致才删。
+                // 新冒出的源文件即使恰好有同长度的旧目标，也没有本轮凭据。
+                CopiedFile receipt;
+                if (!copied.Files.TryGetValue(file, out receipt) || !IsSafeToRemoveSourceFile(file, targetFile)
+                    || !DeleteOnlyIfSameFileObject(file, targetFile, receipt))
+                    throw new IOException("源文件不在清单、已变化或无法安全删除：" + file);
+                copied.Removed.Add(file);
             }
 
-            string[] children;
-            try
+            foreach (string child in Directory.GetDirectories(currentDirectory))
             {
-                children = Directory.GetDirectories(currentDirectory);
-            }
-            catch
-            {
-                return;
+                if (IsRecoveryDirectory(child) || ExistsAsReparsePoint(child))
+                    throw new IOException("无法安全清理源子目录：" + child);
+                DeleteSourceTree(child, sourceRoot, targetRoot, copied);
             }
 
-            foreach (string child in children)
-            {
-                // 链接不跟随、也不删：它可能指向外部目录，
-                // 删一个空链接同样是越界操作，且它里面的内容不归本次搬迁管。
-                if (ExistsAsReparsePoint(child)) continue;
-
-                DeleteSourceTree(child, sourceRoot, targetRoot);
-            }
-
-            // **删除前再查一次不是链接**：上面的递归到此处的窗口里，这一层可能刚被换掉。
-            if (ExistsAsReparsePoint(currentDirectory)) return;
-
-            // 仍有内容（被占用、跳过链接、并发写入）：保留该目录，
-            // 让外层「是否已空」检查报失败，而不是把内容一起删掉。
-            try
-            {
-                if (Directory.EnumerateFileSystemEntries(currentDirectory).Any()) return;
-            }
-            catch
-            {
-                return;
-            }
+            if (HasReparsePointAncestor(currentDirectory) || Directory.EnumerateFileSystemEntries(currentDirectory).Any())
+                throw new IOException("无法确认源目录已清空：" + currentDirectory);
 
             // **源根目录本身不由这里删除。**
             //
@@ -1197,31 +1120,16 @@ namespace Auto7z_WPF.Services
             //
             // 实测踩到：便携模式探针报「切回普通模式后便携目录仍在磁盘上」，
             // 而目标侧文件已经完整复制过去了。根因就是这里多删了一层。
-            if (string.Equals(fullCurrent, fullRoot, StringComparison.OrdinalIgnoreCase))
-            {
-                return;
-            }
-
-            try
-            {
-                Directory.Delete(currentDirectory, false);
-            }
-            catch (IOException)
-            {
-                // 还有东西占着：保留该目录，由外层报失败。
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // 无权限：同上。
-            }
+            RequireCopiedDirectory(currentDirectory, targetCurrent, copied);
+            if (!isRoot) Directory.Delete(currentDirectory, false);
         }
 
         /// <summary>
-        /// 删除源文件**当且仅当**该路径此刻仍指向目标副本的来源对象。
+        /// 仅在源与目标仍匹配复制凭据且通过内容等复核时，才尝试标记删除源文件。
         ///
         /// **为什么必须这么做（P1-A）**
         ///
-        /// `CopyOneFile` 用 `FileShare.Read | FileShare.Delete` 打开源文件。
+        /// `CopyOneFileCore` 用 `FileShare.Read | FileShare.Delete` 打开源文件。
         /// 共享 `Delete` 是必需的 —— 否则无法在持有句柄期间完成目标提交。
         /// 但它同时允许其它进程对该文件执行**重命名 / 删除**。于是：
         ///
@@ -1239,16 +1147,18 @@ namespace Auto7z_WPF.Services
         ///
         /// 判据：
         ///   · 源与目标身份必须**不同**（相同说明二者是同一对象，删源等于删目标）；
-        ///   · 长度仍相等（复制之后源没被改过）；
-        ///   · 删除前再取一次身份，必须与第一次取到的一致；
+        ///   · 源和目标仍分别匹配本轮复制时的身份、长度与最后写入时间；
+        ///   · 最后复核和删除使用同一个禁止并发写入、替换的源句柄；
         ///   · 任何一步取不到身份 → **不删**。判断不了就保留，
         ///     源里多留一份数据，远好于删掉一个可能是别人的文件。
         /// </summary>
         /// <param name="sourceFile">源文件路径。</param>
         /// <param name="targetFile">目标副本路径（用于交叉核对身份）。</param>
-        /// <returns>确实删除返回 true；任何判据不成立而未删返回 false。</returns>
-        private static bool DeleteOnlyIfSameFileObject(string sourceFile, string targetFile)
+        /// <param name="receipt">从实际复制句柄及成功提交的目标取得的快照。</param>
+        /// <returns>成功标记删除返回 true；任何判据不成立而未删返回 false。</returns>
+        private static bool DeleteOnlyIfSameFileObject(string sourceFile, string targetFile, CopiedFile receipt)
         {
+            if (HasReparsePointAncestor(sourceFile) || HasReparsePointAncestor(targetFile)) return false;
             FileIdentity sourceId;
             FileIdentity targetId;
 
@@ -1258,32 +1168,80 @@ namespace Auto7z_WPF.Services
             // 源与目标是同一个对象：删它就是删目标副本。
             if (sourceId.SameAs(targetId)) return false;
 
-            // 复核长度：从复制完成到现在，源没有被改过。
-            if (!IsSafeToRemoveSourceFile(sourceFile, targetFile)) return false;
+            // 不能把清理阶段刚看到的对象当成复制阶段的基准。
+            if (!receipt.Source.SameVersion(sourceId) || !receipt.Target.SameVersion(targetId)) return false;
 
-            // **删除前最后一刻再确认路径仍指向同一个对象。**
-            //
-            // 从上面取身份到真正删除之间仍有窗口 —— 这是路径 API 的固有极限，
-            // 只能把校验贴着删除做，不能消除它。这一段如实写在这里，不假装没有。
-            FileIdentity beforeDelete;
-            if (!TryGetFileIdentity(sourceFile, out beforeDelete)) return false;
-            if (!beforeDelete.SameAs(sourceId)) return false;
+            using (SafeFileHandle sourceFileHandle = OpenCommitFile(sourceFile, true))
+            using (SafeFileHandle targetFileHandle = OpenCommitFile(targetFile, false))
+            {
+                FileIdentity beforeDelete, targetBeforeDelete;
+                if (!TryGetFileIdentity(sourceFileHandle, out beforeDelete)
+                    || !beforeDelete.SameAs(sourceId) || !receipt.Source.SameVersion(beforeDelete)
+                    || !TryGetFileIdentity(targetFileHandle, out targetBeforeDelete)
+                    || !receipt.Target.SameVersion(targetBeforeDelete)
+                    || !HasPlainData(sourceFileHandle) || !HasPlainData(targetFileHandle)) return false;
 
-            try
-            {
-                File.Delete(sourceFile);
-                return true;
+                // 时间戳可被还原。两个句柄都禁止写入、替换，逐块比较后在原句柄上提交。
+                // 只在数据目录搬迁时执行，不对用户的压缩输入做额外扫描。
+                try
+                {
+                    using (var source = new FileStream(sourceFileHandle, FileAccess.Read))
+                    using (var target = new FileStream(targetFileHandle, FileAccess.Read))
+                    {
+                        if (!SameContent(source, target)
+                            || (receipt.Digest != null && !receipt.Digest.SequenceEqual(Digest(target)))) return false;
+                        byte deleteFile = 1;
+                        return SetFileInformationByHandle(sourceFileHandle, FileDispositionInfo, ref deleteFile, 1);
+                    }
+                }
+                catch (IOException)
+                {
+                    return false;
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    return false;
+                }
             }
-            catch (IOException)
+        }
+
+        private static bool SameContent(FileStream source, FileStream target)
+        {
+            if (source.Length != target.Length) return false;
+            long remaining = source.Length;
+            if (remaining == 0) return true;
+            int size = (int)Math.Min(remaining, 65536);
+            var a = new byte[size];
+            var b = new byte[size];
+            while (remaining > 0)
             {
-                // 被占用：保留，外层「是否已空」检查会报失败。
-                return false;
+                int n = (int)Math.Min(remaining, size);
+                if (source.Read(a, 0, n) != n || target.Read(b, 0, n) != n) return false;
+                for (int i = 0; i < n; i++) if (a[i] != b[i]) return false;
+                remaining -= n;
             }
-            catch (UnauthorizedAccessException)
-            {
-                // 无权限：同上。
-                return false;
-            }
+            return true;
+        }
+
+        private const int FileDispositionInfo = FileSystemHelper.FileDispositionInfo;
+        private const int FileStreamInfo = 7;
+        private const int ErrorHandleEof = 38;
+        private const int StreamInfoBufferBytes = 4096;
+        // FILE_STREAM_INFO：两个 DWORD 和两个 LARGE_INTEGER 后是 UTF-16 流名。
+        private const int StreamNameOffset = 2 * sizeof(uint) + 2 * sizeof(long);
+        private const string DefaultDataStream = "::$DATA";
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFileInformationByHandle(SafeFileHandle file, int informationClass,
+            ref byte deleteFile, uint bufferSize);
+
+        private static SafeFileHandle OpenCommitFile(string path, bool delete)
+        {
+            const uint readDataAndAttributes = 0x0001 | 0x0080;
+            const uint deleteAccess = 0x00010000;
+            return CreateFileW(path, readDataAndAttributes | (delete ? deleteAccess : 0u),
+                (uint)FileShare.Read, IntPtr.Zero, OPEN_EXISTING_IDENTITY,
+                FILE_FLAG_OPEN_REPARSE_POINT_IDENTITY, IntPtr.Zero);
         }
 
         /// <summary>
@@ -1297,6 +1255,14 @@ namespace Auto7z_WPF.Services
         {
             public uint VolumeSerial;
             public ulong FileIndex;
+            public ulong Length;
+            public ulong LastWrite;
+
+            // 元数据不是内容证明：同对象、同长度且写入时间也被还原时无法区分。
+            public bool SameVersion(FileIdentity other)
+            {
+                return SameAs(other) && Length == other.Length && LastWrite == other.LastWrite;
+            }
 
             public bool SameAs(FileIdentity other)
             {
@@ -1331,8 +1297,8 @@ namespace Auto7z_WPF.Services
             SafeFileHandle file, out BY_HANDLE_FILE_INFORMATION_MOVER info);
 
         private const uint FILE_SHARE_ALL_IDENTITY = 0x1 | 0x2 | 0x4; // Read | Write | Delete
-        private const uint OPEN_EXISTING_IDENTITY = 3;
-        private const uint FILE_FLAG_BACKUP_SEMANTICS_IDENTITY = 0x02000000;
+        private const uint OPEN_EXISTING_IDENTITY = FileSystemHelper.OpenExisting;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT_IDENTITY = FileSystemHelper.FileFlagOpenReparsePoint;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern SafeFileHandle CreateFileW(
@@ -1344,18 +1310,26 @@ namespace Auto7z_WPF.Services
             uint flagsAndAttributes,
             IntPtr templateFile);
 
-        /// <summary>
-        /// 取一个路径当前的（卷序列号，文件索引）。
-        ///
-        /// 访问权限给 0（只要句柄），共享给足 Read|Write|Delete ——
-        /// 这里只是**读身份**，不该因为别的程序正开着它就判断不了。
-        /// 真正决定删不删的是后面那句 `File.Delete`，它自己会再走一次共享检查。
-        ///
-        /// `FILE_FLAG_BACKUP_SEMANTICS` 让目录也能被打开；身份比对偶尔会用在目录上。
-        /// </summary>
-        /// <param name="path">文件或目录路径。</param>
-        /// <param name="identity">取到的身份。</param>
-        /// <returns>取到返回 true；路径不存在 / 打不开 / 查询失败返回 false。</returns>
+        // 必须能从正在读/即将删除的那个句柄取快照，不能只对文件名采样。
+        private static bool TryGetFileIdentity(SafeFileHandle handle, out FileIdentity identity)
+        {
+            identity = default(FileIdentity);
+            if (handle == null || handle.IsInvalid || handle.IsClosed) return false;
+
+            BY_HANDLE_FILE_INFORMATION_MOVER info;
+            if (!GetFileInformationByHandle(handle, out info)) return false;
+            if ((info.FileAttributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                return false;
+
+            identity.VolumeSerial = info.VolumeSerialNumber;
+            identity.FileIndex = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+            if (identity.FileIndex == 0) return false;
+            identity.Length = ((ulong)info.FileSizeHigh << 32) | info.FileSizeLow;
+            identity.LastWrite = ((ulong)info.LastWriteTime.High << 32) | info.LastWriteTime.Low;
+            return true;
+        }
+
+        /// <summary>按路径只查元数据，不跟随末级重解析点；提交时另取不共享写、删的句柄。</summary>
         private static bool TryGetFileIdentity(string path, out FileIdentity identity)
         {
             identity = default(FileIdentity);
@@ -1366,16 +1340,9 @@ namespace Auto7z_WPF.Services
             {
                 using (SafeFileHandle handle = CreateFileW(path, 0, FILE_SHARE_ALL_IDENTITY,
                            IntPtr.Zero, OPEN_EXISTING_IDENTITY,
-                           FILE_FLAG_BACKUP_SEMANTICS_IDENTITY, IntPtr.Zero))
+                           FILE_FLAG_OPEN_REPARSE_POINT_IDENTITY, IntPtr.Zero))
                 {
-                    if (handle == null || handle.IsInvalid) return false;
-
-                    BY_HANDLE_FILE_INFORMATION_MOVER info;
-                    if (!GetFileInformationByHandle(handle, out info)) return false;
-
-                    identity.VolumeSerial = info.VolumeSerialNumber;
-                    identity.FileIndex = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
-                    return true;
+                    return TryGetFileIdentity(handle, out identity);
                 }
             }
             catch
@@ -1387,17 +1354,17 @@ namespace Auto7z_WPF.Services
 
 
         /// <summary>
-        /// 判断一个源文件是否可以安全删除：目标副本必须存在、且长度与源一致。
+        /// 删除前的长度预检：目标副本必须存在、且长度与源一致。
         ///
         /// 长度一致不能证明内容一致，但它能挡住「复制之后源又被改过」这一类
         /// —— 长度一改就不删，数据留在源里，不会凭空消失。
-        /// 长度相同的静默改写无法用这种方式发现，那需要逐份哈希，
-        /// 对「搬自己家的配置与日志」而言过重；这一层的目标是**不丢数据**，
-        /// 不是提供密码学完整性。这一点如实写在这里。
+        /// 长度相同的静默改写无法用这种方式发现，后续还要由
+        /// `DeleteOnlyIfSameFileObject` 逐块比对内容，并在凭据有摘要时核对目标摘要。
+        /// 本方法通过不代表已经满足全部删除条件。
         /// </summary>
         /// <param name="sourceFile">源文件。</param>
         /// <param name="targetFile">目标副本。</param>
-        /// <returns>确认可以删除源文件返回 true。</returns>
+        /// <returns>通过长度预检返回 true。</returns>
         private static bool IsSafeToRemoveSourceFile(string sourceFile, string targetFile)
         {
             try
@@ -1409,9 +1376,9 @@ namespace Auto7z_WPF.Services
 
                 // 长度一致不能证明内容一致，但它能挡住「复制之后源又被改过」这一类 ——
                 // 长度一改就不删，数据留在源里，不会凭空消失。
-                // 长度相同的静默改写无法用这种方式发现，那需要逐份哈希，
-                // 对「搬自己家的配置与日志」而言过重；这一层的目标是**不丢数据**，
-                // 不是提供密码学完整性。这一点如实写在这里。
+                // 长度相同的静默改写无法用这种方式发现；后续还要逐块比对，
+                // 并在凭据有摘要时核对目标摘要。这里仅作预检，
+                // 不单凭长度决定删除。
                 //
                 // **长度一致也不等于对象一致**：路径可能已被换成同名同长度的另一份文件。
                 // 那一层由 DeleteOnlyIfSameFileObject 用「卷序列号 + 文件索引」判断（P1-A）。
@@ -1425,130 +1392,430 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        /// <summary>
-        /// 只复制一个文件，**不删除源文件**。
-        ///
-        /// 这是搬迁的复制阶段唯一真正写目标的地方（`CopyTree` → `CopyOneFile`）。
-        /// 源文件的清理属于提交阶段（`DeleteSourceTree`）—— 见 P1-2。
-        ///
-        /// **为什么源文件句柄要持有到提交完成（P1-3）**
-        ///
-        /// 上一版把共享模式改成 `FileShare.Read` 挡住了「复制期间被写」，
-        /// 但句柄在复制结束的 `}` 处就关了，而真正的删源发生在后面的提交阶段 ——
-        /// 中间这个窗口里，外部程序可以重新打开源文件写入：
-        ///
-        ///     复制完成 → 源句柄关闭 → 外部程序写入新内容
-        ///              → 我们提交目标（不含新内容）→ 提交阶段删掉源文件
-        ///
-        /// 新写入的内容既不在目标里、也没留在源里，**直接消失**。
-        /// 只改共享模式挡不住这一段，因为窗口在句柄之外。
-        ///
-        /// 现在两处一起改：
-        ///   · 共享模式含 `FileShare.Delete`（**仍不含 Write**）——
-        ///     写入者要打开必须拿到 FILE_SHARE_WRITE，我们不给；
-        ///   · 复制与原子替换都在 using 内部完成，句柄到提交后才释放。
-        ///
-        /// 提交阶段删源时还会再比对一次源与目标的长度（见
-        /// <see cref="IsSafeToRemoveSourceFile"/>），对不上就不删。
-        /// 两道加起来的目标是「不丢数据」，不是「内容的密码学一致」。
-        /// </summary>
-        /// <param name="source">源文件路径。</param>
-        /// <param name="target">目标文件路径。</param>
-        private static void CopyOneFile(string source, string target)
+        // 一个有界恢复槽，位于目标的同级目录；绝不复用、清扫上一次或第三方的槽。
+        // 旧文件按原句柄、同卷改名，保留字节和元数据；index.tsv 先于第一次改名刷盘。
+        // 已有目标不能用 File.Replace(..., null)，也不能在检查之后按名字替换并发写入。
+        private sealed class Replacement
         {
-            string temp = BuildUniqueTempPath(target);
+            public string SourcePath, TargetPath, BackupPath;
+            public FileStream Source, Temp, Old;
+            public FileIdentity Original, Previous, Staged;
+            public byte[] Content;
+            public bool Saved, Published;
+        }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool CreateDirectoryW(string path, IntPtr security);
+
+        [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "SetFileInformationByHandle")]
+        private static extern bool SetRenameInfo(SafeFileHandle file, int informationClass,
+            IntPtr buffer, uint size);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int informationClass,
+            [Out] byte[] buffer, uint size);
+
+        private static void RenameWithoutReplace(SafeFileHandle handle, string destination)
+        {
+            if (HasReparsePointAncestor(destination)) throw new IOException("提交路径不安全。");
+            // FILE_RENAME_INFO: BOOL(含对齐)、HANDLE、DWORD、WCHAR[]；绝对路径，禁止覆盖。
+            byte[] name = new UnicodeEncoding(false, false, true).GetBytes(Path.GetFullPath(destination));
+            int lengthOffset = 2 * IntPtr.Size;
+            byte[] info = new byte[lengthOffset + 4 + name.Length + 2];
+            BitConverter.GetBytes(name.Length).CopyTo(info, lengthOffset);
+            name.CopyTo(info, lengthOffset + 4);
+            IntPtr buffer = Marshal.AllocHGlobal(info.Length);
             try
             {
-                // **源文件句柄持有到目标提交完成为止**（P1-3）。
-                //
-                // 注意 `File.Replace` / `File.Move` 必须在**源句柄的 using 内部**。
-                // 写在外面（像第一版那样）等于：复制完 → 关源句柄 → 提交目标，
-                // 中间那段窗口里外部程序可以重新打开源文件写入，
-                // 而我们提交出去的是「写入之前」的内容 —— P1-3 正是这个形态。
-                //
-                // 检查器 A'3 就是按住这一点：提交位置必须早于 using 闭合位置。
-                using (var src = new FileStream(source, FileMode.Open, FileAccess.Read,
-                           FileShare.Read | FileShare.Delete))
+                Marshal.Copy(info, 0, buffer, info.Length);
+                if (!SetRenameInfo(handle, 3, buffer, (uint)info.Length))  // FileRenameInfo
+                    throw new IOException("无法安全发布文件，Win32 错误码 " + Marshal.GetLastWin32Error());
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
+        }
+
+        private static FileStream CreateOwnedFile(string path, bool setAcl = false, bool hidden = false)
+        {
+            const uint readWriteDelete = 0xC0010000, writeDac = 0x40000, createNew = 1;
+            var handle = CreateFileW(path, readWriteDelete | (setAcl ? writeDac : 0u), 0,
+                IntPtr.Zero, createNew, FILE_FLAG_OPEN_REPARSE_POINT_IDENTITY | (hidden ? (uint)FileAttributes.Hidden : 0u), IntPtr.Zero);
+            try
+            {
+                if (handle.IsInvalid) throw new IOException("无法独占创建迁移文件：" + path);
+                return new FileStream(handle, FileAccess.ReadWrite);
+            }
+            catch { handle.Dispose(); throw; }
+        }
+
+        private static void DiscardOwnedFile(FileStream stream)
+        {
+            if (stream == null) return;
+            try
+            {
+                byte delete = 1;
+                // 只标记本轮始终持有的句柄。创建冲突、改名或删除失败时都不能按路径补删。
+                if (!SetFileInformationByHandle(stream.SafeFileHandle, FileDispositionInfo, ref delete, 1))
+                    throw new IOException("无法结束本轮暂存文件。");
+            }
+            finally { stream.Dispose(); }
+        }
+
+        private static byte[] Digest(FileStream stream)
+        {
+            stream.Position = 0;
+            using (var hash = SHA256.Create()) return hash.ComputeHash(stream);
+        }
+
+        // 只迁移可以完整表示成一个普通数据流的文件。只复制主流再清源会丢掉 ADS；
+        // 硬链接和 EFS 也不能在新对象上等价重建。清源、撤销前要在最终句柄上再查。
+        private static bool HasPlainData(SafeFileHandle handle)
+        {
+            byte[] streams = new byte[StreamInfoBufferBytes];
+            int nameBytes = DefaultDataStream.Length * sizeof(char);
+            return GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION_MOVER info)
+                && info.NumberOfLinks == 1
+                && (info.FileAttributes & (uint)(FileAttributes.ReadOnly | FileAttributes.Encrypted)) == 0
+                && GetFileInformationByHandleEx(handle, FileStreamInfo, streams, (uint)streams.Length)
+                && BitConverter.ToUInt32(streams, 0) == 0
+                && BitConverter.ToUInt32(streams, sizeof(uint)) == nameBytes
+                && Encoding.Unicode.GetString(streams, StreamNameOffset, nameBytes) == DefaultDataStream;
+        }
+
+        private static FileStream OpenPrevious(string path, out FileIdentity identity)
+        {
+            const uint readControlDataDelete = 0x30081;
+            var handle = CreateFileW(path, readControlDataDelete, (uint)FileShare.Read,
+                IntPtr.Zero, OPEN_EXISTING_IDENTITY, FILE_FLAG_OPEN_REPARSE_POINT_IDENTITY, IntPtr.Zero);
+            try
+            {
+                // 不能把旧文件上的加密、特殊流或链接语义悄悄换成普通副本。
+                if (!TryGetFileIdentity(handle, out identity) || !HasPlainData(handle))
+                    throw new IOException("旧目标被占用或无法安全替换：" + path);
+                return new FileStream(handle, FileAccess.Read);
+            }
+            catch { handle.Dispose(); throw; }
+        }
+
+        private static void CopyOneFileCore(string source, string target, CopyJournal copied, CopiedFile? restore)
+        {
+            // 正向复制和逐项补回都属于本次事务；清源后只能凭本次收据补回，不能覆盖现存文件。
+            if (copied == null) throw new ArgumentNullException(nameof(copied));
+            if (!MigrationGate.IsWritingByCurrentThread || copied.CleanupStarted != restore.HasValue)
+                throw new InvalidOperationException("复制阶段与迁移凭据不符。");
+            if (HasReparsePointAncestor(source) || HasReparsePointAncestor(target))
+                throw new IOException("复制路径含链接或不可访问。");
+            bool replace = !restore.HasValue && !copied.NewTarget && File.Exists(target);
+            var item = new Replacement { SourcePath = source, TargetPath = target };
+            try
+            {
+                if (replace) item.Old = OpenPrevious(target, out item.Previous);
+                if (restore.HasValue)
                 {
-                    using (var dst = new FileStream(temp, FileMode.CreateNew, FileAccess.Write,
-                               FileShare.None))
+                    // 本轮目标在复核和复制期间保持禁止写删；缺失、换对象或换版本都不导回。
+                    var handle = OpenCommitFile(source, false);
+                    try { item.Source = new FileStream(handle, FileAccess.Read); }
+                    catch { handle.Dispose(); throw; }
+                }
+                else item.Source = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                if (!TryGetFileIdentity(item.Source.SafeFileHandle, out item.Original)
+                    || item.Original.SameAs(item.Previous)
+                    || !HasPlainData(item.Source.SafeFileHandle)
+                    || (restore.HasValue && !restore.Value.Target.SameVersion(item.Original)))
+                    throw new IOException("无法确认源文件身份或无法完整迁移该文件。");
+                item.Temp = CreateOwnedFile(BuildUniqueTempPath(target), replace || restore.HasValue);
+                if (replace || restore.HasValue)
+                {
+                    // 普通文件仍源胜出，但不可因临时文件继承父目录权限而放宽原目标 DACL。
+                    var previous = restore.HasValue ? restore.Value.SourceAccess : item.Old.GetAccessControl();
+                    string dacl = previous.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+                    // 同目录继承的 ACL 若已一致，不重新应用，否则系统可能重新合并继承项。
+                    if (dacl != item.Temp.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access))
                     {
-                        src.CopyTo(dst);
-                        dst.Flush(true);
+                        var access = new FileSecurity();
+                        access.SetSecurityDescriptorBinaryForm(previous.GetSecurityDescriptorBinaryForm(), AccessControlSections.Access);
+                        item.Temp.SetAccessControl(access);
+                        if (dacl != item.Temp.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access))
+                            throw new IOException("无法保持原目标访问权限。");
+                    }
+                }
+                item.Source.CopyTo(item.Temp);
+                item.Temp.Flush(true);
+                if (!TryGetFileIdentity(item.Temp.SafeFileHandle, out item.Staged)
+                    || item.Staged.Length != item.Original.Length) throw new IOException("无法确认临时副本。");
+                item.Content = Digest(item.Temp);
+                if (!item.Content.SequenceEqual(Digest(item.Source)) || !HasPlainData(item.Temp.SafeFileHandle))
+                    throw new IOException("临时副本校验失败。");
+                if (restore.HasValue && (!item.Content.SequenceEqual(restore.Value.Digest)
+                    || !TryGetFileIdentity(item.Source.SafeFileHandle, out FileIdentity current)
+                    || !restore.Value.Target.SameVersion(current) || !HasPlainData(item.Source.SafeFileHandle)))
+                    throw new IOException("本轮目标已变化，不自动补回。");
+                if (replace)
+                {
+                    // 整棵树直到最后一个子项均已读完、暂存并预检之后才提交冲突文件。
+                    copied.Replacements.Add(item);
+                    item = null; // 后续由事务释放句柄
+                }
+                else Publish(item, copied, restore);
+            }
+            finally { if (item != null) ReleaseFiles(item); }
+        }
 
-                        if (dst.Length != src.Length)
+        private static void Publish(Replacement item, CopyJournal copied, CopiedFile? restore)
+        {
+            if (copied == null || copied.CleanupStarted != restore.HasValue)
+                throw new InvalidOperationException("发布阶段与迁移凭据不符。");
+            var sourceAccess = restore.HasValue ? null : item.Source.GetAccessControl();
+            RenameWithoutReplace(item.Temp.SafeFileHandle, item.TargetPath);
+            item.Published = true;
+            item.Temp.Dispose();
+            item.Temp = null;
+            if (restore.HasValue) return; // 补回沿用正向收据，不反向登记或改变清源清单。
+            if (!TryGetFileIdentity(item.TargetPath, out FileIdentity current)
+                || !item.Staged.SameAs(current) || item.Original.SameAs(current)
+                || current.Length != item.Original.Length) throw new IOException("无法确认已发布的目标。");
+            copied.Files.Add(item.SourcePath, new CopiedFile
+            {
+                Source = item.Original, Target = current, TargetPath = item.TargetPath, Replaced = item.Saved,
+                Digest = item.Content, SourceAccess = sourceAccess
+            });
+        }
+
+        // 位于目标的同级，不放进即将删除的源树或待删除的 .config。双向及子树入口都查询它。
+        // 不论是否有同名冲突，第一项清源前必须已有独占、刷盘的凭据。仅用于人工核对；
+        // 崩溃后不能根据记录猜测哪些删除已提交，也不自动回放或回收旧记录。
+        private static void BeginPending(CopyJournal journal, string source)
+        {
+            // 纯目录树也会清源；沿用 v1 的两侧根路径和列头，此时文件明细为零行。
+            string path = RecoveryPath(journal.TargetRoot, PendingSuffix);
+            if (!IsUnderKnownRoot(path) || HasReparsePointAncestor(path))
+                throw new IOException("迁移记录路径不安全。");
+            journal.PendingPath = path;
+            var record = journal.Pending = CreateOwnedFile(path, true, true);
+            // 索引含路径和摘要；写入前关闭继承，仅授予当前用户访问权。
+            var access = new FileSecurity();
+            access.SetAccessRuleProtection(true, false);
+            using (var user = System.Security.Principal.WindowsIdentity.GetCurrent())
+            {
+                access.AddAccessRule(new FileSystemAccessRule(user.User, FileSystemRights.FullControl, AccessControlType.Allow));
+                record.SetAccessControl(access);
+                var actual = record.GetAccessControl();
+                var rules = actual.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier));
+                if (!actual.AreAccessRulesProtected || rules.Count != 1 || !(rules[0] is FileSystemAccessRule rule)
+                    || rule.IsInherited || !rule.IdentityReference.Equals(user.User) || rule.AccessControlType != AccessControlType.Allow
+                    || rule.FileSystemRights != FileSystemRights.FullControl || !HasPlainData(record.SafeFileHandle))
+                    throw new IOException("无法保证迁移记录的访问权限或文件类型。");
+            }
+            using (var writer = new StreamWriter(record, new UTF8Encoding(false, true), 4096, true))
+            {
+                writer.WriteLine("cleanup-pending-v1\t{0}\t{1}", Path.GetFullPath(source), journal.TargetRoot);
+                writer.WriteLine("source\ttarget\tsourceVolume\tsourceId\tsourceTime\ttargetVolume\ttargetId\ttargetTime\tlength\tSHA256");
+                foreach (var entry in journal.Files)
+                {
+                    var f = entry.Value;
+                    writer.WriteLine("{0}\t{1}\t{2}\t{3}\t{4}\t{5}\t{6}\t{7}\t{8}\t{9}",
+                        Path.GetFullPath(entry.Key), Path.GetFullPath(f.TargetPath), f.Source.VolumeSerial,
+                        f.Source.FileIndex, f.Source.LastWrite, f.Target.VolumeSerial, f.Target.FileIndex,
+                        f.Target.LastWrite, f.Target.Length, BitConverter.ToString(f.Digest).Replace("-", ""));
+                }
+            }
+            record.Flush(true);
+            if (HasReparsePointAncestor(path) || !TryGetFileIdentity(record.SafeFileHandle, out FileIdentity id)
+                || !TryGetFileIdentity(path, out FileIdentity current) || !id.SameAs(current))
+                throw new IOException("无法核对待处理记录的身份。");
+        }
+
+        private static void FinishPending(CopyJournal journal, bool complete)
+        {
+            if (journal.PendingPath == null) return;
+            try
+            {
+                // 只在模式标识也已提交后按一直持有的句柄移除，绝不按路径清理。
+                if (complete && journal.Pending != null && HasPlainData(journal.Pending.SafeFileHandle))
+                {
+                    DiscardOwnedFile(journal.Pending);
+                    return;
+                }
+            }
+            catch (Exception)
+            {
+                /* 留下现场并提示 */
+            }
+            finally
+            {
+                try
+                {
+                    journal.Pending?.Dispose();
+                }
+                catch (Exception)
+                {
+                    // 释放失败不能掩盖迁移故障，也不能据此删除待核对的记录。
+                }
+            }
+            LastMigrationWarning = (journal.Pending == null ? "无法创建迁移记录，请检查：" : "请另存两侧，并核对待处理记录，勿直接删除：")
+                + journal.PendingPath + Environment.NewLine + LastMigrationWarning;
+        }
+
+        private static void PublishReplacements(CopyJournal journal)
+        {
+            if (!CopiedFilesUnchanged(journal)) throw new IOException("新文件清源预检失败。");
+            string root = RecoveryPath(journal.TargetRoot);
+            if (!IsUnderKnownRoot(root) || HasReparsePointAncestor(root)
+                || !CreateDirectoryW(root, IntPtr.Zero)) throw new IOException("无法独占创建恢复区：" + root);
+            journal.RecoveryRoot = root;
+            journal.RecoveryLock = MigrationDirectoryLock.AcquireForPublish(root, false, out string error);
+            if (journal.RecoveryLock == null || HasReparsePointAncestor(root))
+                throw new IOException(error ?? "无法锁定恢复区。");
+            journal.Index = CreateOwnedFile(Path.Combine(root, "index.tsv"));
+            using (var writer = new StreamWriter(journal.Index, new UTF8Encoding(false, true), 4096, true))
+            {
+                writer.WriteLine("backup\tpreviousPath\tvolume\tfileId\tlength\tlastWriteFileTime\tpreviousSHA256\tincomingSHA256");
+                int slot = 0;
+                foreach (Replacement item in journal.Replacements)
+                {
+                    using (var handle = OpenCommitFile(item.SourcePath, true))
+                    {
+                        if (!TryGetFileIdentity(handle, out FileIdentity id) || !item.Original.SameVersion(id)
+                            || !HasPlainData(handle))
+                            throw new IOException("冲突文件清源预检失败。");
+                    }
+                    string name = (++slot).ToString("D8", System.Globalization.CultureInfo.InvariantCulture) + ".old";
+                    item.BackupPath = Path.Combine(root, name);
+                    writer.WriteLine("{0}\t{1}\t{2}\t{3}\t{4}\t{5}\t{6}\t{7}", name, Path.GetFullPath(item.TargetPath),
+                        item.Previous.VolumeSerial, item.Previous.FileIndex, item.Previous.Length, item.Previous.LastWrite,
+                        BitConverter.ToString(Digest(item.Old)).Replace("-", ""),
+                        BitConverter.ToString(item.Content).Replace("-", ""));
+                }
+            }
+            journal.Index.Flush(true);
+            foreach (Replacement item in journal.Replacements)
+            {
+                if (HasReparsePointAncestor(item.TargetPath) || !journal.RecoveryLock.VerifyUnchanged(out error)
+                    || !TryGetFileIdentity(item.TargetPath, out FileIdentity id) || !item.Previous.SameVersion(id))
+                    throw new IOException("原目标或恢复区身份变化。");
+                RenameWithoutReplace(item.Old.SafeFileHandle, item.BackupPath);
+                item.Saved = true;
+                if (!TryGetFileIdentity(item.BackupPath, out FileIdentity old) || !item.Previous.SameVersion(old))
+                    throw new IOException("无法核实旧版备份。");
+                Publish(item, journal, null);
+                item.Source.Dispose();
+                item.Source = null;
+            }
+        }
+
+        private static bool MatchesPublished(Replacement item, CopiedFile receipt, bool rollback)
+        {
+            if (HasReparsePointAncestor(item.TargetPath)) return false;
+            using (var handle = OpenCommitFile(item.TargetPath, rollback))
+            {
+                if (!TryGetFileIdentity(handle, out FileIdentity target) || !receipt.Target.SameVersion(target)
+                    || !HasPlainData(handle)) return false;
+                using (var file = new FileStream(handle, FileAccess.Read))
+                {
+                    if (!item.Content.SequenceEqual(Digest(file))) return false;
+                    if (!rollback)
+                    {
+                        // 提交已最终成功；仍核对现存目标，只有在它被锁定时才释放旧版本。
+                        DiscardOwnedFile(item.Old);
+                        item.Old = null;
+                        return true;
+                    }
+                    if (HasReparsePointAncestor(item.SourcePath)) return false;
+                    using (var source = OpenCommitFile(item.SourcePath, false))
+                    {
+                        if (!TryGetFileIdentity(source, out FileIdentity id) || !receipt.Source.SameVersion(id)
+                            || !HasPlainData(source)) return false;
+                        using (var original = new FileStream(source, FileAccess.Read))
                         {
-                            throw new IOException(
-                                "复制长度不一致：" + source + "（源 " + src.Length
-                                + " 字节，目标 " + dst.Length + " 字节）");
+                            if (!item.Content.SequenceEqual(Digest(original))) return false;
+                            byte delete = 1;
+                            return SetFileInformationByHandle(handle, FileDispositionInfo, ref delete, 1);
                         }
-                    }
-
-                    // 提交：仍在源句柄的写保护之下。
-                    if (File.Exists(target))
-                    {
-                        File.Replace(temp, target, null);
-                    }
-                    else
-                    {
-                        File.Move(temp, target);
                     }
                 }
             }
-            catch
-            {
-                TryDeleteQuietly(temp);
-                throw;
-            }
         }
 
-        /// <summary>
-        /// 路径是否是一个**重解析点**（Junction / SymbolicLink / MountPoint 等）。
-        ///
-        /// 为什么必须挡：`Directory.GetFiles` / `GetDirectories` **会穿过重解析点**
-        /// 进入它指向的真实目录。于是一条「路径字符串上看在数据目录内」的检查会通过，
-        /// 而实际读写的是外部磁盘 —— 搬迁可能把 `D:\ImportantData` 的内容搬进来，
-        /// 也可能把数据目录里的东西搬到外部去。
-        ///
-        /// 实测（2026-11-23）：在 `src\sub\link` 建 Junction 指向 `outside` 后，
-        /// `Directory.GetFiles("src\sub\link")` 能读到 outside 里的文件。
-        ///
-        /// **取不到属性时返回 false（不是重解析点）**：
-        /// 搬运遍历里遇到的路径必然存在（来自 `GetFiles` / `GetDirectories`），
-        /// 取不到属性只会是「刚好在这一瞬间被删了」—— 那种情况后续的复制会失败并上报，
-        /// 不需要在这里拦。反过来（返回 true）会把正常路径当成链接跳过。
-        ///
-        /// 需要「存在且是重解析点」语义的地方用 <see cref="ExistsAsReparsePoint"/>。
-        /// </summary>
-        /// <param name="path">待检查的路径（文件或目录）。</param>
-        /// <returns>是重解析点返回 true。</returns>
-        private static bool IsReparsePoint(string path)
+        private static void ReleaseFiles(Replacement item)
         {
             try
             {
-                FileAttributes attributes = File.GetAttributes(path);
-                return (attributes & FileAttributes.ReparsePoint) != 0;
+                if (item.Published) item.Temp?.Dispose();
+                else DiscardOwnedFile(item.Temp);
             }
-            catch
+            finally
             {
-                return false;
+                try { item.Source?.Dispose(); }
+                finally { item.Old?.Dispose(); }
             }
         }
 
+        private static void FinishReplacements(CopyJournal journal, bool complete)
+        {
+            if (journal.Finished) return;
+            journal.Finished = true;
+            bool retain = false;
+            for (int i = journal.Replacements.Count - 1; i >= 0; i--)
+            {
+                Replacement item = journal.Replacements[i];
+                try
+                {
+                    if (!item.Saved) continue;
+                    if (journal.RecoveryLock == null || !journal.RecoveryLock.VerifyUnchanged(out _)
+                        || HasReparsePointAncestor(item.BackupPath)
+                        || !TryGetFileIdentity(item.BackupPath, out FileIdentity id) || !item.Previous.SameVersion(id))
+                        continue;
+                    if (!complete && journal.CleanupStarted) continue;
+                    if (item.Published && (!journal.Files.TryGetValue(item.SourcePath, out CopiedFile receipt)
+                        || !MatchesPublished(item, receipt, !complete))) continue;
+                    // 从未发布成功，或者已核实并撤销本轮副本；此处仍可能有第三方抢占空位。
+                    if (!complete) RenameWithoutReplace(item.Old.SafeFileHandle, item.TargetPath);
+                    item.Saved = false;
+                }
+                catch (Exception)
+                {
+                    retain = true;
+                }
+                finally
+                {
+                    retain |= item.Saved;
+                    try { ReleaseFiles(item); }
+                    catch (Exception)
+                    {
+                        retain = true;
+                    }
+                }
+            }
+            if (journal.RecoveryRoot == null) return;
+            try
+            {
+                if (retain) journal.Index?.Dispose();
+                else DiscardOwnedFile(journal.Index);
+            }
+            catch (Exception)
+            {
+                retain = true;
+            }
+            finally { journal.RecoveryLock?.Dispose(); }
+            if (!retain && journal.RecoveryLock != null && !HasReparsePointAncestor(journal.RecoveryRoot))
+                RemoveEmptyDirectory(journal.RecoveryRoot);
+            if (retain || ProbeDirectory(journal.RecoveryRoot) != DirectoryProbe.Missing)
+                LastMigrationWarning = "请保留并核对旧版恢复区（如有 index.tsv，按其中的原路径核对）：" + journal.RecoveryRoot
+                    + Environment.NewLine + LastMigrationWarning;
+        }
+
         /// <summary>
-        /// 路径存在、且是重解析点。
+        /// 路径是否「存在且是重解析点」，**无法确认时按不安全处理**。
         ///
         /// 用于删除守卫：路径**不存在**时不构成安全威胁（删不存在的东西什么也不会发生），
         /// 因此要显式区分「不存在」与「存在但是链接」。
-        /// 早先守卫里直接用了 <see cref="IsReparsePoint"/>，
+        /// 早先守卫里直接用了旧方法 <c>IsReparsePoint</c>，
         /// 而它当时「取不到属性即返回 true」，把「待创建的子目录」也判成了不安全 ——
         /// guardcheck 报「数据目录的子目录 / 深层子目录 实际 False、预期 True」。
-        /// </summary>
-        /// <param name="path">待检查的路径。</param>
-        /// <returns>存在且是重解析点时返回 true。</returns>
-        /// <summary>
-        /// 路径是否「存在且是重解析点」，**无法确认时按不安全处理**。
+        ///
+        /// 现行守卫除判断链接外，还要处理属性读取失败：
+        /// 已知缺失与无法确认不能混为一谈。
+        /// 读取成功时按 ReparsePoint 属性判断，普通文件或目录返回 false。
+        /// 读取失败时只对明确表示缺失的异常返回 false。
         ///
         /// 三种情况的处置（这是 BUG-03 的修复）：
         ///   1. 路径确实不存在      → false（删不存在的东西什么都不会发生）
@@ -1559,10 +1826,10 @@ namespace Auto7z_WPF.Services
         /// 当成「确认不是链接」。这个函数参与的是**递归删除**的安全判断，
         /// fail-open 方向是错的：宁可拒绝一次合法删除，也不能放过一次误删。
         ///
-        /// 注意与 <see cref="IsReparsePoint"/> 的区别：那个用在高频遍历里，
-        /// 路径必然存在，取不到属性就是「刚好被删了」，返回 false 更合适 ——
-        /// 用 fail-closed 会把正常路径大量误判成链接。
-        /// 两个函数语义不同，**不要合并**。
+        /// 历史上另有用于高频遍历的 <c>IsReparsePoint</c>，语义不同：
+        /// 当时遍历假定路径存在，取不到属性按「刚好被删了」返回 false，
+        /// 避免把正常路径大量误判成链接。
+        /// 不要把这种旧遍历策略用于当前的删除守卫。
         /// </summary>
         /// <param name="path">待检查的路径。</param>
         /// <returns>存在且是重解析点（或无法确认）时返回 true。</returns>
@@ -1636,7 +1903,7 @@ namespace Auto7z_WPF.Services
             {
                 // 每一层都问一次。ExistsAsReparsePoint 的三态语义已经覆盖
                 // 「不存在→false」与「无法确认→true」，不需要再额外判存在性 ——
-                // 早先那句额外的检查正是缺陷的来源。
+                // 无法判断时拒绝进入。
                 if (ExistsAsReparsePoint(current)) return true;
 
                 // 长路径安全版：Path.GetDirectoryName 在 .NET Framework 上不看长路径开关，
@@ -1666,19 +1933,18 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
-        /// 为目标文件生成一个**唯一**的临时路径：目标目录下的 `.moving-GUID.tmp`。
+        /// 为目标文件生成临时路径候选：目标目录下的 `.moving-GUID.tmp`。
         ///
         /// 两个约束同时满足：
         ///   · **足够短且与原文件名无关**（BUG-06）—— 原文件名哪怕贴着 255 字符上限，
         ///     临时名也还是 44 个字符，不会因为拼接而超限；
-        ///   · **与目标同目录** —— `File.Replace` 要求同卷才能原子，跨卷会退化成
-        ///     「删除 + 复制」，那正是我们要避免的窗口。
+        ///   · **与目标同目录** —— 暂存和按句柄发布不能跨卷，不退化为复制后删除。
         ///
-        /// 名字里带 GUID 之后不可能与用户的文件撞名，配合 `FileMode.CreateNew`，
+        /// 名字里带 GUID 以降低撞名概率，配合 `CreateFileW` 的 `CREATE_NEW`，
         /// 即便真的撞上也会抛异常而不是覆盖 —— fail-closed。
         /// </summary>
         /// <param name="target">目标文件路径。</param>
-        /// <returns>唯一临时路径。</returns>
+        /// <returns>带 GUID 的临时路径候选。</returns>
         private static string BuildUniqueTempPath(string target)
         {
             string directory = Path.GetDirectoryName(target);
@@ -1696,22 +1962,5 @@ namespace Auto7z_WPF.Services
         /// <summary>搬迁临时文件的名字后缀。</summary>
         private const string MovingTempSuffix = ".tmp";
 
-        /// <summary>删文件，失败不抛。用于清理临时文件与「已安全落地」的源文件。</summary>
-        private static void TryDeleteQuietly(string path)
-        {
-            try
-            {
-                if (File.Exists(path)) File.Delete(path);
-            }
-            catch (IOException)
-            {
-                // 被占用：留着即可。目标侧已有完整副本，不影响数据完整性。
-            }
-            catch (UnauthorizedAccessException)
-            {
-                // 无写权限：同上。目标侧已有完整副本，
-                // 这个残留的源文件/临时文件不影响数据完整性，由外层报搬迁失败。
-            }
-        }
     }
 }

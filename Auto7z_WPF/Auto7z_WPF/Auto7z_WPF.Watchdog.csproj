@@ -16,9 +16,9 @@
     ## 为什么是 WinExe（GUI 子系统）
 
       Exe 是 Console 子系统：双击它会先由系统分配一块控制台，托管代码才开始跑。
-      看门狗在正常路径上几十毫秒就退出了，用户看到的就是「一个黑窗口闪一下」——
-      完全不知道发生了什么。GUI 子系统从进程创建那一刻就没有控制台，任何路径都不会闪。
-      代价是 Console.WriteLine 无处可去，所以它的全部输出都写日志文件。
+      看门狗核实主进程仍在运行后会等待其退出，不能假定只运行几十毫秒。
+      使用 GUI 子系统可避免为监视进程自动分配控制台窗口；
+      看门狗的运行诊断按日志策略记录，不依赖 Console.WriteLine。
 
     ## 属性的位置是有讲究的
 
@@ -27,8 +27,8 @@
       `Condition=" '$(X)' == '' "` 之类的守卫（或干脆写在无条件
       PropertyGroup 里），所以：
 
-        · 带守卫的（OutputType / AssemblyName）写在 Import **之前**就够 ——
-          本工程已经赋了值，主工程的守卫不成立，不会覆盖；
+        · OutputType 在 Import **之前**设为 WinExe，主工程的空值守卫避免覆盖；
+          AssemblyName 则由主工程根据本工程预设的 WatchdogEntry 赋值；
         · 无守卫的（ApplicationIcon）必须写在 Import **之后** ——
           写在前面会被主工程无条件改回 Yoimiya.ico，
           实测就是这样：三个 exe 出来全是主程序的图标。

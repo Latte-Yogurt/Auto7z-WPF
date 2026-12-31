@@ -85,9 +85,9 @@ namespace Auto7z_WPF.Services
             _isWorkerAlive = isWorkerAlive;
 
             // frame 必须在这里建出来、由调用方在**启动 worker 之前**拿到：
-            // worker 一结束就要置 Continue，晚一步建就会赶上"worker 已经结束、
-            // 而 Continue 置在了一个还没被 PushFrame 的 frame 上"——
-            // 那样 PushFrame 会立刻返回，看似没问题，其实是靠时序侥幸。
+            // worker 收尾时要置同一个 frame 的 Continue；如果先启动再建，
+            // worker 可能在拿到 frame 前就结束，丢失唤醒。
+            // 先建好并交给 worker，则即使在 PushFrame 前置 false 也能结束等待。
             _frame = new DispatcherFrame();
 
             // Send 优先级：轮询要比普通界面工作优先跑，避免界面忙时它被饿掉。
@@ -105,7 +105,7 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
-        /// 开始等待，直到 worker 结束（正常唤醒，或本守卫补上的兜底唤醒）。
+        /// 等待 frame 退出（通常由 worker 收尾时唤醒，或由守卫补醒），不等同于 Join。
         ///
         /// 调用方必须已经启动了 worker，否则第一次 tick 就会看到"worker 已结束"
         /// 而立刻放开 —— 那等于没有等待。
@@ -144,7 +144,7 @@ namespace Auto7z_WPF.Services
             _frame.Continue = false;
         }
 
-        /// <summary>停掉轮询。幂等：重复调用、或在 <see cref="Wait"/> 之前调用都不会出问题。</summary>
+        /// <summary>停掉轮询并移除 Tick 处理器；可重复处置，处置后不要再用 <see cref="Wait"/> 等待补醒。</summary>
         public void Dispose()
         {
             try

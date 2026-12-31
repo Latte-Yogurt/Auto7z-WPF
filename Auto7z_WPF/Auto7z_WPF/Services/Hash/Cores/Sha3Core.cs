@@ -110,11 +110,11 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
-        /// Absorb + Permute 合成一步：从 <paramref name="block"/> 读出 17 个字异或进状态，
+        /// Absorb + Permute 合成一步：按速率从 <paramref name="block"/> 读出对应数量的字异或进状态，
         /// 立刻在同一组局部变量里跑完 24 轮，最后一次性写回。
         ///
         /// 之所以不拆成「先 XOR 进 _state 再调 Permute」：那样每块要在
-        /// `_state` 这个**实例字段数组**上做 17 次写、再由 Permute 读回 25 次，
+        /// `_state` 这个**实例字段数组**上写入对应的字（例如 SHA3-256 写 17 个），再由 Permute 读回 25 个，
         /// JIT 的别名分析无法把这些访问消掉，实测每块 2.78 µs；
         /// 合并成一次进出后同样的工作量降到 0.58 µs 量级（约 4.8 倍）。
         /// </summary>

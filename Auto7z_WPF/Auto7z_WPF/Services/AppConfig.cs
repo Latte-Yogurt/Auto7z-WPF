@@ -1,3 +1,4 @@
+using System;
 using Auto7z_WPF.Models;
 
 namespace Auto7z_WPF.Services
@@ -32,7 +33,7 @@ namespace Auto7z_WPF.Services
 
         public bool IsTopMost { get; set; } = false;
 
-        // 便携模式不在这里：它由「程序目录旁有没有 .config\Auto7z」这个磁盘事实决定，
+        // 便携模式不在这里：启动时只探测程序旁的 .config 目录，不要求已有 Auto7z 子目录，
         // 不再是一条可以写进配置、并可能与实际目录自相矛盾的记录（见 AppPaths）。
 
         public RuntimeModePreset RuntimeMode { get; set; } = RuntimeModePreset.Balanced;
@@ -56,6 +57,33 @@ namespace Auto7z_WPF.Services
 
         // 界面上没有对应控件，只能直接改配置文件；仍放在这一区是因为它会被写回 Auto7z.json。
         public LogService.ErrorLevel ErrorLevel { get; set; } = LogService.ErrorLevel.Warning;
+
+        // 只保存用户选择，不把「自动」当前对应的系统外观或为保证对比度派生的颜色写回。
+        internal const string DefaultThemeMode = "Light";
+        internal const string DefaultThemeColor = "#1C71D8";
+
+        internal string ThemeMode { get; set; } = DefaultThemeMode;
+        internal string ThemeColor { get; set; } = DefaultThemeColor;
+
+        internal static string NormalizeThemeMode(string value)
+        {
+            string mode = value?.Trim();
+            if (string.Equals(mode, "Auto", StringComparison.OrdinalIgnoreCase)) return "Auto";
+            if (string.Equals(mode, "Light", StringComparison.OrdinalIgnoreCase)) return "Light";
+            if (string.Equals(mode, "Dark", StringComparison.OrdinalIgnoreCase)) return "Dark";
+            return DefaultThemeMode;
+        }
+
+        internal static string NormalizeThemeColor(string value)
+        {
+            string color = value?.Trim();
+            if (color == null || color.Length != 7 || color[0] != '#') return DefaultThemeColor;
+            for (int i = 1; i < color.Length; i++)
+            {
+                if (!Uri.IsHexDigit(color[i])) return DefaultThemeColor;
+            }
+            return color.ToUpperInvariant();
+        }
 
         #endregion
 

@@ -23,7 +23,12 @@ namespace Auto7z_WPF.Services
 
             // 一律调用同步版本：进程要等任务做完才好用退出码回报结果，
             // 异步版本会让 Main 提前返回，脚本随后读到的退出码就没意义了。
-            _viewModel.SetPendingFiles(paths);
+            _viewModel.SetPendingFilesForMode(paths, ShellCommandService.ParseOperationMode(mode));
+            RunPrepared(mode);
+        }
+
+        internal void RunPrepared(string mode)
+        {
             // 置成 Console 而不是默认值：调用方靠它决定提示信息往控制台写还是往窗口里塞。
             _viewModel.CurrentRunMode = RunMode.Console;
 

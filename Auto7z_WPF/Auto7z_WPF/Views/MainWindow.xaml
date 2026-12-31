@@ -1,0 +1,380 @@
+<Window x:Name="Auto7z" x:Class="Auto7z_WPF.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        xmlns:local="clr-namespace:Auto7z_WPF"
+        xmlns:model="clr-namespace:Auto7z_WPF.Models"
+        xmlns:services="clr-namespace:Auto7z_WPF.Services"
+        Topmost="{Binding IsTopMost, Mode=OneWay}"
+        d:DataContext="{d:DesignInstance Type=local:Auto7zViewModel, IsDesignTimeCreatable=False}"
+        mc:Ignorable="d"
+        Title="{DynamicResource Title}"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        AllowsTransparency="True"
+        Background="Transparent"
+        WindowStartupLocation="CenterScreen"
+        Style="{StaticResource WindowBoardStyle}"
+        AllowDrop="True"
+        Width="520" Height="260"
+        FocusManager.FocusedElement="{Binding ElementName=AboutButton}"
+        KeyboardNavigation.TabNavigation="Cycle">
+
+    <Window.InputBindings>
+        <!-- Ctrl+S 手工保存配置。放在窗口级 InputBindings 上而不是某个控件的：
+             按键从焦点控件一路冒泡上来都能命中，用户把光标留在输入框里也照样保存。 -->
+        <KeyBinding Key="S" Modifiers="Ctrl" Command="{Binding SaveConfigCommand}"/>
+    </Window.InputBindings>
+
+    <WindowChrome.WindowChrome>
+        <!-- CaptionHeight 取整窗高度：无边框窗口靠它把整片标题区交回系统处理拖动，
+             同时又让 WindowBorder 里的控件继续可点。 -->
+        <WindowChrome GlassFrameThickness="0" CornerRadius="0" CaptionHeight="{Binding ElementName=Auto7z, Path=ActualHeight}" UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
+
+    <!-- 透明窗口用不透明底板为圆角内的空白区域提供鼠标命中面；
+         圆角由不透明底板绘制，两侧的内边距保留原来的控件坐标。 -->
+    <Border x:Name="WindowBorder" Style="{StaticResource WindowSurface}" BorderThickness="0">
+        <!-- IsHitTestVisibleInChrome 必须置真：WindowChrome 把整窗算作标题栏之后，
+             里面的按钮默认会被当成拖动区域，点不动。 -->
+        <Grid x:Name="RootGrid" ClipToBounds="True" WindowChrome.IsHitTestVisibleInChrome="True">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <Grid x:Name="MainGrid" Grid.Column="0" Margin="10"
+                  Tag="{DynamicResource {x:Static SystemParameters.HighContrastKey}}">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <StackPanel HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,0,66,0">
+                    <TextBlock x:Name="Auto7zTitle" MinHeight="28" Height="Auto" Text="{DynamicResource Title}"
+                               Style="{DynamicResource MainTitleStyle}" Cursor="Hand"
+                               KeyboardNavigation.TabIndex="0" Focusable="True">
+                        <TextBlock.InputBindings>
+                            <MouseBinding MouseAction="LeftClick" Command="{Binding ToggleModePanelCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
+                            <MouseBinding MouseAction="LeftDoubleClick" Command="{Binding ToggleModePanelCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
+                        </TextBlock.InputBindings>
+                    </TextBlock>
+                </StackPanel>
+
+                <StackPanel HorizontalAlignment="Right" VerticalAlignment="Top" Orientation="Horizontal" Margin="0">
+                    <!-- 最小化/关闭的 Tab 编号排在左侧功能控件之后、设置页之前，
+                         左侧操作区内先访问功能控件，再访问窗口操作。回车与空格由
+                         WindowHelper.EnableKeyboardActivation 统一接。 -->
+                    <local:CaptionButton x:Name="MinimizeButton"
+                          Background="Transparent"
+                          Width="26" Height="26" ToolTip="{DynamicResource MinimizeText}" AutomationProperties.Name="{DynamicResource MinimizeText}"
+                          Cursor="Hand"
+                          KeyboardNavigation.TabIndex="6" Focusable="True" >
+
+                        <local:CaptionButton.InputBindings>
+                            <MouseBinding MouseAction="LeftClick" Command="{Binding MinimizeCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
+                        </local:CaptionButton.InputBindings>
+
+                        <Border Style="{StaticResource CaptionFace}"/>
+                        <Path Data="M0,0 L9,0" Margin="0,0,0,2" StrokeThickness="1.4" Style="{DynamicResource MainCaptionPathStyle}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </local:CaptionButton>
+
+                    <Grid Width="5"/>
+                    <local:CaptionButton x:Name="CloseButton"
+                          Background="Transparent"
+                          Width="26" Height="26" AutomationProperties.Name="{DynamicResource CloseText}"
+                          Cursor="Hand"
+                          KeyboardNavigation.TabIndex="7" Focusable="True">
+
+                        <local:CaptionButton.InputBindings>
+                            <MouseBinding MouseAction="LeftClick" Command="{Binding CloseCommand}" CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
+                        </local:CaptionButton.InputBindings>
+
+                        <Border Style="{StaticResource CaptionFace}"/>
+                        <Path Data="M0,0 L9,9 M0,9 L9,0" StrokeThickness="1.4" Style="{DynamicResource MainCaptionPathStyle}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </local:CaptionButton>
+                </StackPanel>
+
+                <!-- 仅中间内容滚动，标题和两端的操作按钮始终留在窗口内。 -->
+                <ScrollViewer Grid.Row="1" TabIndex="1" Style="{StaticResource MainContentScrollStyle}">
+                    <Grid>
+                        <StackPanel x:Name="ImagePanel" Style="{DynamicResource ImagePanelStyle}" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="0">
+                            <Image x:Name="MainImage" Style="{DynamicResource MainWindowImageStyle}" Width="80" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,12,0,0"/>
+                            <TextBlock x:Name="MainText" MinHeight="28" Height="Auto" d:Text="{DynamicResource AutoModeButton}" TextAlignment="Center"
+                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Style="{DynamicResource MainWindowTextStyle}" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                        </StackPanel>
+
+                        <StackPanel x:Name="ModePanel" Style="{DynamicResource ModePanelStyle}" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,2"
+                                    PreviewKeyDown="ModePanel_PreviewKeyDown">
+                            <!-- Tab 顺序按「视觉顺序」整窗统一编号，而且必须「页签 → 该页内容」交替：
+                                 焦点落到某个 TabItem 会顺带选中那一页，未选中页的内容根本不在可视化树里，
+                                 所以三页的控件不会同时参与排序。编号规则：
+                                   0–7    左侧操作区（标题 → 模式三选一 → 关于 → 设置 → 最小化 → 关闭）
+                                   8–19   基础设置页（页签取 8，页内控件从 10 起，与页签不重号）
+                                   20–29  压缩页
+                                   30–39  解压页
+                                 页签的编号必须小于本页内容、大于上一段内容，页内控件接在它后面。
+                                 实测（见 testtools）：这样走查是线性一遍过的，没有跳过与重复。
+
+                                 标题与最小化/关闭是 Grid/TextBlock 而不是控件，TabIndex 只能走附加属性；
+                                 它们能进 Tab 链靠 Focusable="True"，而回车/空格的触发在
+                                 WindowHelper.EnableKeyboardActivation 里接（外观不受影响）。 -->
+                            <RadioButton x:Name="RadioButton_Auto" TabIndex="1" Content="{DynamicResource AutoModeButton}"
+                                         IsVisibleChanged="ModeOption_IsVisibleChanged" KeyboardNavigation.AcceptsReturn="True"
+                                         Style="{StaticResource OperationMenuButtonStyle}"
+                                         IsChecked="{Binding IsAutoModeSelected, Mode=OneWay}"
+                                         Command="{Binding SelectOperationModeCommand}"
+                                         CommandParameter="Auto"/>
+                            <Grid Height="10"/>
+                            <RadioButton x:Name="RadioButton_Zip" TabIndex="2" Content="{DynamicResource ZipModeButton}"
+                                         IsVisibleChanged="ModeOption_IsVisibleChanged" KeyboardNavigation.AcceptsReturn="True"
+                                         Style="{StaticResource OperationMenuButtonStyle}"
+                                         IsChecked="{Binding IsZipModeSelected, Mode=OneWay}"
+                                         Command="{Binding SelectOperationModeCommand}"
+                                         CommandParameter="Zip"/>
+                            <Grid Height="10"/>
+                            <RadioButton x:Name="RadioButton_UnZip" TabIndex="3" Content="{DynamicResource UnZipModeButton}"
+                                         IsVisibleChanged="ModeOption_IsVisibleChanged" KeyboardNavigation.AcceptsReturn="True"
+                                         Style="{StaticResource OperationMenuButtonStyle}"
+                                         IsChecked="{Binding IsUnZipModeSelected, Mode=OneWay}"
+                                         Command="{Binding SelectOperationModeCommand}"
+                                         CommandParameter="UnZip"/>
+                        </StackPanel>
+                    </Grid>
+                </ScrollViewer>
+
+                <Grid Grid.Row="2" VerticalAlignment="Bottom">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Button x:Name="AboutButton" TabIndex="4" Grid.Column="0" Content="{DynamicResource AboutButton}"
+                            MinHeight="28" Height="Auto" MinWidth="90" HorizontalAlignment="Left" Style="{StaticResource SecondaryActionStyle}"
+                            Command="{Binding AboutCommand}"
+                            CommandParameter="{Binding RelativeSource={RelativeSource AncestorType=Window}}"/>
+
+                    <Button x:Name="SettingButton" TabIndex="5" Grid.Column="2" Style="{DynamicResource SettingBtnContentStyle}"
+                            MinHeight="28" Height="Auto" MinWidth="90" HorizontalAlignment="Right"
+                            Click="SettingBtn_Click"/>
+                </Grid>
+            </Grid>
+
+            <local:SettingsPanel x:Name="SidePanel" Grid.Column="1" Background="{DynamicResource Panel}"
+                    CornerRadius="0,13,13,0" Margin="0" Padding="0,0,1,0" BorderBrush="{DynamicResource Edge}" BorderThickness="1,0,0,0">
+                <local:SettingsPanel.Resources>
+                    <!-- FromClip 不继承；模板内 AccessText 生成的文字也需要按视口裁剪判断。 -->
+                    <StaticResource x:Key="{x:Type TextBlock}" ResourceKey="SettingsGeneratedTextStyle"/>
+                </local:SettingsPanel.Resources>
+
+                <!-- 单独保留原来的上下 2 DIP 布局层，避免高 DPI 合并舍入移动命中区。 -->
+                <Grid Margin="0,2">
+                    <TabControl Style="{StaticResource SettingsTabControlStyle}" Margin="5" Padding="2" BorderThickness="0" Background="Transparent" Foreground="{DynamicResource Ink}" FontFamily="Microsoft YaHei Light, DengXian Light, Microsoft YaHei">
+
+                        <TabItem Style="{StaticResource SettingsTabItemStyle}" x:Name="TabGR_SidePanel" TabIndex="8" Header="{DynamicResource GeneralTab}">
+                            <ScrollViewer Style="{StaticResource VerticalScrollViewerStyle}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                          Focusable="True" IsTabStop="False" TabIndex="9" AutomationProperties.Name="{DynamicResource GeneralTab}" PreviewKeyDown="SettingsViewer_PreviewKeyDown">
+                                <StackPanel Margin="8,5,4,6" KeyDown="SettingsPage_KeyDown">
+
+                                    <CheckBox x:Name="CheckBox_TopMost" Style="{StaticResource SettingsCheckBoxStyle}" IsChecked="{Binding IsTopMost, Mode=TwoWay}" TabIndex="10" Content="{DynamicResource TopmostCheckBox}" HorizontalAlignment="Left"/>
+                                    <CheckBox x:Name="CheckBox_AutoSave" Style="{StaticResource SettingsCheckBoxStyle}" IsChecked="{Binding AutoSave, Mode=TwoWay}" TabIndex="11" Content="{DynamicResource AutoSaveCheckBox}" HorizontalAlignment="Left"/>
+                                    <CheckBox x:Name="CheckBox_Portable" Style="{StaticResource SettingsCheckBoxStyle}" IsChecked="{Binding IsPortable, Mode=OneWay}" IsEnabled="{Binding CanSwitchPortable}"
+                                              Command="{Binding TogglePortableCommand}" TabIndex="12" Content="{DynamicResource PortableCheckBox}" HorizontalAlignment="Left"/>
+
+                                    <Grid Margin="3,5">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" x:Name="RuntimeLabel" Text="{DynamicResource RuntimeModeLabel}" MinWidth="38"/>
+                                        <ComboBox x:Name="ComboBox_RuntimeMode" Grid.Column="1" Style="{StaticResource SettingsComboBoxStyle}" d:SelectedIndex="1" SelectedValuePath="Tag" SelectedValue="{Binding RuntimeMode, Mode=TwoWay}" TabIndex="13" Width="124" MinHeight="28" Height="Auto" HorizontalAlignment="Right"
+                                                  AutomationProperties.LabeledBy="{Binding ElementName=RuntimeLabel}">
+                                            <ComboBoxItem Tag="{x:Static model:RuntimeModePreset.Low}" Content="{DynamicResource RuntimeMode_Low}"/>
+                                            <ComboBoxItem Tag="{x:Static model:RuntimeModePreset.Balanced}" Content="{DynamicResource RuntimeMode_Balanced}"/>
+                                            <ComboBoxItem Tag="{x:Static model:RuntimeModePreset.High}" Content="{DynamicResource RuntimeMode_High}"/>
+                                        </ComboBox>
+                                    </Grid>
+
+                                    <StackPanel Margin="3,3,3,5">
+                                        <TextBlock x:Name="OutputPathLabel" MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" Text="{DynamicResource OutputPathLabel}"/>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="4"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+
+                                            <TextBox x:Name="TextBox_FilePath" Style="{StaticResource SettingsTextBoxStyle}" Text="{Binding OutputPath, UpdateSourceTrigger=PropertyChanged}" TabIndex="14" Grid.Column="0" AllowDrop="True" MinHeight="28" Height="Auto" AutomationProperties.LabeledBy="{Binding ElementName=OutputPathLabel}"/>
+                                            <Button x:Name="BrowseButton" TabIndex="15" Grid.Column="2" Content="{DynamicResource BrowseButton}" MinWidth="38" MaxWidth="88" MinHeight="28" Height="Auto" Style="{StaticResource MainActionStyle}" Click="BrowseOutputFolder_Click"
+                                                    AutomationProperties.IsOffscreenBehavior="FromClip" AutomationProperties.LabeledBy="{Binding ElementName=OutputPathLabel}"/>
+                                        </Grid>
+                                    </StackPanel>
+
+                                    <!-- 外观排在原基础设置之后。Tab 按 16（恢复默认）、17（明暗）、18（色彩）
+                                         依序进入；两组均在组内从左到右走完，再交还外层导航。 -->
+                                    <StackPanel Margin="-3,5,0,0" TextElement.FontFamily="Segoe UI, Microsoft YaHei UI">
+                                        <DockPanel MinHeight="35" Margin="4,0,0,0">
+                                            <Button x:Name="ThemeReset" Command="{Binding ResetThemeCommand}" DockPanel.Dock="Right" TabIndex="16" MinHeight="28" Height="Auto" VerticalAlignment="Center" MinWidth="68" MaxWidth="112"
+                                                    Style="{StaticResource AppearanceButton}" Foreground="{DynamicResource Hint}" FontSize="11"
+                                                    AutomationProperties.Name="{DynamicResource ThemeResetLabel}">
+                                                <DockPanel Margin="5,0">
+                                                    <Path Style="{StaticResource AppearanceGlyph}" Data="M1,1 V5 H5 M1,5 A5,5 0 1 1 2,9"/>
+                                                    <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" Text="{DynamicResource ThemeResetLabel}"/>
+                                                </DockPanel>
+                                            </Button>
+                                            <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" Text="{DynamicResource ThemeAppearance}" FontSize="13" FontWeight="Bold"/>
+                                        </DockPanel>
+                                        <!-- 底部 5 DIP 留白分给卡片和末行，避免高 DPI 取整时正文裁掉色板描边。 -->
+                                        <Border CornerRadius="12" Background="{DynamicResource Card}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" Padding="0,0,0,2">
+                                            <StackPanel>
+                                                <DockPanel MinHeight="30" Margin="9,0">
+                                                    <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" MaxWidth="96" DockPanel.Dock="Left" Text="{DynamicResource ThemeModeLabel}" FontSize="13" FontWeight="DemiBold"/>
+                                                    <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" x:Name="ThemeStatus" d:Text="{DynamicResource ThemeFollowLight}" Margin="6,0,0,0" TextAlignment="Right" TextWrapping="Wrap"
+                                                               Foreground="{DynamicResource Hint}" FontSize="11"/>
+                                                </DockPanel>
+                                                <Border Margin="9,0" Background="{DynamicResource Quiet}" CornerRadius="10" Padding="2">
+                                                    <UniformGrid Rows="1" Columns="3" MinHeight="28" KeyboardNavigation.TabIndex="17"
+                                                                 KeyboardNavigation.TabNavigation="Local" KeyboardNavigation.DirectionalNavigation="Contained">
+                                                        <Button x:Name="ThemeLight" MinHeight="28" Height="Auto" Command="{Binding SelectThemeModeCommand}" CommandParameter="Light" Style="{StaticResource AppearanceButton}" AutomationProperties.Name="{DynamicResource ThemeLightLabel}">
+                                                            <DockPanel>
+                                                                <Path Style="{StaticResource AppearanceGlyph}" Data="M7,0 V1 M7,13 V14 M0,7 H1 M13,7 H14 M2,2 L3,3 M11,11 L12,12 M2,12 L3,11 M11,3 L12,2 M3.5,7 A3.5,3.5 0 1 0 10.5,7 A3.5,3.5 0 1 0 3.5,7"/>
+                                                                <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" Text="{DynamicResource ThemeLightLabel}"/>
+                                                            </DockPanel>
+                                                        </Button>
+                                                        <Button x:Name="ThemeDark" MinHeight="28" Height="Auto" Command="{Binding SelectThemeModeCommand}" CommandParameter="Dark" Style="{StaticResource AppearanceButton}" AutomationProperties.Name="{DynamicResource ThemeDarkLabel}">
+                                                            <DockPanel>
+                                                                <Path Style="{StaticResource AppearanceGlyph}" Data="M5,1 A6,6 0 1 0 13,9 A6.2,6.2 0 0 1 5,1 Z"/>
+                                                                <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" Text="{DynamicResource ThemeDarkLabel}"/>
+                                                            </DockPanel>
+                                                        </Button>
+                                                        <Button x:Name="ThemeAuto" MinHeight="28" Height="Auto" Command="{Binding SelectThemeModeCommand}" CommandParameter="Auto" Style="{StaticResource AppearanceButton}" AutomationProperties.Name="{DynamicResource ThemeAutoLabel}">
+                                                            <DockPanel>
+                                                                <Path Style="{StaticResource AppearanceGlyph}" Data="M1,1 H13 V10 H1 Z M7,10 V13 M4,13 H10"/>
+                                                                <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" Text="{DynamicResource ThemeAutoLabel}"/>
+                                                            </DockPanel>
+                                                        </Button>
+                                                    </UniformGrid>
+                                                </Border>
+                                                <Border Height="1" Background="{DynamicResource Edge}" Margin="9,8,9,0"/>
+                                                <DockPanel MinHeight="28" Margin="9,0">
+                                                    <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" MaxWidth="96" DockPanel.Dock="Left" Text="{DynamicResource ThemeColorLabel}" FontSize="13" FontWeight="DemiBold"/>
+                                                    <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" x:Name="ThemeCurrent" d:Text="{DynamicResource PreviewThemeColor}" Margin="6,0,0,0" Padding="0,7" TextAlignment="Right" FontFamily="Consolas"
+                                                               Foreground="{DynamicResource Hint}" FontSize="12"/>
+                                                </DockPanel>
+                                                <UniformGrid x:Name="ThemeSwatches" Columns="5" Rows="1" MinHeight="54" Margin="0,0,0,3" KeyboardNavigation.TabIndex="18"
+                                                             KeyboardNavigation.TabNavigation="Local" KeyboardNavigation.DirectionalNavigation="Contained">
+                                                    <d:TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" Text="{DynamicResource ThemeBlue}"/>
+                                                    <d:TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" Text="{DynamicResource ThemeMint}"/>
+                                                    <d:TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" Text="{DynamicResource ThemePurple}"/>
+                                                    <d:TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" Text="{DynamicResource ThemeBrown}"/>
+                                                    <d:TextBlock MinHeight="28" Height="Auto" Style="{StaticResource AppearanceLabelStyle}" Text="{DynamicResource ThemeCustom}"/>
+                                                </UniformGrid>
+                                            </StackPanel>
+                                        </Border>
+                                    </StackPanel>
+
+                                </StackPanel>
+                            </ScrollViewer>
+                        </TabItem>
+
+                        <TabItem Style="{StaticResource SettingsTabItemStyle}" x:Name="TabZP_SidePanel" TabIndex="20" Header="{DynamicResource ZipTab}">
+                            <ScrollViewer Style="{StaticResource VerticalScrollViewerStyle}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                          Focusable="True" IsTabStop="False" TabIndex="20" AutomationProperties.Name="{DynamicResource ZipTab}" PreviewKeyDown="SettingsViewer_PreviewKeyDown">
+                                <StackPanel Margin="6,2,6,5" KeyDown="SettingsPage_KeyDown">
+
+                                    <!-- 保留常规列宽；不足一行时整组下移，分卷单位始终跟随输入框。 -->
+                                    <WrapPanel Style="{StaticResource SettingsRow}">
+                                        <TextBlock x:Name="VolumeLabel" MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" Text="{DynamicResource VolumeSizeLabel}" MinWidth="70"/>
+                                        <DockPanel>
+                                            <TextBox x:Name="TextBox_Volume" d:Text="{DynamicResource PreviewVolume}" Text="{Binding VolumeInput, UpdateSourceTrigger=PropertyChanged}" TabIndex="21" Width="90" MinHeight="28" Height="Auto" Style="{StaticResource VolumeInputStyle}" AutomationProperties.LabeledBy="{Binding ElementName=VolumeLabel}"/>
+                                            <Path Data="M6,0 L12,12 H0 Z M6,4 V7 M6,9 V10" Stroke="{DynamicResource Ink}" StrokeThickness="1.4" VerticalAlignment="Center" Margin="2,0" ToolTip="{DynamicResource Tip_Volume_Invalid}" Style="{StaticResource VolumeWarningStyle}"/>
+                                            <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" Text="{DynamicResource MBUnit}" Margin="4,0,0,0"/>
+                                        </DockPanel>
+                                    </WrapPanel>
+
+                                    <WrapPanel Style="{StaticResource SettingsRow}">
+                                        <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" x:Name="FormatLabel" Text="{DynamicResource ArchiveFormatLabel}" MinWidth="70"/>
+                                        <ComboBox x:Name="ComboBox_Format" Style="{StaticResource SettingsComboBoxStyle}" d:SelectedIndex="0" SelectedValuePath="Tag" SelectedValue="{Binding Format, Mode=TwoWay}" TabIndex="22" Width="130" MinHeight="28" Height="Auto"
+                                                  AutomationProperties.LabeledBy="{Binding ElementName=FormatLabel}">
+                                            <ComboBoxItem Tag="{x:Static model:ArchiveFormat.SevenZip}" Content="{DynamicResource ArchiveFormat_SevenZip}"/>
+                                            <ComboBoxItem Tag="{x:Static model:ArchiveFormat.Zip}" Content="{DynamicResource ArchiveFormat_Zip}"/>
+                                            <ComboBoxItem Tag="{x:Static model:ArchiveFormat.Tar}" Content="{DynamicResource ArchiveFormat_Tar}"/>
+                                        </ComboBox>
+                                    </WrapPanel>
+
+                                    <WrapPanel x:Name="CompressionOptionsRow" AutomationProperties.AutomationId="StackPanel_Addon" Style="{DynamicResource StackPanelAddonStyle}">
+                                        <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" Text="{DynamicResource AddonOptionsLabel}" MinWidth="70"/>
+                                        <!-- 固实与 zstd 是互斥的两个外观：前者只在 7z 下可见，后者只在 tar 下可见，
+                                             任何时刻最多只有一个参与排序。共用 23 因此不会冲突 —— 它俩在视觉上就是同一行。 -->
+                                        <CheckBox x:Name="CheckBox_SolidMode" IsChecked="{Binding IsSolidMode, Mode=TwoWay}" TabIndex="23" Content="{DynamicResource SolidModeContent}" Style="{DynamicResource SolidModeCheckBoxStyle}"/>
+                                        <CheckBox x:Name="CheckBox_Zstd" IsChecked="{Binding Zstd, Mode=TwoWay}" TabIndex="23" Content="{DynamicResource ZstdContent}" Style="{DynamicResource ZstdCheckBoxStyle}"/>
+                                    </WrapPanel>
+
+                                    <WrapPanel x:Name="FileNameEncryptionRow" AutomationProperties.AutomationId="StackPanel_Addon2" Style="{DynamicResource StackPanelAddon2Style}">
+                                        <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" Text="{DynamicResource AddonOptionsLabel}" MinWidth="70"/>
+                                        <CheckBox x:Name="CheckBox_ENCFileName" IsChecked="{Binding IsEncFileName, Mode=TwoWay}" TabIndex="24" Content="{DynamicResource EncFileNameContent}" Style="{DynamicResource EncFileNameCheckBoxStyle}"/>
+                                    </WrapPanel>
+
+                                    <WrapPanel Style="{StaticResource SettingsRow}">
+                                        <TextBlock x:Name="ZipPasswordLabel" MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" Text="{DynamicResource AddPasswordLabel}" MinWidth="70"/>
+                                        <!-- 密码用 TextBox 而不是 PasswordBox：PasswordBox 不接受 IME
+                                             的组合输入，中文密码根本打不进去；能输进去比看不见更要紧。
+                                             代价是这个框是明文显示的。 -->
+                                        <TextBox x:Name="ZipPasswordInput" TabIndex="25" Width="130" MinHeight="28" Height="Auto" Text="{Binding ZipPasswordInputText, UpdateSourceTrigger=PropertyChanged}" Style="{DynamicResource PasswordBoxZipStyle}" AutomationProperties.LabeledBy="{Binding ElementName=ZipPasswordLabel}"/>
+                                    </WrapPanel>
+
+                                    <WrapPanel Style="{StaticResource SettingsRow}">
+                                        <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" x:Name="LevelLabel" Text="{DynamicResource CompressionLevelLabel}" MinWidth="70"/>
+                                        <ComboBox x:Name="ComboBox_ZipLevel" d:SelectedIndex="1" SelectedValuePath="Tag" SelectedValue="{Binding CompressionLevel, Mode=TwoWay}" TabIndex="26" Width="130" MinHeight="28" Height="Auto"
+                                                  AutomationProperties.LabeledBy="{Binding ElementName=LevelLabel}" Style="{DynamicResource ZipLevelComboBoxStyle}">
+                                            <ComboBoxItem Tag="{x:Static model:CompressionLevelPreset.Store}" Content="{DynamicResource Level_Store}"/>
+                                            <ComboBoxItem Tag="{x:Static model:CompressionLevelPreset.Normal}" Content="{DynamicResource Level_Normal}"/>
+                                            <ComboBoxItem Tag="{x:Static model:CompressionLevelPreset.Ultra}" Content="{DynamicResource Level_Ultra}"/>
+                                        </ComboBox>
+                                    </WrapPanel>
+
+                                    <WrapPanel Style="{DynamicResource StackPanelAddon2Style}">
+                                        <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" Text="{DynamicResource ChecksumLabel}" MinWidth="70"/>
+                                        <!-- TabIndex 27 而不是原先的 21：这个复选框在界面上排在压缩等级之后，
+                                             原先编 21 会让 Tab 从分卷直接跳到它、再倒回生成格式 ——
+                                             与眼睛看到的顺序相反。编号按视觉位置走，不按控件出现的先后。 -->
+                                        <CheckBox x:Name="CheckBox_GenerateSHA256" IsChecked="{Binding GenerateSHA256, Mode=TwoWay}" TabIndex="27" Content="{DynamicResource GenerateSHA256Content}" Style="{DynamicResource EncFileNameCheckBoxStyle}"/>
+                                    </WrapPanel>
+
+                                    <WrapPanel Style="{StaticResource SettingsRow}">
+                                        <TextBlock MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" x:Name="AlgorithmLabel" Text="{DynamicResource ChecksumAlgorithmLabel}" MinWidth="70"/>
+                                        <!-- 原先与 ComboBox_Format 同为 22：两个同号控件分散在同一页，
+                                             Tab 会先跳到算法下拉、再倒回生成格式，顺序看着是乱的。 -->
+                                        <ComboBox x:Name="ComboBox_Algorithm" Style="{StaticResource SettingsComboBoxStyle}" d:SelectedIndex="0" ItemsSource="{x:Static services:HashAlgorithms.All}"
+                                                  ItemTemplate="{StaticResource AlgorithmItemTemplate}" SelectedValuePath="Id"
+                                                  SelectedValue="{Binding ChecksumAlgorithmId, Mode=TwoWay}" TabIndex="28" Width="130" MinHeight="28" Height="Auto"
+                                                  AutomationProperties.LabeledBy="{Binding ElementName=AlgorithmLabel}"/>
+                                    </WrapPanel>
+
+                                </StackPanel>
+                            </ScrollViewer>
+                        </TabItem>
+
+                        <TabItem Style="{StaticResource SettingsTabItemStyle}" x:Name="TabUZ_SidePanel" TabIndex="30" Header="{DynamicResource UnZipTab}">
+                            <ScrollViewer Style="{StaticResource VerticalScrollViewerStyle}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                          Focusable="True" IsTabStop="False" TabIndex="30" AutomationProperties.Name="{DynamicResource UnZipTab}" PreviewKeyDown="SettingsViewer_PreviewKeyDown">
+                                <StackPanel Margin="6,2,6,5" KeyDown="SettingsPage_KeyDown">
+                                    <WrapPanel Style="{StaticResource SettingsRow}">
+                                        <TextBlock x:Name="UnZipPasswordLabel" MinHeight="28" Height="Auto" Style="{StaticResource SettingsLabelStyle}" Text="{DynamicResource UnzipPasswordLabel}" MinWidth="70"/>
+                                        <!-- 与压缩密码框同因：这里的 TextBox 也是为了让中文密码能输入。 -->
+                                        <TextBox x:Name="UnZipPasswordInput" Style="{StaticResource SettingsTextBoxStyle}" Text="{Binding UnzipPassword, UpdateSourceTrigger=PropertyChanged}" TabIndex="31" Width="130" MinHeight="28" Height="Auto" AutomationProperties.LabeledBy="{Binding ElementName=UnZipPasswordLabel}"/>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </ScrollViewer>
+                        </TabItem>
+                    </TabControl>
+                </Grid>
+            </local:SettingsPanel>
+            <!-- 运行时描边不占布局；设计器会直接选中最上层装饰，故仅在设计时隐藏。 -->
+            <Border Grid.ColumnSpan="2" Style="{StaticResource WindowSurface}" Background="{x:Null}"
+                    IsHitTestVisible="False" d:Visibility="Collapsed"/>
+        </Grid>
+    </Border>
+</Window>

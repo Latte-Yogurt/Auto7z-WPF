@@ -58,7 +58,7 @@ namespace Auto7z_WPF.Services
                 {
                     if (!_parentChecked)
                     {
-                        // 先算出结果再置标志：顺序反过来就又有了上面那个窗口。
+                        // 在同一把锁内计算并缓存结果，再标记已查询。
                         _parentName = QueryParentProcessName();
                         _parentChecked = true;
                     }
@@ -67,7 +67,7 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        // 资源管理器打开文件时父进程就是 explorer，父进程名足以区分拖拽与命令行启动。
+        // 父进程名为 explorer 是推断资源管理器来源的线索，不能证明具体启动动作。
         public static bool ParentIsExplorer
         {
             get
@@ -77,7 +77,7 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        // 只带参数还不够：快捷方式与文件关联同样会传路径，必须配合来源判断才不会误判成拖拽。
+        // 把携带路径且父进程为 explorer 的启动按拖拽处理；其他满足同样条件的启动也会命中。
         public static bool IsDragAndDrop(bool hasPaths)
         {
             return hasPaths && ParentIsExplorer;

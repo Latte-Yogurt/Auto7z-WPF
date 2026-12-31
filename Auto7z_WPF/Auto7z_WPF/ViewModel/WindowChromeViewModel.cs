@@ -21,7 +21,7 @@ namespace Auto7z_WPF
     ///      （它会加载配置、初始化语言、构造各个服务）。
     ///      开一个密码框的启动成本，和开主窗口一样高。
     ///
-    /// 现在标题栏只依赖这个类，窗口之间不再互相引用。
+    /// 辅助窗口可从这个基类取得标题栏命令，不必为此创建 `Auto7zViewModel`。
     /// `Auto7zViewModel` 继承它，所以主窗口的绑定**一行都不用改**。
     ///
     /// 它继承 <see cref="ObservableObject"/>，是为了让 `Auto7zViewModel`

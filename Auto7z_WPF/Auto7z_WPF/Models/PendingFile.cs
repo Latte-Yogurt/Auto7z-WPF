@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 
 namespace Auto7z_WPF.Models
 {
@@ -34,8 +35,8 @@ namespace Auto7z_WPF.Models
 
         public void SetSize(long sizeInBytes)
         {
-            // 只允许从未知变为已知：大小一旦统计过就不再改，
-            // 否则并发的两次统计会互相覆盖，分卷判断跟着抖。
+            // 已知大小不再改写，避免后续统计覆盖分卷判断所用的值。
+            // 检查和赋值不构成原子操作，不能用来协调并发统计。
             if (_sizeKnown) return;
             _sizeKnown = true;
             SizeInBytes = sizeInBytes < 0 ? 0 : sizeInBytes;
@@ -49,9 +50,9 @@ namespace Auto7z_WPF.Models
     /// <summary>
     /// 一次体积统计的结果：字节数 + 因打不开/枚举中断而整棵跳过的子树数量。
     ///
-    /// 用结构体而不是 `out` 参数，是因为 C# 7.0 的 lambda 不能声明 `out` 参数
-    /// （`Func&lt;string, out int, long&gt;` 无法写成 lambda），而调用方恰恰需要
-    /// 把一个「带 skipped 明细」的统计函数当参数传进来。
+    /// 标准 <c>Func</c> 委托不能直接表达 <c>out</c> 形参，
+    /// 因此用结构体同时返回字节数和跳过明细，调用方仍可
+    /// 把统计函数作为参数传入。
     /// </summary>
     public struct SizeProbeResult
     {
@@ -73,9 +74,63 @@ namespace Auto7z_WPF.Models
 
         public bool IsEmpty => Files.Count == 0;
 
-        public long TotalSizeInBytes => Files.Sum(f => f.SizeInBytes);
+        /// <summary>已知文件大小之和；超过 long 范围时饱和，未知项不参与累加。</summary>
+        public long TotalSizeInBytes
+        {
+            get
+            {
+                long total = 0;
+                foreach (PendingFile file in Files)
+                {
+                    long bytes = file.SizeInBytes;
+                    if (bytes <= 0) continue;
+                    if (bytes > long.MaxValue - total) return long.MaxValue;
+                    total += bytes;
+                }
+                return total;
+            }
+        }
 
-        // 这个大小只用于分卷判断，晚一点算没有副作用，所以整批一次补齐即可。
+        /// <summary>
+        /// 按剩余预算逐项探测；恰好等于阈值时仍要检查后续非空项。
+        /// 超出时返回阈值 + 1（不超过 long.MaxValue）。估值不写入 PendingFile 的精确大小缓存。
+        /// </summary>
+        internal long MeasureForVolume(long volumeBytes, Func<string, long, CancellationToken, SizeProbeResult> probe,
+            CancellationToken token, out int incompleteCount)
+        {
+            if (volumeBytes < 0) throw new ArgumentOutOfRangeException(nameof(volumeBytes));
+            if (probe == null) throw new ArgumentNullException(nameof(probe));
+            token.ThrowIfCancellationRequested();
+            incompleteCount = 0;
+            long total = 0;
+            // 同一输入重复出现时只探测一次，不改变原批次对每个条目的计量语义。
+            var measured = Files.Count > 1 ? new Dictionary<string, SizeProbeResult>(StringComparer.OrdinalIgnoreCase) : null;
+            foreach (PendingFile file in Files)
+            {
+                token.ThrowIfCancellationRequested();
+                long remaining = volumeBytes - total;
+                SizeProbeResult sample;
+                if (file.SizeKnown)
+                {
+                    sample = new SizeProbeResult { Bytes = file.SizeInBytes };
+                }
+                else if (measured == null || file.Path == null || !measured.TryGetValue(file.Path, out sample))
+                {
+                    sample = probe(file.Path, remaining, token);
+                    token.ThrowIfCancellationRequested();
+                    if (measured != null && file.Path != null) measured[file.Path] = sample;
+                }
+
+                if (sample.Bytes < 0 || sample.SkippedDirectories > 0) incompleteCount++;
+                if (sample.Bytes <= 0) continue;
+                if (sample.Bytes > remaining)
+                    return volumeBytes == long.MaxValue ? long.MaxValue : volumeBytes + 1;
+                total += sample.Bytes;
+            }
+            return total;
+        }
+
+        // 需要精确体积的调用方仍可延迟补齐所有未统计的条目。
         public void EnsureSizes(Func<string, long> compute)
         {
             EnsureSizes(compute, out _);

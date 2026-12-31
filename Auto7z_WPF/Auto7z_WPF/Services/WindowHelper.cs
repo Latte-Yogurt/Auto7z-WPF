@@ -1,9 +1,11 @@
 using System;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace Auto7z_WPF.Services
 {
@@ -21,14 +23,14 @@ namespace Auto7z_WPF.Services
 
             // 按下的起点。null = 这次按下不属于「可以拖动」的按下。
             //
-            // **拖动改到「移动超过阈值」才启动，而不是在按下那一刻就 DragMove()。**
+            // **拖动改到「移动达到阈值」才启动，而不是在按下那一刻就 DragMove()。**
             //
             // 在按下那一刻调用 DragMove() 会进入一个模态的移动循环，循环里按下的抬起事件
             // 不会交给控件 —— 控件收不到完整的点击，用户看到的就是「点了没反应，再点一次
             // （双击）才有反馈」。是否触发取决于这一下按在控件的哪个像素上，于是表现为概率性。
             //
             // 改成阈值启动后：按下不动就松手 = 一次正常点击，永远不会被拖动吞掉；
-            // 按住移动超过系统拖动阈值才进入拖动，拖动本身的手感不变。
+            // 按住移动，任一方向达到系统拖动阈值才进入拖动，拖动本身的手感不变。
             Point? pressOrigin = null;
 
             window.MouseLeftButtonDown += (s, e) =>
@@ -97,7 +99,7 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
-        /// 从按下点移动到当前位置，是否已经超过系统的拖动阈值。
+        /// 从按下点移动到当前位置，水平或垂直位移是否达到对应的系统拖动阈值。
         ///
         /// 阈值用系统自己的值：用户调过鼠标设置时，这里的手感跟着变。
         /// </summary>
@@ -196,7 +198,7 @@ namespace Auto7z_WPF.Services
         /// 标题与最小化/关闭不是 <see cref="ButtonBase"/>：它们能被 Tab 停靠
         /// （<c>Focusable="True"</c>），但按回车或空格时没有任何默认动作 ——
         /// 键盘用户能走到它面前却按不动。只接鼠标的绑定与只接键盘的这条路径在这里补齐，
-        /// 两边执行的是同一条命令，不会分叉。
+        /// 优先使用左键单击绑定的命令；没有相应命令时补发路由事件。
         /// </summary>
         /// <param name="window">目标窗口。</param>
         /// <param name="elements">要激活的元素。</param>
@@ -244,6 +246,17 @@ namespace Auto7z_WPF.Services
                 + (ticks % frequency) * 1000 / frequency));
         }
 
+        // 标题按钮和关于页链接与键盘共用默认操作（进度窗是请求取消，不是直接关窗）。
+        // 异步返回，避免阻塞辅助工具；排队期间窗口可能关闭或控件变为禁用。
+        internal static void InvokeFromAutomation(UIElement element)
+        {
+            if (!element.IsEnabled) throw new ElementNotEnabledException();
+            element.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+            {
+                if (element.IsVisible && element.IsEnabled) Activate(element);
+            }));
+        }
+
         private static void Activate(UIElement element)
         {
             // 与鼠标走同一条绑定：找它自己的「左键单击」绑定并执行。
@@ -260,8 +273,8 @@ namespace Auto7z_WPF.Services
                 return;
             }
 
-            // 没有命令可执行的（进度窗直接在代码里挂事件处理器）：把左键按下与抬起补发一遍，
-            // 让它自己的处理器照常收到，键盘与鼠标走的是同一段代码。
+            // 未找到带非空命令的左键单击绑定时，补发左键按下与抬起事件。
+            // 已找到命令但 CanExecute 为 false 时，上面已返回，不补发事件。
             // WPF 的 MouseButtonEventArgs 要求毫秒时间戳。Stopwatch 提供单调时钟，
             // 先拆分商余数转换，避免长时间运行时 ticks * 1000 溢出。
             int timestamp = GetMonotonicMilliseconds();
@@ -293,14 +306,11 @@ namespace Auto7z_WPF.Services
             {
                 if (e.Key == Key.Left && IsFocusedOn(right))
                 {
-                    MoveFocusTo(left);
-                    // 置 Handled 是为了不让 TextBox 之类再把方向键当成光标移动处理一遍。
-                    e.Handled = true;
+                    e.Handled = MoveFocusTo(left);
                 }
                 else if (e.Key == Key.Right && IsFocusedOn(left))
                 {
-                    MoveFocusTo(right);
-                    e.Handled = true;
+                    e.Handled = MoveFocusTo(right);
                 }
             };
         }
@@ -311,12 +321,10 @@ namespace Auto7z_WPF.Services
             return focused != null && ReferenceEquals(focused, element);
         }
 
-        private static void MoveFocusTo(FrameworkElement element)
+        private static bool MoveFocusTo(FrameworkElement element)
         {
-            if (element == null) return;
-            // Focus() 只改逻辑焦点，键盘焦点还得单独交给 Keyboard，否则方向键仍留在原控件上。
-            element.Focus();
-            Keyboard.Focus(element);
+            // 单键提示的取消键已折叠，不向隐藏控件转移焦点或吞掉未处理的键。
+            return element.IsVisible && element.IsEnabled && element.Focusable && element.Focus();
         }
         #endregion
     }

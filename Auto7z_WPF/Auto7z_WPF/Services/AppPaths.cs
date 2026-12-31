@@ -40,17 +40,17 @@ namespace Auto7z_WPF.Services
         #endregion
 
         #region 便携模式开关
-        // 便携与否只由「程序目录旁的数据目录存不存在」决定，配置里不再存这个键。
+        // 启动时只看程序旁是否有 .config 目录，不采信配置中的 IsPortable 键。
         //
         // 为什么不再用 IsPortable 键：配置键只是某一次的记录，而目录是磁盘上的事实。
         // 两者一旦不一致就会互相矛盾 —— 例如配置写着 IsPortable=false、而 .config 里
         // 确有一份配置，程序该听谁的？听配置就会把数据目录指向一个空位置、把真正
         // 在用的那份配置晾在一边（实测踩过：两处都有配置时产品行为完全不可预测）。
-        // 改成「文件在哪就是哪」之后，同一时刻只可能有一个数据目录，矛盾无从产生。
+        // 改为按目录探测后，即使两处都有配置，也只选其中一处作为当前数据目录。
         // 这是 Keypirinha / Handy / VS Code 一类便携程序的通行做法：
-        // 启动时看程序目录旁有没有数据目录（或 portable 标记），有才跑便携。
+        // 启动时检查程序旁的便携目录或标记；这里检查的是 .config 根目录本身。
         //
-        // **本属性只改状态，不触发任何副作用。**
+        // 设置本属性只更新模式并作废路径缓存，不搬迁文件或重置日志。
         // 早先这里有 `if (changed) LogService.ResetLogFiles();`，而 LogService.LogDirectory
         // 又读 AppPaths.LogDirectory —— 两个静态类形成 AppPaths → LogService → AppPaths 的
         // 循环依赖，初始化顺序变得敏感。日志句柄的重置改由调用方在改完模式后显式调用
@@ -78,7 +78,7 @@ namespace Auto7z_WPF.Services
         /// 程序照常读 %LOCALAPPDATA%，用户以为拷走的东西其实没跟着走。
         ///
         /// 代价是「取消便携」必须真的把 .config 删掉，否则下次启动又会被判成便携 ——
-        /// 这一步由 ViewModel 的 RemoveEmptyDirectory 负责，两者是一对契约。
+        /// 便携根目录的清理由 DataDirectoryMover 负责，并非只改 ViewModel 中的模式开关。
         /// </summary>
         public static bool DetectPortableFromDisk()
         {
@@ -158,22 +158,13 @@ namespace Auto7z_WPF.Services
 
             if (string.IsNullOrWhiteSpace(value)) return null;
 
-            // **必须先判原始值是否绝对路径，再规范化。**（D2-209）
-            //
-            // 早先先 `Path.GetFullPath` 再 `IsPathRooted` —— 而 `GetFullPath` 对
-            // 相对路径会按**当前工作目录**展开，返回值必然是绝对路径，
-            // 于是 `IsPathRooted` **恒为 true**，这道守卫等于不存在。
-            //
-            // 后果：`AUTO7Z_DATA_ROOT=..\evil` 会被解析成 `C:\parent\evil` 并被接受，
-            // 而本方法注释承诺的「只认绝对路径：相对路径的含义取决于当前工作目录，
-            // 而工作目录可能在程序运行期间被改掉」完全没有被实现。
-            //
-            // 先对**原始值**判一次，语义才与注释一致。
-            if (!Path.IsPathRooted(value.Trim())) return null;
-
             try
             {
-                return Path.GetFullPath(value.Trim());
+                // 在展开路径前排除 C:相对目录和 \当前盘根目录；IsPathRooted 会接受这两种写法。
+                string path = value.Trim();
+                string root = Path.GetPathRoot(path);
+                if (string.IsNullOrEmpty(root) || root.Length < 3) return null;
+                return Path.GetFullPath(path);
             }
             catch
             {

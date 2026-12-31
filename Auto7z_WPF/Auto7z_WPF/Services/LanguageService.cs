@@ -47,6 +47,21 @@ namespace Auto7z_WPF.Services
         #endregion
         public event EventHandler LanguageChanged;
 
+        // 语言词典属于整个应用，不属于发起切换的实例。绑定到 VM 的组合文案
+        // 与 DynamicResource 同步刷新；弱订阅不持有已经关闭的窗口。
+        private sealed class ResourceUpdates
+        {
+            public event EventHandler<EventArgs> Changed;
+            internal void Notify() => Changed?.Invoke(this, EventArgs.Empty);
+        }
+
+        private static readonly ResourceUpdates _updates = new ResourceUpdates();
+
+        internal static void ObserveResources(EventHandler<EventArgs> handler)
+        {
+            WeakEventManager<ResourceUpdates, EventArgs>.AddHandler(_updates, nameof(ResourceUpdates.Changed), handler);
+        }
+
         public LanguageService()
         {
             _assemblyName = Assembly.GetExecutingAssembly().GetName().Name;
@@ -91,13 +106,13 @@ namespace Auto7z_WPF.Services
         // 先摘掉旧的语言字典再挂新的，否则同一个资源键会因加载顺序不同而随机生效。
         public void SwitchLanguage(string languageCode)
         {
-            // 归一化必须在 IsSupported 之后、拼路径之前。
+            // 先归一化，再检查 IsSupported，最后使用处理后的值加载词典。
             //
             // 早先的写法只在 IsSupported 内部 Trim 之后比较，而 IsSupported 返回 true 时
             // 外面的 languageCode **原样未动** —— 于是传 " zh-CN " 会通过校验，
             // 接着拼出 "Resources/Languages/ zh-CN .xaml" 这个不存在的 URI，
             // 异常被下面的 catch 吞掉，界面语言静默停在旧值。
-            // 调用方（配置读取）确实会给出带空白或大小写混杂的值，这条路径是可达的。
+            // 这里直接处理传入的空白和大小写差异，不依赖调用方预先清理。
             string normalized = Normalize(languageCode);
 
             if (!IsSupported(normalized))
@@ -105,7 +120,8 @@ namespace Auto7z_WPF.Services
                 normalized = FallbackLanguage;
             }
 
-            // 切换失败只记日志，界面保留旧语言继续运行。
+            // 先加载新词典；加载失败不动旧词典，替换途中出错则记录错误，不保证回滚。
+            bool replaced = false;
             try
             {
                 var newDict = LoadLanguageDictionary(normalized);
@@ -122,6 +138,7 @@ namespace Auto7z_WPF.Services
                 EnumText.RebuildTextCache(newDict);
 
                 AppState.CurrentLanguage = normalized;
+                replaced = true;
             }
             catch (Exception ex)
             {
@@ -131,11 +148,12 @@ namespace Auto7z_WPF.Services
                     LogService.ErrorLevel.Error);
             }
 
+            if (replaced) _updates.Notify();
             LanguageChanged?.Invoke(this, EventArgs.Empty);
         }
 
         /// <summary>
-        /// 把语言代号归一成支持的规范写法（去掉首尾空白、大小写对齐到白名单里的那一份）。
+        /// 空白回退到默认语言，已支持的代号统一为白名单写法，其余仅去首尾空白。
         ///
         /// 为什么需要归到白名单的写法而不只是 Trim：资源文件名是
         /// <c>Resources/Languages/zh-CN.xaml</c>，Windows 上大小写不敏感但
@@ -159,7 +177,7 @@ namespace Auto7z_WPF.Services
         #region 语言字典加载
         // 先用相对 URI 让 WPF 从当前程序集解析；宿主未启动 WPF 时这一步会失败，
         // 才用 pack:// 绝对地址兜底。
-        private ResourceDictionary LoadLanguageDictionary(string languageCode)
+        internal ResourceDictionary LoadLanguageDictionary(string languageCode)
         {
             try
             {

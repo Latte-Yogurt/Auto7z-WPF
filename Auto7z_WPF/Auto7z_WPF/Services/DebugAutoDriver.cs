@@ -10,7 +10,7 @@ namespace Auto7z_WPF.Services
 {
 #if DEBUG
     /// <summary>
-    /// 自动化动作类型。语义与用户真实操作一一对应，不做任何"跳过 UI"的旁路。
+    /// 自动化动作类型。按控件触发事件或直接操作窗口，不模拟完整的用户输入。
     /// </summary>
     public enum AutoAction
     {
@@ -42,24 +42,24 @@ namespace Auto7z_WPF.Services
     /// <summary>
     /// 自动化动作驱动器（**仅 Debug 构建**）。
     ///
-    /// 用一套共用逻辑覆盖所有窗口、所有按钮的"点击"，而不是给每个窗口各写一份。
+    /// 用共用逻辑驱动已支持的窗口控件，而不是给每个窗口各写一份。
     ///
     /// 三条原则：
-    ///   1. **不绕过 UI**：窗口照常 Show()，动画照常播放，只是"点击"这件事由代码在
-    ///      DispatcherTimer 里抛出按钮自己的 Click 路由事件来完成 —— 与鼠标点击走同一条路。
+    ///   1. **在窗口上执行**：由 DispatcherTimer 延迟触发 Click 或左键 MouseDown；
+    ///      部分动作可退回直接关闭或最小化窗口，不等同于真实鼠标点击。
     ///   2. **可排队**：一次任务里可能连续弹多个框（例如先问是否合并、再问密码），
     ///      所以答案是一个**队列**，而不是单个布尔值。
-    ///   3. **可观测**：每次自动动作都写日志，跑完能回答"到底自动点了什么"。
+    ///   3. **可观测**：按 Info 尝试记录动作，受日志级别过滤，不保证触发成功或日志落盘。
     ///
     /// 之所以用 DispatcherTimer 而不是立即执行：Show() 之后布局与焦点还没跑完，
     /// 此刻点击会让按钮的 IsDefault/Esc 逻辑撞上未初始化的状态；延后一轮再点，
-    /// 时序与真人操作一致（实测 60ms 足够，且窗口在采样中确实"出现过"）。
+    /// 给这些操作留出时间（实测 60ms 足够，且窗口在采样中确实"出现过"）。
     /// </summary>
     public static class DebugAutoDriver
     {
         /// <summary>
         /// 动作序列的环境变量。取值形如 <c>confirm,cancel,confirm</c>，
-        /// 逐个消费；队列耗尽后回落到最后一个动作。
+        /// 逐个消费，最后一个动作保留并复用。
         /// </summary>
         public const string ActionsVariable = "AUTO7Z_AUTOANSWER";
 
@@ -98,7 +98,7 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        /// <summary>取下一个动作：队列还有就出队，否则用默认动作（不消耗）。</summary>
+        /// <summary>多于一项时出队，尾项保留复用；未启用时返回 Confirm。</summary>
         public static AutoAction NextAction()
         {
             EnsureInitialized();
@@ -139,7 +139,7 @@ namespace Auto7z_WPF.Services
                 }
                 catch (Exception ex)
                 {
-                    SafeLog("自动点击失败（" + action + "）：" + ex.Message);
+                    SafeLog("自动点击失败（" + action + "）：" + ex.Message, LogService.ErrorLevel.Info);
                 }
             };
 
@@ -155,7 +155,7 @@ namespace Auto7z_WPF.Services
             if (window == null) return;
 
             SafeLog("自动动作：" + action + "  窗口=" + window.GetType().Name +
-                    "  标题=" + (window.Title ?? ""));
+                    "  标题=" + (window.Title ?? ""), LogService.ErrorLevel.Info);
 
             switch (action)
             {
@@ -279,13 +279,13 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
-        /// 按名字找控件并抛它的 Click 事件。找不到返回 false。
+        /// 按名字找控件；对 ButtonBase 触发 Click，对其他 FrameworkElement 尝试触发左键 MouseDown。
         ///
-        /// 用 FindName 而不是遍历可视化树：本项目所有按钮都带 x:Name，
-        /// FindName 直接命中，且不受模板展开时机影响。
+        /// 按已知控件名用 FindName 查找，不遍历可视化树；
+        /// 找不到或类型不支持返回 false，已发出事件不代表业务动作完成。
         ///
         /// 有些"按钮"其实是 Grid + 鼠标事件（MinimizeButton / CloseButton 就是），
-        /// 这类要按鼠标左键事件驱动，所以两种都试。
+        /// 这类走鼠标事件分支，不再发 Click。
         /// </summary>
         private static bool PressButton(Window window, string buttonName)
         {
@@ -341,7 +341,7 @@ namespace Auto7z_WPF.Services
                 return;
             }
 
-            // 名字变了也要能用：退化为"窗口里第一个可输入控件"。
+            // 按名字未找到匹配类型时，退回可视树中第一个 TextBox 或 PasswordBox。
             foreach (object child in EnumerateVisual(window))
             {
                 if (child is TextBox t2) { t2.Text = pwd; return; }
@@ -364,11 +364,11 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        private static void SafeLog(string message)
+        private static void SafeLog(string message, LogService.ErrorLevel level)
         {
             try
             {
-                new LogService().WriteLog(message, LogService.ErrorLevel.Info);
+                new LogService().WriteLog(message, level);
             }
             catch
             {

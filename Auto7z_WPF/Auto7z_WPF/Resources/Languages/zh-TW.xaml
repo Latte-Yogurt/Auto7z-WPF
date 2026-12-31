@@ -1,8 +1,27 @@
 <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:sys="clr-namespace:System;assembly=mscorlib">
-    <!-- 本檔必須與 zh-CN.xaml、en-US.xaml 的 x:Key 集合完全一致，缺鍵會靜默顯示為空白。 -->
+    <!-- 本檔必須與 zh-CN.xaml、en-US.xaml 的 x:Key 集合完全一致；缺鍵可能使動態資源無法解析，導致文字或提示缺失。 -->
     <sys:String x:Key="Title">Auto7z</sys:String>
+    <sys:String x:Key="AboutVersionFormat">{0} v{1}</sys:String>
+    <sys:String x:Key="CopyrightFormat">Copyright © {0} LatteYogurt, {1}</sys:String>
+    <sys:String x:Key="ThemeSelected">已選取</sys:String>
+    <sys:String x:Key="PickerHexLabel">HEX</sys:String>
+    <sys:String x:Key="ArchiveFormat_SevenZip">7z</sys:String>
+    <sys:String x:Key="ArchiveFormat_Zip">zip</sys:String>
+    <sys:String x:Key="ArchiveFormat_Tar">tar</sys:String>
+    <sys:String x:Key="UnknownValue">未知</sys:String>
+    <sys:String x:Key="InstalledMode">一般模式</sys:String>
+
+    <!-- 僅供設計工具預覽，不用作執行階段預設值。 -->
+    <sys:String x:Key="PreviewThemeColor">#1C71D8</sys:String>
+    <sys:String x:Key="PreviewVolume">2000</sys:String>
+    <sys:String x:Key="PreviewQuestion">是否將這些檔案壓縮為一個壓縮檔？</sys:String>
+    <sys:String x:Key="PreviewPasswordPrompt">該壓縮檔已加密，請輸入密碼。</sys:String>
+    <sys:String x:Key="PreviewProgressTitle">工作進度</sys:String>
+    <sys:String x:Key="PreviewProgress">正在壓縮檔案… 62%</sys:String>
+    <sys:String x:Key="PreviewCopyright">Copyright © LatteYogurt · 保留所有權利。</sys:String>
+
     <sys:String x:Key="TitleText">選擇運行模式</sys:String>
     <sys:String x:Key="AutoModeButton">自動模式</sys:String>
     <sys:String x:Key="ZipModeButton">壓縮模式</sys:String>
@@ -16,8 +35,8 @@
     <sys:String x:Key="AboutText">關於 Auto7z</sys:String>
     <sys:String x:Key="SettingText">進行應用程式設定</sys:String>
     <sys:String x:Key="AboutButton">關於</sys:String>
-    <sys:String x:Key="SettingButton">設定 &gt;&gt;</sys:String>
-    <sys:String x:Key="HideSettingButton">&lt;&lt; 隱藏</sys:String>
+    <sys:String x:Key="SettingButton">設定  ›</sys:String>
+    <sys:String x:Key="HideSettingButton">‹  隱藏</sys:String>
     <sys:String x:Key="GeneralTab">基本設定</sys:String>
     <sys:String x:Key="TopmostCheckBox">視窗置頂</sys:String>
     <sys:String x:Key="AutoSaveCheckBox">關閉程式時自動儲存設定</sys:String>
@@ -36,6 +55,30 @@
     <sys:String x:Key="RuntimeMode_High">高效能</sys:String>
     <sys:String x:Key="OutputPathLabel">輸出路徑:</sys:String>
     <sys:String x:Key="BrowseButton">...</sys:String>
+    <sys:String x:Key="ThemeAppearance">外觀</sys:String>
+    <sys:String x:Key="ThemeResetLabel">還原預設</sys:String>
+    <sys:String x:Key="ThemeModeLabel">主題模式</sys:String>
+    <sys:String x:Key="ThemeLightLabel">白天</sys:String>
+    <sys:String x:Key="ThemeDarkLabel">黑夜</sys:String>
+    <sys:String x:Key="ThemeAutoLabel">自動</sys:String>
+    <sys:String x:Key="ThemeFollowLight">跟隨系統 · 白天</sys:String>
+    <sys:String x:Key="ThemeFollowDark">跟隨系統 · 黑夜</sys:String>
+    <sys:String x:Key="ThemeHighContrast">系統高對比</sys:String>
+    <sys:String x:Key="ThemeColorLabel">主題色彩</sys:String>
+    <sys:String x:Key="ThemeBlue">蔚藍</sys:String>
+    <sys:String x:Key="ThemeMint">薄荷綠</sys:String>
+    <sys:String x:Key="ThemePurple">香芋紫</sys:String>
+    <sys:String x:Key="ThemeBrown">金棕</sys:String>
+    <sys:String x:Key="ThemeCustom">自訂</sys:String>
+    <sys:String x:Key="PickerTitle">自訂主題色</sys:String>
+    <sys:String x:Key="PickerCancel">取消</sys:String>
+    <sys:String x:Key="PickerApply">套用</sys:String>
+    <sys:String x:Key="PickerOld">原色</sys:String>
+    <sys:String x:Key="PickerPreview">預覽</sys:String>
+    <sys:String x:Key="PickerHex">十六進位色碼，格式 #RRGGBB</sys:String>
+    <sys:String x:Key="PickerHue">色相，左右方向鍵調整</sys:String>
+    <sys:String x:Key="PickerPlane">左右調整飽和度，上下調整明度</sys:String>
+    <sys:String x:Key="PickerError">請輸入六位十六進位色碼，例如 #1C71D8。</sys:String>
     <sys:String x:Key="VolumeSizeLabel">分卷大小:</sys:String>
     <sys:String x:Key="MBUnit">MB</sys:String>
     <sys:String x:Key="ArchiveFormatLabel">生成格式:</sys:String>
@@ -88,7 +131,7 @@
     <sys:String x:Key="WarningMessage">警告：</sys:String>
     <sys:String x:Key="InfoMessage">提示：</sys:String>
     <sys:String x:Key="ProgressText">7z 處理：已進行...{0}%</sys:String>
-    <sys:String x:Key="SHA256ProgressText">SHA256 計算進度...{0}%</sys:String>
+    <sys:String x:Key="SHA256ProgressText">校驗值計算進度...{0}%</sys:String>
     <sys:String x:Key="ErrorMessage">出現錯誤：</sys:String>
     <sys:String x:Key="Err_ConfigSaveFailed">儲存設定失敗，詳情見日誌。</sys:String>
     <sys:String x:Key="ConfigSaved">已儲存設定</sys:String>
@@ -100,6 +143,7 @@
     <sys:String x:Key="Result_PartialWarning">壓縮已完成，但部分檔案被跳過，詳情見日誌。</sys:String>
     <sys:String x:Key="Result_ExtractPartialWarning">解壓已完成，但部分項目被跳過，詳情見日誌。</sys:String>
     <sys:String x:Key="Err_UnexpectedExitCode">7-Zip 回傳非 0 結束碼：{0}</sys:String>
+    <sys:String x:Key="Err_SevenZipTimeout">7-Zip 操作逾時</sys:String>
     <sys:String x:Key="Err_ProcessNotExited">7-Zip 程序在取消後未能結束</sys:String>
     <sys:String x:Key="Err_ProcessStillAlive">7-Zip 程序在強制終止後仍未結束（可能殘留在系統中）：PID {0}</sys:String>
     <sys:String x:Key="Err_OutputTruncated">（輸出未讀全，原因可能不準確）{0}</sys:String>
@@ -118,12 +162,15 @@
     <sys:String x:Key="Log_VolumeSplitDisabled">分卷大小設為 0，本次不分卷 —— 0 是「停用分卷」的合法取值，不是錯誤</sys:String>
     <sys:String x:Key="Log_DialogConfirmed">詢問框：使用者選擇「是」</sys:String>
     <sys:String x:Key="Log_DialogCancelled">詢問框：使用者選擇「否」</sys:String>
-    <sys:String x:Key="Log_SHA256Failed">產生 SHA256 失敗：{0}</sys:String>
+    <sys:String x:Key="Log_SHA256Failed">產生校驗檔失敗：{0}</sys:String>
     <sys:String x:Key="Log_ChecksumIncomplete">校驗清單不完整：{0} 個檔案中有 {1} 個無法讀取，清單只包含其餘的 {2} 項。缺少：{3}</sys:String>
     <sys:String x:Key="Log_ChecksumManifestCleared">本次沒有任何檔案能算出校驗值，未產生新的校驗清單；上一輪留存的同名校驗檔案已清除：{0}</sys:String>
     <sys:String x:Key="Log_ChecksumManifestStaleKept">本次沒有任何檔案能算出校驗值，且上一輪的校驗檔案未能確認已清除（可能仍存在），它可能與本次產物無關，請手動檢查：{0}</sys:String>
     <sys:String x:Key="Log_ChecksumChangedDuringRead">校驗清單中 {0} 個檔案在計算期間被修改，對應的摘要可能已與磁碟內容不一致：{1}</sys:String>
-    <sys:String x:Key="Log_ChecksumCancelledArchived">校驗值計算被取消；壓縮產物已完整保留，未產生校驗清單：{0}</sys:String>
+    <sys:String x:Key="Log_ChecksumCancelledArchived">校驗值計算已取消；壓縮產物已完整保留，未產生新校驗清單。若有同名檔案，未作處理：{0}</sys:String>
+    <sys:String x:Key="Log_ChecksumEnumerationFailed">校驗清單不完整：列舉壓縮產物失敗（{0}），僅找到 {1} 項：{2}</sys:String>
+    <sys:String x:Key="Log_ChecksumNoOutputs">找不到可校驗的壓縮產物，未產生新清單：{0}</sys:String>
+    <sys:String x:Key="Log_ChecksumSkippedVolumes">校驗清單不完整：已略過 {0} 個暫存或分卷編號不規範的檔案，原檔案未刪除：{1}</sys:String>
     <sys:String x:Key="Err_TaskProtectionUnavailable">無法建立任務崩潰保護，處理已停止。請查看問題日誌，並先解決未完成任務或資料目錄存取問題。</sys:String>
     <sys:String x:Key="Err_NoCompressInput">沒有可壓縮的輸入</sys:String>
     <sys:String x:Key="Err_UnknownOutputDir">無法確定輸出目錄</sys:String>
@@ -147,6 +194,16 @@
     <sys:String x:Key="Log_LanguageSwitchFailed">切換語言失敗（{0}）：{1}</sys:String>
     <sys:String x:Key="Log_AutoExtractEach">自動模式：逐個解壓 {0} 個壓縮檔</sys:String>
     <sys:String x:Key="Log_AutoMixed">自動模式：混合輸入，壓縮檔 {0} 個逐個解壓，其餘 {1} 個壓縮</sys:String>
+    <sys:String x:Key="Log_TaskStarted">任務開始：模式={0}，輸入數={1}，格式={2}</sys:String>
+    <sys:String x:Key="Log_TaskFinished">任務結束：狀態={0}，結束碼={1}，命令數={2}，跳過={3}</sys:String>
+    <sys:String x:Key="Log_CompressStageStarted">壓縮階段開始：格式={0}，輸入數={1}</sys:String>
+    <sys:String x:Key="Log_ExtractStageStarted">解壓階段開始：格式={0}</sys:String>
+    <sys:String x:Key="Log_SevenZipStarted">7-Zip 子程序已啟動</sys:String>
+    <sys:String x:Key="Log_SevenZipFinished">7-Zip 子程序已結束：結束碼={0}，已取消={1}，逾時={2}，輸出截斷={3}</sys:String>
+    <sys:String x:Key="Log_ComponentsChecked">7-Zip 元件校驗完成</sys:String>
+    <sys:String x:Key="Log_ThemeModeChanged">主題模式已套用：{0}</sys:String>
+    <sys:String x:Key="Log_ThemeColorChanged">主題色彩已套用：{0}</sys:String>
+    <sys:String x:Key="Log_LanguageChanged">語言已套用：{0}</sys:String>
     <sys:String x:Key="Log_InputRejected">{0} 個輸入路徑不存在或無法存取，已略過</sys:String>
     <sys:String x:Key="Log_SizeEstimateIncomplete">體積統計未能讀全：{0} 個輸入路徑讀取失敗，分卷判斷可能偏保守（壓縮本身不受影響）</sys:String>
     <sys:String x:Key="Log_ArchivesMissing">{0} 個封存檔不存在，已略過：{1}</sys:String>
@@ -168,7 +225,7 @@
     <sys:String x:Key="ProcessWaiting">準備中…</sys:String>
     <sys:String x:Key="ProcessStageCompress">壓縮中…</sys:String>
     <sys:String x:Key="ProcessStageExtract">解壓縮中…</sys:String>
-    <sys:String x:Key="ProcessStageSHA256">計算 SHA256 校驗中…</sys:String>
+    <sys:String x:Key="ProcessStageSHA256">正在計算校驗值…</sys:String>
     <sys:String x:Key="ProcessStageFinished">處理完成</sys:String>
     <sys:String x:Key="ProcessStageFailed">處理失敗</sys:String>
     <sys:String x:Key="Console_CompressStart">開始壓縮：{0}</sys:String>
@@ -182,11 +239,14 @@
     <sys:String x:Key="Console_TaskPartial">未完全成功：{0}</sys:String>
     <sys:String x:Key="Console_ProgressCompress">7z 已處理...{0}%</sys:String>
     <sys:String x:Key="Console_ProgressExtract">7z 已處理...{0}%</sys:String>
-    <sys:String x:Key="Console_ProgressSHA256">SHA256 已處理...{0}%</sys:String>
+    <sys:String x:Key="Console_ProgressSHA256">校驗值計算進度...{0}%</sys:String>
     <sys:String x:Key="PasswordPrompt">該壓縮檔已加密，請輸入密碼：</sys:String>
+    <sys:String x:Key="Err_HandoffUnknown">無法確認請求是否已排入佇列。請先檢查目前的執行個體和輸出，勿直接重複提交。</sys:String>
+    <sys:String x:Key="Err_HandoffUnavailable">另一執行個體未接收請求，本次未執行。請在該執行個體結束後重試。</sys:String>
     <sys:String x:Key="Err_InputNotFound">找不到指定的檔案或目錄：{0}</sys:String>
     <sys:String x:Key="Console_RegisterOk">右鍵選單註冊成功</sys:String>
-    <sys:String x:Key="Console_RegisterFailed">右鍵選單註冊失敗，請以系統管理員身分執行</sys:String>
+    <sys:String x:Key="Console_RegisterFailed">右鍵選單註冊失敗</sys:String>
+    <sys:String x:Key="Console_RegistrationTimeout">右鍵選單註冊操作逾時，最終狀態未知。</sys:String>
     <sys:String x:Key="Console_UnregisterOk">右鍵選單已取消註冊</sys:String>
     <sys:String x:Key="Console_UnregisterFailed">右鍵選單取消註冊失敗</sys:String>
     <sys:String x:Key="Console_ShellDllMissing">找不到 Auto7zShell.dll，無法註冊</sys:String>
@@ -199,4 +259,42 @@
     <sys:String x:Key="Warn_WatchdogMissing">找不到崩潰保護元件（看門狗），程式被強制結束時殘留的壓縮殘片不會自動清理，需要下次啟動本程式時才會清理。請確認程式目錄完整（應包含 Auto7zWatchdog.exe）。</sys:String>
     <sys:String x:Key="FolderTag_Extract">解壓縮檔</sys:String>
     <sys:String x:Key="Err_PortableRootNotEmpty">便攜目錄中還有其他檔案 {0}</sys:String>
+
+    <sys:String x:Key="Algorithm_md5">MD5</sys:String>
+    <sys:String x:Key="Algorithm_sha1">SHA-1</sys:String>
+    <sys:String x:Key="Algorithm_sha224">SHA-224</sys:String>
+    <sys:String x:Key="Algorithm_sha256">SHA-256</sys:String>
+    <sys:String x:Key="Algorithm_sha384">SHA-384</sys:String>
+    <sys:String x:Key="Algorithm_sha512">SHA-512</sys:String>
+    <sys:String x:Key="Algorithm_sha512_224">SHA-512/224</sys:String>
+    <sys:String x:Key="Algorithm_sha512_256">SHA-512/256</sys:String>
+    <sys:String x:Key="Algorithm_sha3_224">SHA3-224</sys:String>
+    <sys:String x:Key="Algorithm_sha3_256">SHA3-256</sys:String>
+    <sys:String x:Key="Algorithm_sha3_384">SHA3-384</sys:String>
+    <sys:String x:Key="Algorithm_sha3_512">SHA3-512</sys:String>
+    <sys:String x:Key="Algorithm_blake2s_256">BLAKE2s-256</sys:String>
+    <sys:String x:Key="Algorithm_blake2b_256">BLAKE2b-256</sys:String>
+    <sys:String x:Key="Algorithm_blake2b_512">BLAKE2b-512</sys:String>
+    <sys:String x:Key="Algorithm_blake3">BLAKE3</sys:String>
+    <sys:String x:Key="Algorithm_crc32">CRC-32</sys:String>
+    <sys:String x:Key="Algorithm_crc64">CRC-64</sys:String>
+    <sys:String x:Key="DetailWithPaths">{0}：{1}</sys:String>
+    <sys:String x:Key="Err_ComponentLink">元件路徑為連結，未使用或替換：{0}</sys:String>
+    <sys:String x:Key="Console_OptionSeparator" xml:space="preserve"> 與 </sys:String>
+    <sys:String x:Key="Console_Usage" xml:space="preserve">Auto7z 命令列用法:
+
+  Auto7z.exe [選項] [檔案或目錄...]
+
+選項:
+  -a            自動模式, 壓縮檔解壓、其餘檔案壓縮 (預設)
+  -z            壓縮模式
+  -uz           解壓模式
+  -r            註冊右鍵選單 (需要系統管理員權限)
+  -ur           取消註冊右鍵選單 (需要系統管理員權限)
+  -h            顯示本說明
+
+說明:
+  不帶選項直接給路徑時, 按自動模式處理。
+  命令列開關不區分大小寫（-H 與 -h 等價）。
+  命令列模式不彈介面, 進度輸出到主控台, 工作做完程式自動結束。</sys:String>
 </ResourceDictionary>

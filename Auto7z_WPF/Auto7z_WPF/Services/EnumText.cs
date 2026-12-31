@@ -49,7 +49,7 @@ namespace Auto7z_WPF.Services
 
         #endregion
         #region 资源查询与格式化
-        // 缓存未命中时再查应用资源，最后退回调用方给的兜底文本，界面不会出现空串或裸露的资源键。
+        // 缓存未命中时再查应用资源，最后原样返回调用方给的兜底文本，可能为空。
         public static string GetResourceText(string key, string fallback)
         {
             var cache = _textCache;
@@ -85,6 +85,13 @@ namespace Auto7z_WPF.Services
         public static string GetFormattedText(string key, string fallback, params object[] arg)
         {
             return GetErrorText(key, fallback, arg);
+        }
+
+        internal static string GetVersionedTitle()
+        {
+            string title = GetResourceText("AboutTitle", string.Empty);
+            Version version = typeof(EnumText).Assembly.GetName().Version;
+            return version == null ? title : GetFormattedText("AboutVersionFormat", title, title, version.ToString(3));
         }
 
         /// <summary>

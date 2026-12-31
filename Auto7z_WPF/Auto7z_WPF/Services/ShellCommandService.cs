@@ -15,8 +15,9 @@ namespace Auto7z_WPF.Services
     public static class ShellCommandService
     {
         #region 开关定义
-        /// <summary>共享内存参数的起始标记，只可能由外壳扩展产生，出现即代表本次是右键菜单调用。</summary>
+        /// <summary>共享内存候选参数的前缀；格式匹配且读出非 null 列表时才置 fromShell。</summary>
         private const char MapPrefix = '#';
+        private const long MaxMapBytes = 64L * 1024 * 1024;
 
         public const string SwitchAuto = "-a";
         public const string SwitchZip = "-z";
@@ -32,12 +33,12 @@ namespace Auto7z_WPF.Services
         /// 只跑崩溃残留恢复、然后退出。
         ///
         /// **这个开关是给看门狗用的，不是给人的。** 主程序被强杀后，看门狗
-        /// （<c>Auto7zWatchdog.exe</c>）拿它把自己再拉起来一次，走的就是这里：
-        /// 跑一遍 <c>TaskStateService.CleanupStaleTask</c>，清掉上次留下的残片，然后退出。
+        /// （<c>Auto7zWatchdog.exe</c>）用它尝试重新拉起原产品入口：
+        /// 跑一遍 <c>TaskStateService.CleanupStaleTask</c>，按恢复规则处理残留，然后退出。
         ///
         /// 为什么不让看门狗自己去删文件：那等于把「该删哪个目录、产物是否完整、
         /// 有没有所有权标记」这套判据复制第二份。两份判据迟早会分叉，
-        /// 而分叉的后果是删错用户的东西。看门狗只负责**发现横死**，
+        /// 而分叉的后果是删错用户的东西。看门狗只负责在确认目标退出且命中归属锁后请求恢复，
         /// 「怎么清」永远只有产品里那一份实现。
         ///
         /// 它必须是一个**不启动看门狗、不建锁、不起任何恢复链**的叶子。
@@ -47,12 +48,12 @@ namespace Auto7z_WPF.Services
         public const string SwitchRecover = "-recover";
 
         /// <summary>
-        /// 合法的开关白名单。判断方式是「命中白名单才生效」，而不是「像开关且不在已知列表里就算未知」。
+        /// 合法的开关白名单。解析时先逐项分发，再检查未分发的参数。
         ///
-        /// 这两种写法的差别在边界上：
-        ///   - 白名单：/A、--help、-abc 之类一律是未知开关，会被告知并拒绝；
-        ///   - 反选法：解析器必须"猜"什么不算开关，一旦猜错就静默按路径处理。
-        /// 命令行的契约是「参数写错必须让调用方知道」，所以按白名单来。
+        /// 未命中白名单时还要区分开关与路径：
+        ///   - /A、--help、-abc 之类形似开关且磁盘上查不到时，收集为未知开关；
+        ///   - 其余按路径处理，包括磁盘上存在的同名文件或目录。
+        /// 不把未知开关的形态判定当作合法开关的定义。
         /// </summary>
         private static readonly string[] _knownSwitches =
         {
@@ -63,8 +64,8 @@ namespace Auto7z_WPF.Services
         /// <summary>
         /// 参数是否命中白名单。大小写不敏感（README 承诺 <c>-A</c> 与 <c>-a</c> 等价）。
         ///
-        /// 白名单只有 _knownSwitches 这一处定义，解析循环与外部校验都从这里查：
-        /// 新增或删除开关只需要改那张表，不必再分别修改「长得像开关」的各种判断。
+        /// 本方法查询 _knownSwitches；解析循环还会逐项比对已知开关。
+        /// 新增或删除开关需同步更新白名单和分发分支。
         /// </summary>
         public static bool IsKnownSwitch(string arg)
         {
@@ -87,7 +88,7 @@ namespace Auto7z_WPF.Services
         /// 将来加一个模式开关（比如 -t 指定 tar），漏改一处就出现
         /// 「命令行能用、右键菜单不认」这种只在特定入口复现的怪问题。
         ///
-        /// 参数只有一个：是否带进度回调。命令行路径传 null（进度直接写控制台），
+        /// 两个入口在进度回调上的区别：命令行路径传 null（进度直接写控制台），
         /// 外壳菜单路径传真实的回调（进度要刷 ProcessWindow）。
         /// </summary>
         /// <param name="viewModel">要驱动任务的 ViewModel。</param>
@@ -135,8 +136,8 @@ namespace Auto7z_WPF.Services
         /// ## 输入域（按优先级）
         ///
         /// 1. **命令行开关**：`-a` / `-z` / `-uz`（大小写不敏感）
-        /// 2. **枚举名**：`Auto` / `Zip` / `UnZip`（大小写不敏感，须 `Enum.IsDefined` 校验）
-        /// 3. **小写单词**：`auto` / `zip` / `unzip`（第 2 步已覆盖，此处兜底异体写法）
+        /// 2. **枚举名**：`Auto` / `Zip` / `UnZip`（忽略大小写，TryParse 后用 GetName 回比）
+        /// 3. **小写单词**：`auto` / `zip` / `unzip`（同一分支，只认单个名称，不认数字或逗号组合）
         /// 4. **中文**：`自动`/`压缩`/`解压`（简体）与 `自動`/`壓縮`/`解壓`（繁体）
         /// 5. **其余**（含 null / 空白 / 无法识别）：一律 <see cref="OperationMode.Auto"/>
         ///
@@ -147,13 +148,13 @@ namespace Auto7z_WPF.Services
         /// <returns>对应的操作模式；无法识别时为 <see cref="OperationMode.Auto"/>。</returns>
         public static OperationMode ParseOperationMode(string mode)
         {
-            // 先归一化成一个「候选模式」，再在末尾单点返回。
+            // 先归一化成一个「候选模式」，再在末尾按是否识别返回。
             //
             // **为什么不每个分支各写一句 return**：
             // archcheck 的 A4 用它来验证「兜底方向唯一」—— 判据是
             // 「`return OperationMode.Zip` 在方法体内不超过 1 次」。
             // 逐个分支返回会让 Zip 出现多次，A4 就分不清哪个才是兜底。
-            // 归一化后只有末尾一处按候选值返回，A4 的语义才成立。
+            // 未识别时显式返回 Auto，已识别时统一返回候选值。
             OperationMode candidate = OperationMode.Auto;
             bool recognized = false;
 
@@ -178,10 +179,9 @@ namespace Auto7z_WPF.Services
                     recognized = true;
                 }
                 else if (Enum.TryParse(trimmed, ignoreCase: true, out OperationMode parsed)
-                         && Enum.IsDefined(typeof(OperationMode), parsed))
+                         && string.Equals(trimmed, Enum.GetName(typeof(OperationMode), parsed), StringComparison.OrdinalIgnoreCase))
                 {
-                    // 2/3. 枚举名与小写单词：`Enum.TryParse` 本身大小写不敏感，
-                    // `unzip` 也能落到 `UnZip`。IsDefined 挡住数字与未定义值。
+                    // 2/3. 只接受单个枚举名；TryParse 也能解析数字及逗号组合，不能仅检查结果值。
                     candidate = parsed;
                     recognized = true;
                 }
@@ -257,7 +257,7 @@ namespace Auto7z_WPF.Services
             out List<string> unknownSwitches, out List<string> conflictingSwitches,
             out bool recover)
         {
-            // 先清零全部输出参数，调用方按 null 与 false 判断「本次没有指定」。
+            // 先初始化输出：集合为空，模式为 null，各标志为 false。
             paths = new List<string>();
             mode = null;
             register = false;
@@ -315,8 +315,8 @@ namespace Auto7z_WPF.Services
 
         #endregion
         #region 开关白名单与冲突判定
-                // 白名单命中才生效。这里逐一比对，未命中的一律不进 paths ——
-                // 是否算「未知开关」由下面的 LooksLikeSwitch 决定，避免把普通相对路径当开关。
+                // 这里逐一分发已知开关；其余参数还可能按路径处理 ——
+                // 是否算「未知开关」还要看白名单、LooksLikeSwitch 和磁盘存在性。
                 //
                 // 三个模式开关互斥。早先的写法是「后来者覆盖先来者」，于是
                 //     Auto7z.exe -z -uz a.txt
@@ -362,7 +362,7 @@ namespace Auto7z_WPF.Services
                 // 它**不**与模式开关互斥：将来若有人写 `-recover -uz`，那是毫无意义的组合，
                 // 但把它报成"选项冲突"会让看门狗这条路径多一个可能出错的分支，
                 // 而看门狗传的参数是我们自己生成的、永远只有这一个开关。
-                // 这里按"多给的东西一律忽略"处理 —— 恢复路径只有一件事要做。
+                // 此处只置位，仍解析其余参数；启动层优先执行恢复并返回。
                 if (string.Equals(arg, SwitchRecover, StringComparison.OrdinalIgnoreCase))
                 {
                     recover = true;
@@ -371,15 +371,15 @@ namespace Auto7z_WPF.Services
 
                 // 走到这里说明上面的分发没有命中。
                 // 先用白名单判一次：命中说明「是已知开关但没有对应的分发分支」，
-                // 那是代码缺陷（新增开关时漏改解析），不该静默当路径、更不该报成未知开关
-                // —— 那两种处理都会把维护错误伪装成用户输入错误，排查极其困难。
+                // 那是代码缺陷（新增开关时漏改解析）；这里仍归入未知开关列表，
+                // 避免静默当路径处理，但调用方无法据此区分漏分发和输入错误。
                 if (IsKnownSwitch(arg))
                 {
                     unknownSwitches.Add(arg);
                     continue;
                 }
 
-                // 未命中白名单：形如开关的一律按未知处理，并全部收集起来一次报出。
+                // 未命中白名单：形如开关且磁盘上查不到的才按未知处理，并收集起来一次报出。
                 // 只报第一个的话，用户改掉一个还会再撞上下一个，反复试错。
                 // 磁盘上真有同名文件（名字恰好以 - 开头）时仍按路径处理，这是 README 的承诺。
                 if (LooksLikeSwitch(arg) && !ExistsOnDisk(arg))
@@ -389,6 +389,13 @@ namespace Auto7z_WPF.Services
                 }
 
                 paths.Add(arg);
+            }
+
+            // 登记与撤销不能互相覆盖。仅帮助时仍不执行任何动作；原有未知/模式冲突优先级不变。
+            if (register && unregister && !help)
+            {
+                conflictingSwitches.Add(SwitchRegister);
+                conflictingSwitches.Add(SwitchUnRegister);
             }
         }
 
@@ -421,11 +428,11 @@ namespace Auto7z_WPF.Services
 
         #region 共享内存路径映射
         /// <summary>
-        /// 解析共享内存参数（冒号是协议分隔符，不是中文标点），读出以 \0 分隔的 UTF-16 路径列表。
-        /// 三段缺一不可，格式或长度不对就返回 null，调用方据此当成普通参数丢弃。
-        /// </summary>
-        /// <summary>
-        /// 判断一个 `#` 开头的参数**格式上**是不是共享内存协议参数。
+        /// 检查 `#name:bytes:event` 的三段格式（分隔符是半角冒号）。
+        /// 映射名非空，字节数是 1 至 64 MiB 范围内的整数，事件名可为空。
+        /// 格式不符时仍走普通参数处理；格式符合时由 ReadPathMap 尝试读取
+        /// 以 NUL 分隔的 UTF-16 路径列表，读取返回 null 时不追加路径。
+        /// 本方法本身只判断参数是否符合协议格式。
         ///
         /// 只做格式校验（`#name:bytes:event` 三段、第二段是合法数字、长度在上界内），
         /// **不接触共享内存** —— 所以它和「映射此刻能不能打开」是两件事。
@@ -458,7 +465,6 @@ namespace Auto7z_WPF.Services
                 return false;
             }
 
-            const long MaxMapBytes = 64L * 1024 * 1024;
             if (totalBytes <= 0 || totalBytes > MaxMapBytes) return false;
 
             return true;
@@ -476,11 +482,10 @@ namespace Auto7z_WPF.Services
                 return null;
             string eventName = parts[2];
 
-            // 上界必须在这里挡住：totalBytes 来自不可信的参数文本，(int) 强转 unchecked，
-            // 超过 int.MaxValue 会翻成负数，紧接着 new byte[负数] 抛异常被外层 catch 吞成
-            // 「不是有效映射」，真实原因完全看不到；更糟的是合法的大值会直接申请数 GB 内存。
+            // 上界必须在这里挡住：totalBytes 来自不可信的参数文本，
+            // 超出 int 范围时 unchecked 强转可能截断为错误的长度，甚至变成负数；
+            // 即使在 int 范围内，过大的值也可能直接申请数 GB 内存。
             // 外壳扩展写进来的路径串最大也就几十 MB，64MB 足够覆盖 200 个长路径。
-            const long MaxMapBytes = 64L * 1024 * 1024;
             if (mapName.Length == 0 || totalBytes <= 0 || totalBytes > MaxMapBytes) return null;
 
             List<string> paths = new List<string>();
@@ -506,10 +511,10 @@ namespace Auto7z_WPF.Services
                                 end += 2;
                             }
 
-                            // 走到缓冲区末尾还没遇到 NUL：发送方写的字节数比实际内容短，
+                            // 走到缓冲区末尾还没遇到 NUL：无法确认最后一条路径完整，
                             // 剩下的这半条路径不可信。已经解出来的路径照常返回，但一条都没解出来时
-                            // 必须按「不是有效映射参数」处理 —— 否则空列表会让调用方以为
-                            // 这是一次合法的空选区，进而弹出主窗口而不是报错。
+                            // 返回 null，调用方不会因这个参数置 fromShell；
+                            // 这里不决定后续显示窗口还是报告错误。
                             if (end + 1 >= buffer.Length)
                             {
                                 truncated = true;

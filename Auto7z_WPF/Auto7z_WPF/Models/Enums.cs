@@ -29,13 +29,13 @@ namespace Auto7z_WPF.Models
     }
 
     /// <summary>
-    /// 结果行的三态：成功、成功但有警告、失败。
+    /// 结果行的三态：成功、警告、失败。警告也可提示跳过的输入，不代表整批成功。
     ///
     /// 只留「失败/成功」两态时，带警告的成功会被涂成红色 —— 那与语义相反：
     /// 归档确实产出了，只是少了几个条目，退出码给 1 已经足够表达「未完全成功」。
     ///
-    /// <see cref="Success"/> 必须是 0：越界值走 default 分支时落在这里，
-    /// 意味着「认不出的严重度按成功处理」，而不是把它误报成失败。
+    /// <see cref="Success"/> 必须保持为 0，作为枚举的默认值；主窗显示时，
+    /// 未识别的严重度也由着色逻辑的 default 分支按成功处理。
     /// </summary>
     public enum ResultSeverity
     {
@@ -56,7 +56,7 @@ namespace Auto7z_WPF.Models
     }
 
     /// <summary>
-    /// 本次任务做什么：决定产物目录名里那一段「压缩文件 / 解压文件」。
+    /// 本次任务做什么：决定产物目录名里的本地化中段词（如「压缩文件 / 解压文件」）。
     ///
     /// 与 <see cref="OperationMode"/> 的区别：那个是**用户选的模式**（自动/压缩/解压），
     /// 而自动模式会把同一批输入拆成两种任务分别执行。目录名表达的是**这一条任务**
@@ -64,10 +64,10 @@ namespace Auto7z_WPF.Models
     /// </summary>
     public enum ArchiveTaskKind
     {
-        /// <summary>压缩：目录名带「压缩文件」。</summary>
+        /// <summary>压缩：目录名使用压缩标签（简中为「压缩文件」）。</summary>
         Compress = 0,
 
-        /// <summary>解压：目录名带「解压文件」。</summary>
+        /// <summary>解压：目录名使用解压标签（简中为「解压文件」）。</summary>
         Extract = 1
     }
 
@@ -101,7 +101,7 @@ namespace Auto7z_WPF.Models
 
         public ArchiveTaskKind Kind => _kind;
 
-        /// <summary>压缩任务：<paramref name="sourceName"/> 取本批第一个输入项的名字（不含扩展名）。</summary>
+        /// <summary>压缩任务：<paramref name="sourceName"/> 取本批首项的文件基名或目录名。</summary>
         public static TaskFolderContext ForCompress(string sourceName)
         {
             return new TaskFolderContext(sourceName, ArchiveTaskKind.Compress);

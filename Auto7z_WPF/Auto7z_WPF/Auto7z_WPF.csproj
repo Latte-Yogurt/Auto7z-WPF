@@ -30,7 +30,7 @@
     <UpdateRequired>false</UpdateRequired>
     <MapFileExtensions>true</MapFileExtensions>
     <ApplicationRevision>0</ApplicationRevision>
-    <ApplicationVersion>2.5.8.%2a</ApplicationVersion>
+    <ApplicationVersion>2.6.0.%2a</ApplicationVersion>
     <UseApplicationTrust>false</UseApplicationTrust>
     <PublishWizardCompleted>true</PublishWizardCompleted>
     <BootstrapperEnabled>true</BootstrapperEnabled>
@@ -49,7 +49,7 @@
   <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
     <PlatformTarget>x64</PlatformTarget>
     <DebugType>pdbonly</DebugType>
-    <Optimize>false</Optimize>
+    <Optimize>true</Optimize>
     <OutputPath>bin\Release\</OutputPath>
     <DefineConstants>
     </DefineConstants>
@@ -86,6 +86,8 @@
     <Reference Include="WindowsBase" />
     <Reference Include="PresentationCore" />
     <Reference Include="PresentationFramework" />
+    <Reference Include="UIAutomationProvider" />
+    <Reference Include="UIAutomationTypes" />
     <Reference Include="System.Windows.Forms" />
   </ItemGroup>
   <ItemGroup>
@@ -99,14 +101,27 @@
     <Compile Include="Services\AppConfig.cs" />
     <Compile Include="Services\AppPaths.cs" />
     <Compile Include="Services\AppState.cs" />
+    <Compile Include="Services\ArchiveBatchPlan.cs" />
+    <Compile Include="Services\ArchiveVerifier.cs" />
+    <Compile Include="Services\ArchiveReceipt.cs" />
+    <Compile Include="Services\CommandOutput.cs" />
+    <Compile Include="Services\CommandResult.cs" />
+    <Compile Include="Services\SevenZipComponents.cs" />
     <Compile Include="Services\ArchiveFormatMap.cs" />
     <Compile Include="Services\ConfigService.cs" />
+    <Compile Include="Services\ConfigService.Values.cs">
+      <DependentUpon>ConfigService.cs</DependentUpon>
+    </Compile>
     <Compile Include="Services\JsonConfig.cs" />
     <Compile Include="Services\ConsoleTaskRunner.cs" />
     <Compile Include="Services\ConsoleAttach.cs" />
     <Compile Include="Services\LaunchContext.cs" />
+    <Compile Include="Services\StartupRoute.cs" />
     <Compile Include="Services\EnumText.cs" />
     <Compile Include="Services\FileSystemHelper.cs" />
+    <Compile Include="Services\FileSystemHelper.ProductNaming.cs">
+      <DependentUpon>FileSystemHelper.cs</DependentUpon>
+    </Compile>
     <Compile Include="Services\LanguageService.cs" />
     <Compile Include="Services\LogService.cs" />
     <Compile Include="Services\LostWakeupGuard.cs" />
@@ -114,6 +129,8 @@
     <Compile Include="Services\ExecutableLocator.cs" />
     <Compile Include="Services\WatchdogRunner.cs" />
     <Compile Include="Services\Hash\HashAlgorithms.cs" />
+    <Compile Include="Services\Hash\ChecksumWriter.cs" />
+    <Compile Include="Services\Hash\HashBatchResult.cs" />
     <Compile Include="Services\Hash\HashingService.cs" />
     <Compile Include="Services\Hash\Cores\IHashCore.cs" />
     <Compile Include="Services\Hash\Cores\FrameworkCore.cs" />
@@ -145,49 +162,108 @@
     <Compile Include="Services\SingleInstanceService.cs" />
     <Compile Include="Services\TaskStateService.cs" />
     <Compile Include="Services\TestHooks.cs" />
-    <Compile Include="ViewModel\Auto7zViewModel.cs" />
+    <Compile Include="Services\DataDirectoryMover.cs" />
+    <Compile Include="Services\MigrationGate.cs" />
+    <Compile Include="Services\MigrationDirectoryLock.cs" />
+    <Compile Include="Services\DebugAutoDriver.cs" />
+    <Compile Include="Services\MessageService.cs" />
+    <Compile Include="Services\PasswordPromptService.cs" />
+    <Compile Include="Services\RequestQueue.cs" />
+    <Compile Include="Services\WindowHelper.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="ViewModel\ObservableObject.cs" />
     <Compile Include="ViewModel\WindowChromeViewModel.cs" />
-    <Page Include="AboutWindow.xaml">
-      <SubType>Designer</SubType>
-      <Generator>MSBuild:Compile</Generator>
-    </Page>
-    <Page Include="MainWindow.xaml">
-      <Generator>MSBuild:Compile</Generator>
-      <SubType>Designer</SubType>
-    </Page>
-    <Page Include="PasswordWindow.xaml">
-      <Generator>MSBuild:Compile</Generator>
-      <SubType>Designer</SubType>
-    </Page>
-    <Page Include="ProcessWindow.xaml">
-      <Generator>MSBuild:Compile</Generator>
-      <SubType>Designer</SubType>
-    </Page>
-    <Page Include="MessageWindow.xaml">
-      <Generator>MSBuild:Compile</Generator>
-      <SubType>Designer</SubType>
-    </Page>
-    <Compile Include="AboutWindow.xaml.cs">
-      <DependentUpon>AboutWindow.xaml</DependentUpon>
+    <Compile Include="ViewModel\MainWindowViewModel.cs" />
+    <Compile Include="ViewModel\AboutWindowViewModel.cs" />
+    <Compile Include="ViewModel\MessageWindowViewModel.cs" />
+    <Compile Include="ViewModel\PasswordWindowViewModel.cs" />
+    <Compile Include="ViewModel\ProcessWindowViewModel.cs" />
+    <Compile Include="ViewModel\ThemeColorPickerViewModel.cs" />
+    <Compile Include="ViewModel\Auto7zViewModel.cs" />
+    <Compile Include="ViewModel\Auto7zViewModel.Configuration.cs">
+      <DependentUpon>Auto7zViewModel.cs</DependentUpon>
     </Compile>
-    <Compile Include="PasswordWindow.xaml.cs">
-      <DependentUpon>PasswordWindow.xaml</DependentUpon>
+    <Compile Include="ViewModel\Auto7zViewModel.Properties.cs">
+      <DependentUpon>Auto7zViewModel.cs</DependentUpon>
     </Compile>
-    <Compile Include="ProcessWindow.xaml.cs">
-      <DependentUpon>ProcessWindow.xaml</DependentUpon>
+    <Compile Include="ViewModel\Auto7zViewModel.Results.cs">
+      <DependentUpon>Auto7zViewModel.cs</DependentUpon>
     </Compile>
-    <Compile Include="MessageWindow.xaml.cs">
-      <DependentUpon>MessageWindow.xaml</DependentUpon>
+    <Compile Include="ViewModel\Auto7zViewModel.Progress.cs">
+      <DependentUpon>Auto7zViewModel.cs</DependentUpon>
     </Compile>
-    <Compile Include="Services\WindowHelper.cs" />
+    <Compile Include="ViewModel\Auto7zViewModel.Tasks.cs">
+      <DependentUpon>Auto7zViewModel.cs</DependentUpon>
+    </Compile>
+    <Compile Include="ViewModel\Auto7zViewModel.Compression.cs">
+      <DependentUpon>Auto7zViewModel.cs</DependentUpon>
+    </Compile>
+    <Compile Include="ViewModel\Auto7zViewModel.ArchiveOutputs.cs">
+      <DependentUpon>Auto7zViewModel.cs</DependentUpon>
+    </Compile>
+    <Compile Include="ViewModel\Auto7zViewModel.Extraction.cs">
+      <DependentUpon>Auto7zViewModel.cs</DependentUpon>
+    </Compile>
+    <Compile Include="ViewModel\Auto7zViewModel.Feedback.cs">
+      <DependentUpon>Auto7zViewModel.cs</DependentUpon>
+    </Compile>
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="App.xaml.cs">
       <DependentUpon>App.xaml</DependentUpon>
-      <SubType>Code</SubType>
     </Compile>
-    <Compile Include="MainWindow.xaml.cs">
+    <Compile Include="Views\CaptionButton.cs" />
+    <Compile Include="Views\TabFocus.cs" />
+    <Compile Include="Views\ModeFocus.cs" />
+    <Compile Include="Views\AboutLink.cs" />
+    <Compile Include="Views\SettingsPanel.cs" />
+    <Compile Include="Views\Theming\Appearance.cs" />
+    <Compile Include="Views\Theming\WindowTheme.cs" />
+    <Page Include="Views\MainWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Compile Include="Views\MainWindow.xaml.cs">
       <DependentUpon>MainWindow.xaml</DependentUpon>
-      <SubType>Code</SubType>
+    </Compile>
+    <Compile Include="Views\MainWindow.Appearance.cs">
+      <DependentUpon>MainWindow.xaml</DependentUpon>
+    </Compile>
+    <Page Include="Views\AboutWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Compile Include="Views\AboutWindow.xaml.cs">
+      <DependentUpon>AboutWindow.xaml</DependentUpon>
+    </Compile>
+    <Page Include="Views\MessageWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Compile Include="Views\MessageWindow.xaml.cs">
+      <DependentUpon>MessageWindow.xaml</DependentUpon>
+    </Compile>
+    <Page Include="Views\PasswordWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Compile Include="Views\PasswordWindow.xaml.cs">
+      <DependentUpon>PasswordWindow.xaml</DependentUpon>
+    </Compile>
+    <Page Include="Views\ProcessWindow.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Compile Include="Views\ProcessWindow.xaml.cs">
+      <DependentUpon>ProcessWindow.xaml</DependentUpon>
+    </Compile>
+    <Page Include="Views\ThemeColorPicker.xaml">
+      <Generator>MSBuild:Compile</Generator>
+      <SubType>Designer</SubType>
+    </Page>
+    <Compile Include="Views\ThemeColorPicker.xaml.cs">
+      <DependentUpon>ThemeColorPicker.xaml</DependentUpon>
     </Compile>
     <Page Include="Resources\WindowDirectory\UIResource.xaml">
       <SubType>Designer</SubType>
@@ -204,11 +280,6 @@
     </Resource>
   </ItemGroup>
   <ItemGroup>
-    <Compile Include="Services\DataDirectoryMover.cs" />
-    <Compile Include="Services\MigrationGate.cs" />
-    <Compile Include="Services\MigrationDirectoryLock.cs" />
-    <Compile Include="Services\DebugAutoDriver.cs" />
-    <Compile Include="Services\MessageService.cs" />
     <Compile Include="Properties\AssemblyInfo.cs">
       <SubType>Code</SubType>
     </Compile>
@@ -234,27 +305,15 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="App.config" />
-  </ItemGroup>
-  <ItemGroup>
     <Resource Include="Resources\Images\Escoffier256.png" />
-  </ItemGroup>
-  <ItemGroup>
     <Resource Include="Resources\Images\Chiori256.png" />
     <Resource Include="Resources\Images\Layla256.png" />
     <Resource Include="Resources\Images\Shenhe256.png" />
     <Resource Include="Resources\Images\Yoimiya256-1.png" />
-  </ItemGroup>
-  <ItemGroup>
     <Resource Include="Resources\Modules\7z.dll" />
-  </ItemGroup>
-  <ItemGroup>
     <Resource Include="Resources\Images\Shenhe256-1.png" />
     <Resource Include="Resources\Images\Yoimiya256.png" />
-  </ItemGroup>
-  <ItemGroup>
     <Resource Include="Resources\Modules\7z.exe" />
-  </ItemGroup>
-  <ItemGroup>
     <Resource Include="Resources\Images\Columbina256.png" />
     <Resource Include="Resources\Images\Yoimiya256-2.png" />
   </ItemGroup>

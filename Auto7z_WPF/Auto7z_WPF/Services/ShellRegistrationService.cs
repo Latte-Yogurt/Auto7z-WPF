@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -8,7 +9,7 @@ using System.Windows;
 namespace Auto7z_WPF.Services
 {
     /// <summary>
-    /// 右键菜单的注册与注销入口，实际注册动作由 Auto7zShell.dll 里的 DllRegisterServer 完成。
+    /// 右键菜单的注册与注销入口，由 Auto7zShell.dll 在同一次授权中核验入口和登记归属。
     /// </summary>
     public static class ShellRegistrationService
     {
@@ -19,18 +20,21 @@ namespace Auto7z_WPF.Services
         private const string ShellClsid = "{6C3F8A21-4B7D-4E5A-9A2C-3D710E5B8841}";
         private const string ShellHandlerName = "Auto7z";
 
-        private const string SetMainExePathName = "DllSetMainExePath";
-        private const string RemoveMainExePathName = "DllRemoveMainExePath";
-        private const string RegisterServerName = "DllRegisterServer";
-        private const string UnregisterServerName = "DllUnregisterServer";
+        private const string InstallName = "DllInstall";
+        // -ur 是用户明确要求撤销产品登记，不要求来自同一目录。绝不用于便携模式切换/启动。
+        private const string ProductRemoval = "Auto7z.UnregisterProduct";
 
         private const string RegSvr32Name = "regsvr32.exe";
+        private const int RegistrationTimeoutMs = 60000;
+        private const int SHCNE_ASSOCCHANGED = 0x08000000;
+        private const uint SHCNF_IDLIST = 0x0000;
 
         private const string SetLanguageName = "DllSetLanguage";
 
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-        private delegate int RegisterDelegate();
+        private delegate int InstallDelegate([MarshalAs(UnmanagedType.Bool)] bool install,
+            [MarshalAs(UnmanagedType.LPWStr)] string command);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int SetPathDelegate([MarshalAs(UnmanagedType.LPWStr)] string path);
@@ -66,45 +70,36 @@ namespace Auto7z_WPF.Services
                 return false;
             }
 
-            if (IsAdministrator())
-            {
-                bool ok = RegisterNow(dllPath);
-                if (ok) NotifyShellChanged();
-                return ok;
-            }
-
-            // 未提权时在本进程内调用只是白跑一趟：DllRegisterServer 里写 HKLM 的每一步都会被拒，
-            // 但它照样返回 S_OK，看起来像注册成功。所以必须换成提权进程执行。
-            bool registered = RunElevated(dllPath, true);
-            if (registered) NotifyShellChanged();
-            return registered;
+            return ChangeRegistration(dllPath, true, false);
         }
 
-        /// <summary>撤销右键菜单；dll 缺失时按 HKLM 的实际残留如实判定，不谎报成功。</summary>
-        /// <returns>注销是否成功。</returns>
-        public static bool UnregisterWithElevation()
+        /// <summary>切换便携模式只撤自己的登记；不使用产品级卸载。</summary>
+        public static bool UnregisterWithElevation() => Unregister(false);
+
+        /// <summary>只供显式 -ur 使用；仍由 DLL 检查产品键、值和挂载点。</summary>
+        internal static bool UnregisterProductWithElevation() => Unregister(true);
+
+        private static bool Unregister(bool product)
         {
             string dllPath = GetShellDllPath();
-            if (dllPath == null)
-            {
-                // 没有 dll 就无法调 DllUnregisterServer 逐项清理注册表。
-                // 但不能因此谎报成功：dll 缺失只说明这次没法清理，不代表注册表里没有旧记录。
-                // 用户删了 dll、或从不含 dll 的构建里执行 -ur 时，注册项会继续指向一个
-                // 不存在的文件，资源管理器每次加载右键菜单都要尝试加载它并失败。
-                // 所以按 HKLM 的实际残留如实上报。
-                return !HasRegistryResidue();
-            }
+            // 缺 DLL 不能执行注销；只有确认没有任何残留时才能报告成功。
+            return dllPath == null ? !HasRegistryResidue() : ChangeRegistration(dllPath, false, product);
+        }
 
+        private static bool ChangeRegistration(string dllPath, bool install, bool product)
+        {
+            string command = product ? ProductRemoval : GetMainExePath(dllPath);
+            if (command == null) return false;
+            bool ok;
             if (IsAdministrator())
             {
-                bool ok = UnregisterNow(dllPath);
-                NotifyShellChanged();
-                return ok;
+                int hr = Invoke(dllPath, InstallName, command, install);
+                if (!install && hr == 1) return true; // S_FALSE：已无登记
+                ok = hr == 0;
             }
-
-            bool unregistered = RunElevated(dllPath, false);
-            NotifyShellChanged();
-            return unregistered;
+            else ok = RunElevated(dllPath, install, command);
+            if (ok) NotifyShellChanged();
+            return ok;
         }
 
         /// <summary>
@@ -119,31 +114,33 @@ namespace Auto7z_WPF.Services
         {
             if (!AppPaths.IsPortable) return;
 
-            string dllPath = GetShellDllPath();
-            if (dllPath == null) return;
-
-            // 进程内注销只在已提权时才有意义（写 HKLM 需要管理员）；没提权就跳过，
-            // 便携程序不该为了清一次陈旧注册而弹 UAC。
-            if (!IsAdministrator()) return;
-
+            if (!IsAdministrator()) return; // 不弹 UAC
             try
             {
-                if (!UnregisterNow(dllPath))
-                {
-                    new LogService().WriteLog(
-                        "便携模式启动时自动注销右键菜单失败：注册表里可能仍留有指向本程序目录的旧登记项",
-                        LogService.ErrorLevel.Warning);
-                }
-                NotifyShellChanged();
+                string dllPath = GetShellDllPath();
+                if (dllPath == null) return;
+                string exe = GetMainExePath(dllPath);
+                // 不回退到旧 DLL 的全局注销，也不在检查后另调一次删路径接口。
+                int hr = exe == null ? -1 : Invoke(dllPath, InstallName, exe, false);
+                if (hr == 0) NotifyShellChanged();
+                else if (hr != 1) LogCleanupSkipped(); // S_FALSE：无须清理
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                // 清理失败不影响便携模式本身：程序照常可用，只是注册表可能留有一条旧记录。
-                // 但必须留痕 —— 早先这里静默吞掉，注册表残留没人知道。
-                new LogService().WriteLog(
-                    "便携模式启动时自动注销右键菜单异常：" + ex.Message
-                    + "；注册表里可能仍留有旧登记项",
+                LogCleanupSkipped();
+            }
+        }
+
+        private static void LogCleanupSkipped()
+        {
+            try
+            {
+                new LogService().WriteLog("未能确认本副本的完整右键菜单登记或安全撤销，已跳过自动清理。",
                     LogService.ErrorLevel.Warning);
+            }
+            catch (Exception)
+            {
+                /* 日志故障也不能阻断启动；不记录路径、注册表数据或异常正文。 */
             }
         }
 
@@ -151,45 +148,38 @@ namespace Auto7z_WPF.Services
 
         #region 提权执行
 
-        private static bool RunElevated(string dllPath, bool register)
+        private static bool RunElevated(string dllPath, bool install, string command)
         {
             try
             {
                 string system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+                if (string.IsNullOrEmpty(system)) return false;
                 string tool = Path.Combine(system, RegSvr32Name);
                 if (!File.Exists(tool)) return false;
 
-                // 不加 /s：静默模式下 regsvr32 只弹一个不落痕迹的结果框、且不回传
-                // DllUnregisterServer 的真实返回值 —— 实测即使一项注册表都没删掉，进程仍以 0 退出。
-                // 于是「注销失败」被当成「已注销」，而注册表实际上原封不动。
-                // 去掉 /s 后 ExitCode 才反映真实结果（失败时非 0），成功与否由调用方据此判断。
-                string options = register ? string.Empty : "/u ";
-                ProcessStartInfo startInfo = new ProcessStartInfo(tool, options + "\"" + dllPath + "\"")
+                // /n 只执行 DllInstall；旧组件没有此导出时明确失败，不得先运行无参注册/注销。
+                // 参数为已验证的绝对文件路径或固定卸载标识，不经 cmd、环境变量或可写中间文件。
+                string options = (install ? "/n " : "/n /u ") + "/i:\"" + command + "\" ";
+                var startInfo = new ProcessStartInfo(tool, options + "\"" + dllPath + "\"")
                 {
                     UseShellExecute = true,
                     Verb = "runas"
                 };
-
                 using (Process process = Process.Start(startInfo))
                 {
                     if (process == null) return false;
-                    // 超时不等于失败：用户可能正在 UAC 提示上停留，regsvr32 还没拿到结果。
-                    // 但必须先把进程收掉再返回，否则下面读 ExitCode 会抛异常，
-                    // 而那个异常会被外层 catch 吞成「注册失败」，真实原因反而看不到。
-                    if (!process.WaitForExit(60000))
+                    if (!process.WaitForExit(RegistrationTimeoutMs))
                     {
-                        try { process.Kill(); } catch { /* 有意忽略：进程可能恰好在超时这一刻自己退出 */ }
+                        WriteRegistrationTimeout();
                         return false;
                     }
-
                     return process.ExitCode == 0;
                 }
             }
             catch (Exception)
             {
-                // 用户在 UAC 提示上点了取消会抛 Win32Exception，这里按注册失败上报即可。
                 return false;
-            }
+            } // 包括用户拒绝 UAC
         }
 
         /// <summary>把界面语言写进注册表，右键菜单据此显示对应语言的文字。</summary>
@@ -199,17 +189,13 @@ namespace Auto7z_WPF.Services
             if (string.IsNullOrWhiteSpace(language)) return;
 
             // 便携模式下连这一步也要挡掉：写 HKCU 虽不需要提权，但那是「在系统里留痕」，
-            // 与便携模式的承诺相违背；而且此时右键菜单并未注册，写了也没人读。
+            // 与便携模式的承诺相违背；禁止新写入不代表此前的登记已被撤净。
             if (IsBlockedByPortableMode) return;
 
             string dllPath = GetShellDllPath();
             if (dllPath == null) return;
 
             // **返回值必须检查。**（D2-101 / D2-211）
-            //
-            // 这是本类 6 个 `Invoke` 调用点里最后一个没被检查的 —— 其余 5 处
-            // （RegisterNow 的预注销与注册、WriteMainExePath、UnregisterNow 的
-            // 注销与清理主程序路径）上一轮都补上了返回值检查，只有这里漏了。
             //
             // `Invoke` 在 `LoadLibrary` 失败、`GetProcAddress` 失败、委托调用抛异常
             // 三种情形下都返回 -1。漏检的后果是：界面语言**已经切换**
@@ -227,134 +213,13 @@ namespace Auto7z_WPF.Services
 
         #endregion
 
-        #region 注册动作分解
-
-        private static bool RegisterNow(string dllPath)
-        {
-            // 先注销一遍：旧版本可能残留着指向别处路径的 CLSID 与 Approved 项，
-            // 直接覆盖只会让没人引用的旧键一直留着。
-            // 预注销失败不阻断注册，但必须留痕 —— 否则残留的旧键没人知道。
-            if (Invoke(dllPath, UnregisterServerName) != 0)
-            {
-                new LogService().WriteLog(
-                    "注册前预注销未成功，旧 CLSID/Approved 项可能残留；继续注册",
-                    LogService.ErrorLevel.Warning);
-            }
-            // 返回值必须检查：DllRegisterServer 逐项写注册表，任何一项被拒都返回失败但不抛异常，
-            // 漏检就会把「一条都没写进去」当成注册成功。
-            if (Invoke(dllPath, RegisterServerName) != 0) return false;
-
-            if (!WriteMainExePath(dllPath))
-            {
-                // 主程序路径写不进去时外壳扩展只能退回「dll 同目录」猜测；
-                // 注册仍算成功（菜单可用），但程序被改名/挪位后菜单可能启动失败。
-                new LogService().WriteLog(
-                    "右键菜单已注册，但主程序路径登记失败（DllSetMainExePath 返回非 0）；"
-                    + "外壳扩展将退回按 dll 同目录查找主程序",
-                    LogService.ErrorLevel.Warning);
-            }
-            return true;
-        }
-
-        private static bool WriteMainExePath(string dllPath)
-        {
-            string exePath = GetMainExePath();
-            if (exePath == null) return true;
-            return Invoke(dllPath, SetMainExePathName, exePath) == 0;
-        }
-
-        private static bool UnregisterNow(string dllPath)
-        {
-            // 注销必须检查 DllUnregisterServer 的返回值：它逐项删除注册表，任何一项删不掉
-            // 都会返回失败（SELFREG_E_CLASS），漏检就会把「没注销干净」当成注销成功。
-            if (Invoke(dllPath, UnregisterServerName) != 0) return false;
-            if (Invoke(dllPath, RemoveMainExePathName) != 0)
-            {
-                new LogService().WriteLog(
-                    "右键菜单已注销，但清理主程序路径登记失败（DllRemoveMainExePath 返回非 0）；"
-                    + "注册表里可能仍留有 MainExePath",
-                    LogService.ErrorLevel.Warning);
-            }
-            return true;
-        }
-        #endregion
-
         #region 控制台输出
-        /// <summary>向控制台打印命令行用法，语言取自配置文件。</summary>
+        /// <summary>向控制台打印命令行用法，语言依次尝试主配置、备份和系统语言。</summary>
         public static void WriteUsage()
         {
-            Console.WriteLine(BuildUsage(ResolveConsoleLanguage()));
-        }
-
-        private static string BuildUsage(string language)
-        {
-            // 控制台模式不使用 Application 对象，EnumText 的缓存和资源查找都靠不住，
-            // 所以三套用法文案直接内联在代码里。
-            if (string.Equals(language, "zh-CN", StringComparison.OrdinalIgnoreCase))
-            {
-                return string.Join(Environment.NewLine, new[]
-                {
-                    "Auto7z 命令行用法:",
-                    "",
-                    "  Auto7z.exe [选项] [文件或目录...]",
-                    "",
-                    "选项:",
-                    "  -a            自动模式, 压缩包解压、其余文件压缩 (默认)",
-                    "  -z            压缩模式",
-                    "  -uz           解压模式",
-                    "  -r            注册右键菜单 (需要管理员权限)",
-                    "  -ur           注销右键菜单 (需要管理员权限)",
-                    "  -h            显示本说明",
-                    "",
-                    "说明:",
-                    "  不带选项直接给路径时, 按自动模式处理。",
-                    "  命令行开关不区分大小写（-H 与 -h 等价）。",
-                    "  命令行模式不弹界面, 进度输出到控制台, 任务做完进程自动退出。"
-                });
-            }
-
-            if (string.Equals(language, "zh-TW", StringComparison.OrdinalIgnoreCase))
-            {
-                return string.Join(Environment.NewLine, new[]
-                {
-                    "Auto7z 命令列用法:",
-                    "",
-                    "  Auto7z.exe [選項] [檔案或目錄...]",
-                    "",
-                    "選項:",
-                    "  -a            自動模式, 壓縮檔解壓、其餘檔案壓縮 (預設)",
-                    "  -z            壓縮模式",
-                    "  -uz           解壓模式",
-                    "  -r            註冊右鍵選單 (需要系統管理員權限)",
-                    "  -ur           取消註冊右鍵選單 (需要系統管理員權限)",
-                    "  -h            顯示本說明",
-                    "",
-                    "說明:",
-                    "  不帶選項直接給路徑時, 按自動模式處理。",
-                    "  命令列開關不區分大小寫（-H 與 -h 等價）。",
-                    "  命令列模式不彈介面, 進度輸出到主控台, 工作做完程式自動結束。"
-                });
-            }
-
-            return string.Join(Environment.NewLine, new[]
-            {
-                "Auto7z command line usage:",
-                "",
-                "  Auto7z.exe [options] [files or folders...]",
-                "",
-                "Options:",
-                "  -a            automatic mode: unpack archives, compress the rest (default)",
-                "  -z            compress",
-                "  -uz           unpack",
-                "  -r            register the Explorer context menu (needs administrator)",
-                "  -ur           unregister the Explorer context menu (needs administrator)",
-                "  -h            show this help",
-                "",
-                "Notes:",
-                "  With no option, the given paths are handled in automatic mode.",
-                "  Switches are case-insensitive (-H is the same as -h).",
-                "  Command line mode opens no window: progress goes to the console and the process exits when the task is done."
-            });
+            // 与注册结果共用不依赖窗口的词典加载路径。XML 的换行统一还原为平台换行。
+            string usage = GetConsoleText("Console_Usage", "Auto7z.exe [-a|-z|-uz|-r|-ur|-h] [path...]");
+            Console.WriteLine(usage.Replace("\r\n", "\n").Replace("\n", Environment.NewLine));
         }
 
         #endregion
@@ -370,7 +235,7 @@ namespace Auto7z_WPF.Services
             if (registering)
             {
                 key = success ? "Console_RegisterOk" : "Console_RegisterFailed";
-                fallback = success ? "右键菜单注册成功" : "右键菜单注册失败，请以管理员身份运行";
+                fallback = success ? "右键菜单注册成功" : "右键菜单注册失败";
             }
             else
             {
@@ -379,6 +244,13 @@ namespace Auto7z_WPF.Services
             }
 
             Console.WriteLine(GetConsoleText(key, fallback));
+        }
+
+        private static void WriteRegistrationTimeout()
+        {
+            string message = GetConsoleText("Console_RegistrationTimeout", "等待右键菜单登记操作超时，最终状态未知。");
+            new LogService().WriteLog(message, LogService.ErrorLevel.Error);
+            Console.WriteLine(message);
         }
 
         /// <summary>缺少 Auto7zShell.dll 时的统一提示。</summary>
@@ -395,23 +267,20 @@ namespace Auto7z_WPF.Services
                 "便携模式下不注册右键菜单：拷走即可使用，程序不在系统里留痕"));
         }
 
-        private static string GetConsoleText(string key, string fallback)
+        internal static string GetConsoleText(string key, string fallback)
         {
             // 没有 Application 就没有资源合并，这里按语言代码直接加载对应的 ResourceDictionary。
             string language = ResolveConsoleLanguage();
             try
             {
-                var dictionary = new ResourceDictionary
-                {
-                    Source = new Uri($"Resources/Languages/{language}.xaml", UriKind.Relative)
-                };
+                var dictionary = new LanguageService().LoadLanguageDictionary(language);
 
                 var text = dictionary[key] as string;
                 if (!string.IsNullOrEmpty(text)) return text;
             }
             catch
             {
-                // 词典取不到时用中文兜底，控制台输出不该因为本地化失败而消失
+                // 词典取不到时使用调用方提供的备用文本，避免控制台输出缺失。
             }
 
             return fallback;
@@ -434,7 +303,7 @@ namespace Auto7z_WPF.Services
         /// <summary>
         /// 从指定的配置文件里读出 <c>Language</c> 键；文件不存在、读不出或格式不对时返回 null。
         ///
-        /// 控制台模式下没有 Application 对象，不能走 ConfigService 那套（它会触发日志与语言服务），
+        /// 控制台用法也可能由 WPF 启动入口输出；这里不依赖 Application 的合并词典，
         /// 这里只把文件读出来取一个键。
         /// </summary>
         /// <param name="path">配置文件路径（主配置或 .bak 备份）。</param>
@@ -445,7 +314,8 @@ namespace Auto7z_WPF.Services
             {
                 if (!File.Exists(path)) return null;
 
-                var values = JsonConfig.Parse(File.ReadAllText(path, new System.Text.UTF8Encoding(false)));
+                Dictionary<string, string> values;
+                using (var input = File.OpenRead(path)) values = JsonConfig.Parse(JsonConfig.ReadText(input));
                 return values != null && values.TryGetValue("Language", out string raw) ? LanguageService.Normalize(raw) : null;
             }
             catch
@@ -507,7 +377,22 @@ namespace Auto7z_WPF.Services
                 }
             }
 
-            return false;
+            // Approved 是共享键，只检查本扩展的值名，不依赖值类型或内容。
+            try
+            {
+                using (var root = Microsoft.Win32.RegistryKey.OpenBaseKey(
+                    Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry64))
+                using (var approved = root.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved"))
+                {
+                    return approved != null && Array.Exists(approved.GetValueNames(),
+                        n => string.Equals(n, ShellClsid, StringComparison.OrdinalIgnoreCase));
+                }
+            }
+            catch
+            {
+                return true;
+            }
         }
 
         private static string GetShellDllPath()
@@ -519,16 +404,33 @@ namespace Auto7z_WPF.Services
             return File.Exists(path) ? path : null;
         }
 
-        private static string GetMainExePath()
+        private static string GetMainExePath(string dllPath)
         {
-            string path = typeof(ShellRegistrationService).Assembly.Location;
-            return string.IsNullOrEmpty(path) ? null : path;
+            try
+            {
+                var assembly = typeof(ShellRegistrationService).Assembly;
+                if (assembly != System.Reflection.Assembly.GetEntryAssembly()) return null;
+                string name = assembly.GetName().Name;
+                if (name != "Auto7z" && name != "Auto7zGUI") return null;
+                string path = assembly.Location;
+                if (string.IsNullOrEmpty(path) || path.IndexOf('"') >= 0 || !Path.IsPathRooted(path)
+                    || Path.GetFullPath(path) != path || !path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                    || Path.Combine(Path.GetDirectoryName(path), ShellDllName) != dllPath
+                    || !File.Exists(path) || !File.Exists(dllPath)
+                    || ((File.GetAttributes(path) | File.GetAttributes(dllPath)) & FileAttributes.ReparsePoint) != 0)
+                    return null;
+                return path; // 允许改名；DLL 在有权限的执行端再次检查文件身份、路径和产品信息。
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
 
-        private static int Invoke(string dllPath, string functionName, string argument = null)
+        private static int Invoke(string dllPath, string functionName, string argument, bool install = false)
         {
             // 不以 P/Invoke 静态声明这些导出函数，而在这里运行时取地址：
-            // Auto7zShell.dll 只在注册注销时用得上，不该变成加载期的硬依赖。
+            // 注册、注销和设置菜单语言时按需加载 Auto7zShell.dll，避免加载期硬依赖。
             IntPtr module = LoadLibrary(dllPath);
             if (module == IntPtr.Zero) return -1;
 
@@ -537,11 +439,11 @@ namespace Auto7z_WPF.Services
                 IntPtr function = GetProcAddress(module, functionName);
                 if (function == IntPtr.Zero) return -1;
 
-                if (argument == null)
+                if (functionName == InstallName)
                 {
-                    var entry = (RegisterDelegate)Marshal.GetDelegateForFunctionPointer(
-                        function, typeof(RegisterDelegate));
-                    return entry();
+                    var entry = (InstallDelegate)Marshal.GetDelegateForFunctionPointer(
+                        function, typeof(InstallDelegate));
+                    return entry(install, argument);
                 }
 
                 var entryWithArg = (SetPathDelegate)Marshal.GetDelegateForFunctionPointer(
@@ -564,7 +466,7 @@ namespace Auto7z_WPF.Services
             {
                 // 只写注册表不会让已经开着的资源管理器重新枚举处理程序，
                 // 不广播的话用户得重启 explorer.exe 才能看见菜单。
-                SHChangeNotify(0x08000000, 0x0000, null, IntPtr.Zero);
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null, IntPtr.Zero);
             }
             catch (Exception)
             {

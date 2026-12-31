@@ -4,11 +4,21 @@ using System.IO;
 using System.IO.Pipes;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Auto7z_WPF.Services
 {
+    internal enum HandoffResult
+    {
+        Unknown,     // 正文可能已发送，不能重放，也不能据此接管
+        NotSent,     // 尚未尝试写入请求
+        Rejected,    // 明确未入队
+        Accepted,    // 只确认入队，不确认执行完成
+        LocalOwner   // 未提交且已重新取得互斥量
+    }
+
     /// <summary>
-    /// 单实例控制：第一个进程占住互斥量与命名管道，后来的进程把路径转交给它。
+    /// 单实例控制：持有互斥量的进程可启动管道监听；后来的进程尝试转交路径。
     /// </summary>
     public class SingleInstanceService
     {
@@ -21,11 +31,11 @@ namespace Auto7z_WPF.Services
 
         private const char PathSeparator = '\n';
 
-        // 接收确认协议（P2-03）。两段固定短串：接收方按字节回写，发送方只认 AckOk。
+        // 提交时 AckOk 只确认入队，AckFail 明确拒绝，其余应答未知；查票只认 AckOk。
         private const string AckOk = "AUTO7Z_ACK_OK";
         private const string AckFail = "AUTO7Z_ACK_FAIL";
 
-        /// <summary>等 ACK 的上限（毫秒）。接收方要解析共享内存并排队，正常是毫秒级。</summary>
+        /// <summary>客户端连接、单次写入、等待请求号或 ACK 各自的限时（毫秒）。</summary>
         private const int AckTimeoutMs = 5000;
 
         /// <summary>
@@ -36,13 +46,22 @@ namespace Auto7z_WPF.Services
         /// </summary>
         private const int MaxPayloadBytes = 8 * 1024 * 1024;
 
+        // V1 只有正长度；负值探测不含路径，旧端只会回 FAIL 或断开。
+        // V2 由接收端发放每连接一次性的请求号。只认本连接新号提交，旧号只能查询；
+        // 即使收据已被覆盖，或进程重启丢失了收据，也不能用旧号再次入队。
+        private const int OpenRequest = -2;
+        private const int QueryReceipt = -3;
+        private const string AckUnknown = "AUTO7Z_ACK_UNKNOWN";
+        private readonly Guid[] _accepted = new Guid[1024]; // 仅单个监听线程访问，不保留路径
+        private int _nextReceipt;
+        private bool _disposed;
         private Mutex _mutex;
         private volatile Thread _listener;
         private volatile bool _running;
 
         /// <summary>
-        /// 监听线程的**生命周期锁**。管道创建、当前管道发布、停止标志、当前管道关闭
-        /// 这四件事全部在这把锁里完成 —— 缺了它就会出现 BUG-04 的窗口：
+        /// 监听线程的**生命周期锁**。锁内复查运行状态并发布管道，或置停并摘下管道引用；
+        /// 创建和关闭在锁外完成。若发布与置停不互斥，就会出现 BUG-04 的窗口：
         ///
         ///   线程 B：通过 `while (_running)` 检查 → 被抢占
         ///   线程 A：`_running = false`；读 `_currentPipe` 得 **null**；Join 等待
@@ -64,7 +83,7 @@ namespace Auto7z_WPF.Services
         private NamedPipeServerStream _currentPipe;
 
         /// <summary>
-        /// Dispose 里等待监听线程退出的上限。
+        /// Dispose 里第一次等待监听线程退出的上限。
         ///
         /// 正常路径上，关掉 `_currentPipe` 之后线程会在几毫秒内退出；
         /// 这个超时只是兜底，防止无法打断的极端情形把关闭流程卡死。
@@ -73,13 +92,13 @@ namespace Auto7z_WPF.Services
         private const int ListenerJoinTimeoutMs = 2000;
 
         /// <summary>
-        /// 第一次 Join 超时后的第二次机会。
+        /// 第一次 Join 未能确认退出后的第二次机会。
         ///
-        /// 走到这里说明监听线程在「通过检查」与「发布管道」之间被卡住了 ——
-        /// 生命周期锁下这条路已经走不通（发布前必然复查停止标志），
-        /// 但真出现时不能直接放行：线程还活着就释放互斥量，
+        /// 首次等待未确认线程退出，不能据此判断它停在哪一步 ——
+        /// 除了管道操作，线程也可能还在执行回调。
+        /// 此时不能直接放行：线程还活着就释放互斥量，
         /// 等于让新实例和一个还在占着管道名的旧线程并存。
-        /// 再关一次当前管道、再等一次，然后才放手。
+        /// 复查是否还有管道可关，再等一次；仍未确认退出则不释放互斥量。
         /// </summary>
         private const int SecondJoinTimeoutMs = 1000;
         #endregion
@@ -93,126 +112,192 @@ namespace Auto7z_WPF.Services
         // 症状极具误导性：菜单发的是 -uz、日志显示进程正常、产物却是压缩包。
         private const string ModeMarker = "AUTO7Z_MODE=";
 
-        // 一次性把「模式 + 换行分隔的路径」写出去。头部放模式标记，其后是路径；
-        // 新接收方认得标记，老接收方（没有标记）按「未指定模式」处理。
-        private static string BuildPayload(string[] paths, string mode)
+        private static bool IsValidPayloadLength(long bytes)
         {
-            var sb = new StringBuilder();
-            if (!string.IsNullOrEmpty(mode))
-            {
-                sb.Append(ModeMarker).Append(mode).Append(PathSeparator);
-            }
-
-            sb.Append(string.Join(PathSeparator.ToString(), paths));
-            return sb.ToString();
+            return bytes > 0 && bytes <= MaxPayloadBytes;
         }
 
-        /// <summary>把路径发给已在运行的实例，**对方确认已接收**才返回 true。</summary>
-        /// <param name="paths">要处理的路径。</param>
-        /// <param name="mode">模式开关（-a / -z / -uz），null 表示沿用对方当前模式。</param>
+        // 保留原有 UTF-8 线格式。先算模式行、分隔符和每条路径的总字节数，
+        // 超限时不连接，合法时只分配最终字节数组，不再拼出整批 UTF-16 副本。
+        private static byte[] BuildPayload(string[] paths, string mode)
+        {
+            if (paths == null || paths.Length == 0) return null;
+            if (mode != null && mode.Length > MaxPayloadBytes) return null;
+            string prefix = string.IsNullOrEmpty(mode) ? string.Empty : ModeMarker + mode + PathSeparator;
+            Encoding utf8 = Encoding.UTF8;
+            long bytes = (long)utf8.GetByteCount(prefix) + paths.Length - 1;
+            foreach (string path in paths)
+            {
+                if (string.IsNullOrEmpty(path)) continue;
+                if (path.Length > MaxPayloadBytes - bytes) return null;
+                bytes += utf8.GetByteCount(path);
+            }
+            if (!IsValidPayloadLength(bytes)) return null;
+
+            byte[] data = new byte[(int)bytes];
+            int offset = utf8.GetBytes(prefix, 0, prefix.Length, data, 0);
+            for (int i = 0; i < paths.Length; i++)
+            {
+                if (i > 0) data[offset++] = (byte)PathSeparator;
+                string path = paths[i];
+                if (!string.IsNullOrEmpty(path))
+                    offset += utf8.GetBytes(path, 0, path.Length, data, offset);
+            }
+            return data;
+        }
+
+        /// <summary>兼容旧调用方。false 包括投递结果未知，绝不是允许本地重放的信号。</summary>
         public static bool SendToRunningInstance(string[] paths, string mode = null)
         {
-            if (paths == null || paths.Length == 0) return false;
+            return Deliver(paths, mode) == HandoffResult.Accepted;
+        }
 
+        internal HandoffResult HandOffOrAcquire(string[] paths, string mode)
+        {
+            var result = Deliver(paths, mode);
+            if ((result == HandoffResult.NotSent || result == HandoffResult.Rejected) && TryAcquire())
+                return HandoffResult.LocalOwner;
+            return result;
+        }
+
+        internal static HandoffResult Deliver(string[] paths, string mode)
+        {
+            var result = HandoffResult.NotSent;
+            Guid request = Guid.Empty;
             try
             {
-                using (var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
+                var data = BuildPayload(paths, mode);
+                if (data == null) return result;
+                using (var pipe = Connect())
                 {
-                    // 对方可能刚抢到互斥量、还没把监听建好，所以留 5 秒而不是立刻放弃。
-                    pipe.Connect(5000);
-
-                    // 路径里可能带空格、引号与中文，用换行分隔整体写出，
-                    // 既不拼命令行也不受参数个数限制。
-                    byte[] data = Encoding.UTF8.GetBytes(BuildPayload(paths, mode));
-
-                    // **写「4 字节长度 + 载荷」，不靠关写端来定界。**
-                    //
-                    // 服务端不再用 StreamReader.ReadToEnd()：那要等写端关闭才返回，
-                    // 而与「等 ACK」叠加就会互等（服务端等 EOF、客户端等 ACK）。
-                    // 长度前缀让服务端不必等 EOF 就能读满整条请求。
-                    byte[] header = BitConverter.GetBytes(data.Length);
-                    pipe.Write(header, 0, header.Length);
-                    pipe.Write(data, 0, data.Length);
-                    pipe.Flush();
-
-                    return WaitForAck(pipe);
+                    request = Open(pipe);
+                    if (request != Guid.Empty)
+                    {
+                        Write(pipe, request.ToByteArray());
+                        result = HandoffResult.Unknown; // 从这里开始，任何异常都不能触发本地执行
+                        result = Submit(pipe, data);
+                    }
+                }
+                if (request == Guid.Empty)
+                {
+                    // 探测阶段没有发过正文。旧端另开一次连接，仍只投递一份 V1 请求。
+                    using (var legacy = Connect())
+                    {
+                        result = HandoffResult.Unknown;
+                        result = Submit(legacy, data);
+                    }
                 }
             }
             catch (Exception)
             {
-                // 连不上对方（它可能刚退出）：返回 false，让调用方自己处理。
-                return false;
+                /* 保留最后确定的阶段，包括写异常和 ACK 超时。 */
+            }
+
+            // 不论原互斥量是否还存在，未知态只允许无正文的只读查询。
+            if (result == HandoffResult.Unknown && request != Guid.Empty && ConfirmReceipt(request))
+                return HandoffResult.Accepted;
+            return result;
+        }
+
+        private static NamedPipeClientStream Connect()
+        {
+            var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            try
+            {
+                pipe.Connect(AckTimeoutMs);
+                return pipe;
+            }
+            catch
+            {
+                pipe.Dispose();
+                throw;
             }
         }
 
-        /// <summary>
-        /// 等接收方回写接收确认（P2-03）。
-        ///
-        /// **判据是「对方是否明确接收」，不是「能不能读到字节」。**
-        ///   · 读到 ACK_OK   → 对方已把路径排进队列，返回 true；
-        ///   · 读到 ACK_FAIL → 对方解析出 0 条路径，返回 false，让调用方自己处理；
-        ///   · 超时 / 断连    → 返回 false。
-        ///
-        /// 超时这里**不能**当成成功：那正是 P2-03 要修的问题 ——
-        /// 「写进管道」不等于「对方收下了」。若接收方在读到数据后、执行回调前崩溃，
-        /// 发送方却当成功并退出，用户拖进来的文件就凭空消失了。
-        /// 超时取 5 秒：接收方要解析共享内存并排队，正常是毫秒级；
-        /// 5 秒足够覆盖它正忙的情形，又不会让用户明显等待。
-        /// </summary>
-        /// <param name="pipe">已写入请求、等待应答的客户端管道。</param>
-        /// <returns>对方明确接收返回 true。</returns>
-        private static bool WaitForAck(NamedPipeClientStream pipe)
+        private static void Write(Stream pipe, byte[] bytes)
         {
-            // **同步客户端管道不支持 ReadTimeout。**
-            //
-            // 直接写 `pipe.ReadTimeout = ...` 会抛 InvalidOperationException
-            // （"此流上不支持超时"）—— NamedPipeClientStream 在非异步模式下
-            // 根本没有超时机制。异常被 catch 吞掉后返回 false，
-            // 表现为「交接一律失败、且只用几毫秒」，是最难查的一种。
-            //
-            // 正确做法：在**独立线程**上做阻塞读，主线程限时等结果。
-            // 既有超时语义，又不必把管道改成异步模式。
-            bool? result = null;
-            var reader = new Thread(() =>
+            if (!pipe.WriteAsync(bytes, 0, bytes.Length).Wait(AckTimeoutMs)) throw new TimeoutException();
+        }
+
+        // 按字节流读到指定上限或 EOF。ACK 只认完整匹配，截断、前缀或多余字节不是拒绝证明。
+        private static async Task<byte[]> ReadReplyAsync(Stream pipe, int limit)
+        {
+            var bytes = new byte[limit];
+            int count = 0;
+            while (count < limit)
             {
-                try
-                {
-                    byte[] buffer = new byte[32];
-                    int read = pipe.Read(buffer, 0, buffer.Length);
-                    if (read <= 0) { result = false; return; }
+                int read = await pipe.ReadAsync(bytes, count, limit - count).ConfigureAwait(false);
+                if (read == 0) break;
+                count += read;
+            }
+            if (count < limit) Array.Resize(ref bytes, count);
+            return bytes;
+        }
 
-                    string reply = Encoding.UTF8.GetString(buffer, 0, read).Trim();
-                    result = string.Equals(reply, AckOk, StringComparison.Ordinal);
-                }
-                catch
-                {
-                    // 管道断开 / 对方崩溃：按「未确认」处理。
-                    result = false;
-                }
-            })
+        private static Guid Open(Stream pipe)
+        {
+            try
             {
-                IsBackground = true,
-                Name = "Auto7z 等接收确认"
-            };
-            reader.Start();
+                Write(pipe, BitConverter.GetBytes(OpenRequest));
+                // 固定 16 字节。V1 的 ACK_FAIL 只有 15 字节，不会被当成请求号。
+                var reply = ReadReplyAsync(pipe, 16);
+                if (!reply.Wait(AckTimeoutMs)) throw new TimeoutException();
+                return reply.Result.Length == 16 ? new Guid(reply.Result) : Guid.Empty;
+            }
+            catch (IOException)
+            {
+                return Guid.Empty;
+            }
+            catch (AggregateException ex) when (ex.GetBaseException() is IOException)
+            {
+                return Guid.Empty;
+            }
+        }
 
-            // 预算内等到结论就用结论；超时仍没回来按「未确认」处理 ——
-            // 那意味着接收方没能在预算内确认收下，发送方应当自己接住这批文件。
-            if (!reader.Join(AckTimeoutMs)) return false;
+        private static HandoffResult Submit(Stream pipe, byte[] data)
+        {
+            Write(pipe, BitConverter.GetBytes(data.Length));
+            Write(pipe, data);
+            return WaitForAck(pipe);
+        }
 
-            return result == true;
+        private static HandoffResult WaitForAck(Stream pipe)
+        {
+            var read = ReadReplyAsync(pipe, 32);
+            if (!read.Wait(AckTimeoutMs)) return HandoffResult.Unknown;
+            string reply = Encoding.UTF8.GetString(read.Result);
+            if (string.Equals(reply, AckOk, StringComparison.Ordinal)) return HandoffResult.Accepted;
+            if (string.Equals(reply, AckFail, StringComparison.Ordinal)) return HandoffResult.Rejected;
+            return HandoffResult.Unknown;
+        }
+
+        private static bool ConfirmReceipt(Guid request)
+        {
+            try
+            {
+                using (var pipe = Connect())
+                {
+                    Write(pipe, BitConverter.GetBytes(QueryReceipt));
+                    Write(pipe, request.ToByteArray());
+                    return WaitForAck(pipe) == HandoffResult.Accepted;
+                }
+            }
+            catch (Exception)
+            {
+                return false;
+            } // 查询失败、换主、旧端的 FAIL 都不能推翻未知态
         }
 
         #endregion
 
         /// <summary>
-        /// 从管道读一个 4 字节小端整数（请求载荷的长度前缀）。
+        /// 从管道读一个 4 字节小端整数（控制码或请求载荷的长度前缀）。
         ///
-        /// 读不满返回 -1：调用方据此判为坏请求并回 ACK_FAIL，
+        /// 未读满即遇到 EOF 时返回 -1：调用方据此判为坏请求并尝试回 ACK_FAIL，
         /// 而不是当成 0 长度继续往下走。
         /// </summary>
         /// <param name="pipe">服务端管道。</param>
-        /// <returns>载荷长度；读不全返回 -1。</returns>
+        /// <returns>控制码或载荷长度；未读满即遇到 EOF 返回 -1。</returns>
         private static int ReadInt32(NamedPipeServerStream pipe)
         {
             byte[] buf = new byte[4];
@@ -226,37 +311,42 @@ namespace Auto7z_WPF.Services
             return BitConverter.ToInt32(buf, 0);
         }
 
-        /// <summary>
-        /// 回写接收确认（P2-03）。
-        ///
-        /// 写失败不影响接收方继续处理任务 —— 那只是让发送方按「未确认」回退，
-        /// 最坏情况是多处理一次；反过来因为 ACK 写失败就丢掉已接受的任务，才是真的丢文件。
-        /// 所以这里吞掉异常。
-        /// </summary>
-        /// <param name="pipe">服务端管道。</param>
-        /// <param name="reply">要回写的应答串。</param>
+        private static Guid ReadRequestId(Stream pipe)
+        {
+            byte[] bytes = new byte[16];
+            int offset = 0;
+            while (offset < bytes.Length)
+            {
+                int read = pipe.Read(bytes, offset, bytes.Length - offset);
+                if (read == 0) return Guid.Empty;
+                offset += read;
+            }
+            return new Guid(bytes);
+        }
+
+        // 回写失败不撤销入队，也不删除查询收据。
         private static void WriteAck(NamedPipeServerStream pipe, string reply)
         {
             try
             {
-                byte[] bytes = Encoding.UTF8.GetBytes(reply);
-                pipe.Write(bytes, 0, bytes.Length);
-                pipe.Flush();
-
-                // **必须等应答真正离开本进程再返回。**
-                //
-                // 写完 ACK 后，ListenLoop 紧接着就会 continue → finally 里 Dispose 管道。
-                // 若此时数据还躺在管道缓冲区里，连接一断客户端就只读到 0 字节，
-                // 于是把一次成功的交接误判成「未接收」并回退自己又处理一遍
-                // —— 正是 P2-03 要消除的重复处理。
-                //
-                // WaitForPipeDrain 阻塞到客户端把数据读走为止。
-                pipe.WaitForPipeDrain();
+                WriteAckCore(pipe, reply, pipe.WaitForPipeDrain);
             }
             catch
             {
-                // 发送方可能已超时放弃：写不出去就算了，任务已经在接收方排好了。
+                // 客户端可能已退出；失败应答或断连都表示未确认。
             }
+        }
+
+        private static void WriteAckCore(Stream output, string reply, Action drain)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(reply);
+            output.Write(bytes, 0, bytes.Length);
+
+            // 拒绝超长请求时旧客户端可能还阻塞在写正文，不能再等它读 ACK。
+            // 失败应答尽力发送即可；成功时仍等对端读走，避免交接成功却重复执行。
+            if (!string.Equals(reply, AckOk, StringComparison.Ordinal)) return;
+            output.Flush();
+            drain();
         }
 
 
@@ -264,15 +354,18 @@ namespace Auto7z_WPF.Services
         /// <summary>尝试成为唯一实例，抢到互斥量返回 true。</summary>
         public bool TryAcquire()
         {
-            _mutex = new Mutex(true, MutexName, out bool createdNew);
-            if (!createdNew)
+            lock (_lifecycleLock)
             {
-                // 没抢到就必须把刚建出来的句柄放掉，否则本进程会握着一个不属于它的互斥量。
-                _mutex.Dispose();
-                _mutex = null;
-                return false;
+                if (_disposed || _mutex != null) return false;
+                var mutex = new Mutex(true, MutexName, out bool createdNew);
+                if (!createdNew)
+                {
+                    mutex.Dispose();
+                    return false;
+                }
+                _mutex = mutex;
+                return true;
             }
-            return true;
         }
 
         /// <summary>启动后台监听线程，收到一批路径与模式就回调。</summary>
@@ -280,27 +373,30 @@ namespace Auto7z_WPF.Services
         public void StartListener(Action<string[], string> onFiles)
         {
             if (onFiles == null) return;
+            // 兼容 Action 约定：正常返回表示接收成功；抛出时不应答。
+            StartQueueListener((files, mode) => { onFiles(files, mode); return true; });
+        }
 
-            // 置位也必须走生命周期锁：否则「Dispose 在 StartListener 之前到达」会让
-            // 监听线程带着一个已复位的标志启动，Dispose 等不到它，互斥量却已释放。
+        internal void StartQueueListener(Func<string[], string, bool> onFiles)
+        {
+            if (onFiles == null) throw new ArgumentNullException(nameof(onFiles));
             lock (_lifecycleLock)
             {
+                // 发布线程与 Start 必须同锁完成，不能让 Dispose 误判为尚未启动。
+                if (_disposed || _mutex == null || _listener != null) throw new InvalidOperationException();
                 _running = true;
+                _listener = new Thread(() => ListenLoop(onFiles))
+                {
+                    IsBackground = true,
+                    Name = "Auto7z 单实例监听"
+                };
+                _listener.Start();
             }
-
-            // 后台线程：主程序退出时不该被它拖住。
-            var listener = new Thread(() => ListenLoop(onFiles))
-            {
-                IsBackground = true,
-                Name = "Auto7z 单实例监听"
-            };
-            _listener = listener;
-            listener.Start();
         }
 
         #endregion
         #region 命名管道监听循环
-        private void ListenLoop(Action<string[], string> onFiles)
+        private void ListenLoop(Func<string[], string, bool> onFiles)
         {
             while (_running)
             {
@@ -313,7 +409,7 @@ namespace Auto7z_WPF.Services
                     TestHooks.InvokeBeforePipeCreate();
 #endif
                     // 每轮都新建一个服务端管道：一个实例只服务一次连接，
-                    // 复用同一个会让第二个客户端永远等不到接应。
+                    // 本循环不复用已连接的实例，处理结束后在 finally 中关闭。
                     //
                     // **InOut 而不是 In**：要给发送方回 ACK（P2-03）。
                     pipe = new NamedPipeServerStream(
@@ -350,7 +446,7 @@ namespace Auto7z_WPF.Services
                         return;
                     }
 
-                    // 把当前管道登记下来，让 Dispose 能主动打断等待。
+                    // 当前管道已在锁内登记，让 Dispose 能主动打断等待。
                     //
                     // **不能只靠 `_running` 标志。** `WaitForConnection()` 是阻塞调用，
                     // 设标志不会唤醒它；早先 `Dispose()` 只写 `_running = false` 再 `Join(1000)`，
@@ -368,10 +464,31 @@ namespace Auto7z_WPF.Services
                     // 两边互等。长度前缀让这里不必等 EOF 就能读满整条请求。
                     pipe.ReadMode = PipeTransmissionMode.Byte;
 
+                    Guid request = Guid.Empty;
                     int length = ReadInt32(pipe);
-                    if (length <= 0 || length > MaxPayloadBytes)
+                    if (length == QueryReceipt)
                     {
-                        // 长度非法：明确告诉发送方「没有接收」，让它回退自己处理。
+                        Guid id = ReadRequestId(pipe);
+                        bool found = id != Guid.Empty && Array.IndexOf(_accepted, id) >= 0;
+                        WriteAck(pipe, found ? AckOk : AckUnknown);
+                        continue;
+                    }
+                    if (length == OpenRequest)
+                    {
+                        request = Guid.NewGuid();
+                        byte[] ticket = request.ToByteArray();
+                        pipe.Write(ticket, 0, ticket.Length);
+                        if (ReadRequestId(pipe) != request)
+                        {
+                            // 旧票重放不是新请求，也不是「从未接收」的证据。
+                            WriteAck(pipe, AckUnknown);
+                            continue;
+                        }
+                        length = ReadInt32(pipe);
+                    }
+                    if (!IsValidPayloadLength(length))
+                    {
+                        // 长度非法：本连接没有提交任何路径。
                         WriteAck(pipe, AckFail);
                         continue;
                     }
@@ -413,7 +530,7 @@ namespace Auto7z_WPF.Services
                         string line = line2.TrimEnd('\r');
                         if (line.Length == 0) continue;
 
-                        // 头部可能带模式标记：认出来就取走，不当路径。
+                        // 发送方把模式标记放在头部；这里逐行识别，命中时不当路径。
                         // 标记本身不含空格，按原样比较即可。
                         if (line.StartsWith(ModeMarker, StringComparison.OrdinalIgnoreCase))
                         {
@@ -425,28 +542,23 @@ namespace Auto7z_WPF.Services
                         paths.Add(line);
                     }
 
-                    if (paths.Count > 0)
+                    // false 必须表示未入队；回调若在提交后异常，直接断开，不能发 FAIL。
+                    if (paths.Count == 0 || !_running || !onFiles(paths.ToArray(), mode))
                     {
-                        // **先执行回调，再回 ACK。**
-                        //
-                        // ACK 的语义是「这批路径我已经排进队列了」。
-                        // 顺序反过来的话，一旦回调抛异常，发送方已经收到成功并退出，
-                        // 这批文件就没人处理 —— 那正是 P2-03 要消除的失败模式。
-                        onFiles(paths.ToArray(), mode);
-                        WriteAck(pipe, AckOk);
-                    }
-                    else
-                    {
-                        // 解析出 0 个路径：不能报成功，否则这批文件没人处理。
                         WriteAck(pipe, AckFail);
-        #endregion
-        #region 命名管道监听循环（续）
+                        continue;
                     }
+                    if (request != Guid.Empty)
+                    {
+                        _accepted[_nextReceipt] = request;
+                        _nextReceipt = (_nextReceipt + 1) % _accepted.Length;
+                    }
+                    WriteAck(pipe, AckOk);
                 }
                 catch (Exception)
                 {
-                    // 管道被占用或连接中途断掉都会走到这里，稍等再重建，免得在异常状态下空转把 CPU 打满。
-                    // Dispose 关闭管道也会走到这里 —— 下面的 _running 复查会直接退出循环。
+                    // 未在内层处理的异常才到这里；短读或回写失败也可能在内层处理。
+                    // 已停止就退出，否则稍等再重建，避免异常时空转。
                     if (!_running) return;
                     try { Thread.Sleep(200); } catch { /* 有意忽略：重试间隔，线程中止无需处理 */ }
                 }
@@ -466,12 +578,12 @@ namespace Auto7z_WPF.Services
         #endregion
         #region 释放与监听线程收尾
         /// <summary>
-        /// 停止监听并释放互斥量。
+        /// 停止监听；确认监听线程已退出或从未启动后，尝试释放互斥量。
         ///
         /// **必须主动打断 WaitForConnection。** 三种做法里只有「关掉管道」是可靠的：
         ///   · 设 `_running = false`：阻塞中的 WaitForConnection 不会醒，线程留在原地；
         ///   · `CancellationToken`：NamedPipeServerStream 的同步 WaitForConnection 不接受令牌；
-        ///   · 关掉当前管道实例：等待立刻以 ObjectDisposedException 返回，线程随即退出。
+        ///   · 关掉当前管道实例：尝试打断等待；是否退出仍需另行确认。
         /// 关闭顺序也重要 —— 先关管道让线程退出，再释放互斥量。反过来的话，
         /// 新实例可能在旧监听线程还没退出时抢到互斥量，两边同时监听同名管道。
         /// </summary>
@@ -486,12 +598,13 @@ namespace Auto7z_WPF.Services
             // 随后发布一个 Dispose 看不见的新管道，永久阻塞在 WaitForConnection。
             //
             // 现在两句都在 `_lifecycleLock` 内，而监听线程发布管道也取同一把锁并复查
-            // `_running` —— 于是两者只能一先一后，不存在「标志设了但管道还没发布」的交错。
+            // `_running` —— 置停可以早于发布检查，此后监听线程不得再发布新管道。
             lock (_lifecycleLock)
             {
+                _disposed = true;
                 _running = false;
 
-                // 主动打断：关掉监听线程当前阻塞的那个管道。
+                // 锁内摘下当前管道，锁外尝试关闭以打断等待。
                 pipe = _currentPipe;
                 _currentPipe = null;
             }
@@ -501,13 +614,13 @@ namespace Auto7z_WPF.Services
                 try { pipe.Dispose(); } catch { /* 有意忽略：线程可能刚好自己退出，管道已被释放 */ }
             }
 
-            // 现在 Join 才有意义：线程会因为上面那次关闭而退出。
+            // 关闭管道后再 Join，确认监听线程是否退出。
             // 仍然保留超时兜底 —— 万一遇到无法打断的情形，不能让关闭流程卡死。
             bool exited = JoinListener(ListenerJoinTimeoutMs);
             if (!exited)
             {
-                // 兜底还没死：线程可能是在「取锁之前」被抢占的，等它拿到锁时会看到
-                // `_running == false` 并自行关闭刚建的管道。再补一次打断 + 等待。
+                // 首次等待未确认退出；防御性复查当前管道，
+                // 若仍有引用则尝试关闭，然后再等一次。
                 InterruptCurrentPipe();
                 exited = JoinListener(SecondJoinTimeoutMs);
             }
@@ -529,7 +642,7 @@ namespace Auto7z_WPF.Services
             }
             catch (Exception)
             {
-                // 没拿到过互斥体时释放会失败，忽略
+                // 忽略释放或处置互斥量时的异常。
             }
         }
 
@@ -547,12 +660,12 @@ namespace Auto7z_WPF.Services
             }
             catch
             {
-                // 线程已退出或从未启动。
-                return true;
+                // Join 异常不能证明监听线程已退出。
+                return !listener.IsAlive;
             }
         }
 
-        /// <summary>再关一次当前管道，用于 Join 超时后的兜底打断。</summary>
+        /// <summary>首次未确认监听线程退出时复查并尝试关闭仍登记的管道。</summary>
         private void InterruptCurrentPipe()
         {
             NamedPipeServerStream pipe;

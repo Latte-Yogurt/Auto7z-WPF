@@ -7,7 +7,7 @@ using Microsoft.Win32.SafeHandles;
 namespace Auto7z_WPF.Services
 {
     /// <summary>
-    /// 搬迁期间对数据目录的**句柄级独占**，用于缩小 TOCTOU 窗口，并在目标目录
+    /// 搬迁期间对数据目录的**句柄级保护**（共享读写，不共享删除），用于缩小 TOCTOU 窗口，并在目标目录
     /// 尚不存在时给出一个真正有效的锁（BUG-05）。
     ///
     /// ## 缺陷（两代）
@@ -34,30 +34,30 @@ namespace Auto7z_WPF.Services
     ///
     /// ## 现在的做法
     ///
-    /// <see cref="AcquireOrCreate"/> 把「创建」与「锁定」并成一步，并按句柄复核身份：
+    /// <see cref="AcquireOrCreate"/> 先创建再打开目录，并按句柄检查打开的对象：
     ///
     ///   1. 建目录（已存在也无妨，CreateDirectory 幂等）
     ///   2. 用 `FILE_FLAG_OPEN_REPARSE_POINT` 打开它 —— **打开链接本身，不跟随**
-    ///   3. 从句柄取属性：若带 ReparsePoint，说明创建动作正好落在别人放的链接上 → 拒绝
+    ///   3. 从句柄取属性：若打开时末级对象带 ReparsePoint 或不是目录 → 拒绝
     ///   4. 记下卷序列号与文件索引，作为这个目录的「身份」
     ///
     /// 第 2 步是关键：普通 `CreateFile` 会跟随联接，于是我们锁住的是**外部真实目录**，
     /// 而路径本身早就被换掉了也看不出来。带上 OPEN_REPARSE_POINT 之后，
     /// 句柄指向的就是那个链接对象，第 3 步才有东西可查。
     ///
-    /// 复制结束后再用 <see cref="VerifyUnchanged"/> 复核一次身份：
-    /// 目录若在中途被换掉（删掉重建），卷序列号/文件索引会变，据此拒绝提交。
+    /// 复制结束后再用 <see cref="VerifyUnchanged"/> 复核所持句柄的身份：
+    /// 发布锁还会重新打开路径，若无法确认仍指向同一目录，则拒绝提交。
     ///
     /// ## 边界（这里必须说实话）
     ///
     /// **能挡住：**
     ///   · 持锁期间别人把这个目录改名或删除（不共享 DELETE，Windows 拒绝）
-    ///   · 目标目录在创建的一瞬间就是个链接（句柄复核直接拒绝）
-    ///   · 复制途中目录被删掉重建（身份复核发现不符）
+    ///   · 打开时目标目录末级是链接（句柄复核直接拒绝）
+    ///   · 发布锁复核时路径已指向身份不同的目录
     ///
     /// **挡不住：**
     ///   · 目录**内部**新建 Junction —— 我们锁的是这一层，不是子层；
-    ///     这一路靠遍历时逐项 `IsReparsePoint` 检查兜底
+    ///     这一路靠搬迁遍历时逐项 `ExistsAsReparsePoint` 检查兜底
     ///   · 同权限恶意进程直接改我们已经拿到的目标文件
     ///   · 网络路径与某些文件系统上，独占共享与文件索引的语义不完整
     ///
@@ -72,15 +72,16 @@ namespace Auto7z_WPF.Services
     ///
     /// ## 失败时的处置
     ///
-    /// 拿不到句柄说明目录已经被别人以不兼容的方式打开。调用方**放弃搬迁**并报失败 ——
+    /// 拿不到句柄可能是共享冲突，也可能是其他系统错误。调用方**放弃搬迁**并报失败 ——
     /// 在无法保证路径稳定的情况下继续搬，正是 TOCTOU 想利用的状态。
     /// </summary>
     public sealed class MigrationDirectoryLock : IDisposable
     {
         #region 原生声明
+        private const uint FILE_LIST_DIRECTORY = 0x0001;
         private const uint FILE_READ_ATTRIBUTES = 0x0080;
         private const uint FILE_WRITE_ATTRIBUTES = 0x0100;
-        private const uint DELETE = 0x00010000;
+        private const uint DELETE = FileSystemHelper.DeleteAccess;
         private const uint SYNCHRONIZE = 0x00100000;
 
         // 打开目录必须有它，否则 CreateFile 对目录会失败。
@@ -89,7 +90,7 @@ namespace Auto7z_WPF.Services
         // **打开链接本身而不是它的目标。** 这是 BUG-05 修复的核心：
         // 少了它，一个 Junction 会被透明跟随，句柄锁住的是外部真实目录，
         // 我们既看不出路径已被替换，也保护不了真正的路径。
-        private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+        private const uint FILE_FLAG_OPEN_REPARSE_POINT = FileSystemHelper.FileFlagOpenReparsePoint;
 
         // 我们要的最小访问权限：只为「持有」而打开，不读内容。
         // 显式要求 DELETE 是刻意的：让共享冲突在**获取时**就发生，
@@ -118,15 +119,15 @@ namespace Auto7z_WPF.Services
         /// 与是否共享读写无关。实测 share=3 时 rename 依然被 BLOCKED，
         /// 而目录内的一切正常操作都可用。这正是我们要的那一半性质。
         ///
-        /// 也就是说这里的语义是「独占可写、但允许读」——
+        /// 也就是说这里的语义是「共享读写，但不共享删除」——
         /// 挡的是「别人把这个目录换掉」，不是「别人读它」。
         /// </summary>
         private const uint SHARE_READ_WRITE_ONLY = 0x00000001 | 0x00000002;
 
-        private const uint OPEN_EXISTING = 3;
+        private const uint OPEN_EXISTING = FileSystemHelper.OpenExisting;
         private const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
-        private const int ERROR_SHARING_VIOLATION = 32;
-        private const int ERROR_LOCK_VIOLATION = 33;
+        private const int ERROR_SHARING_VIOLATION = FileSystemHelper.ErrorSharingViolation;
+        private const int ERROR_LOCK_VIOLATION = FileSystemHelper.ErrorLockViolation;
         private const int ERROR_FILE_NOT_FOUND = 2;
         private const int ERROR_PATH_NOT_FOUND = 3;
 
@@ -175,6 +176,7 @@ namespace Auto7z_WPF.Services
 
         private readonly SafeFileHandle _handle;
         private readonly string _path;
+        private FileStream _publisher;
 
         // 取得锁时记录的目录身份：卷序列号 + 文件索引。
         // 复制完成后用它复核「还是不是同一个目录」。
@@ -191,7 +193,7 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
-        /// 尝试独占持有 <paramref name="directoryPath"/>（目录必须已存在）。
+        /// 尝试持有 <paramref name="directoryPath"/> 的目录句柄，不共享删除（目录必须已存在）。
         ///
         /// 目录不存在时返回 null 且 **error 为 null** —— 调用方据此判断
         /// 「没什么可锁的」，而不是把它当成错误。
@@ -235,8 +237,8 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
-        /// **安全创建 + 锁定**：保证返回非 null 时，调用方持有的句柄确实指向
-        /// 刚创建（或已存在）的那个真实目录，而不是它上面某个链接。
+        /// **创建后锁定**：返回非 null 时，已按句柄核实打开的末级对象是目录且非重解析点。
+        /// 创建和打开是两次调用，未比对创建瞬间的身份，也不据此判断祖先是否为链接。
         ///
         /// 这是 BUG-05 的修复落点。步骤见类注释；失败一律返回 null 并给出原因，
         /// 调用方必须放弃搬迁（拿不到锁就不再往下走）。
@@ -272,14 +274,43 @@ namespace Auto7z_WPF.Services
             }
         }
 
+        // FileRenameInfo 会重新打开目标父目录，不能与父目录的 DELETE 访问共存。
+        // 先按普通锁完成冲突检查，再以参与共享检查的 LIST_DIRECTORY 重开同一对象；
+        // 仅属性访问不足以阻止改名。重开期间不做写入，换目录即放弃。发布锁之间
+        // 再用 CREATE_NEW + DeleteOnClose 排他，绝不复用或按路径清理已有的同名文件。
+        internal static MigrationDirectoryLock AcquireForPublish(string path, bool create, out string error)
+        {
+            var original = create ? AcquireOrCreate(path, out error) : TryAcquire(path, out error);
+            if (original == null) return null;
+            original.Dispose();
+            var guard = OpenAndVerify(path, out error, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE);
+            if (guard == null) return null;
+            try
+            {
+                if (guard._fileIndex == 0 || original._volumeSerial != guard._volumeSerial
+                    || original._fileIndex != guard._fileIndex)
+                    throw new IOException("发布前目录身份已改变。");
+                guard._publisher = new FileStream(System.IO.Path.Combine(path, ".auto7z-publishing.lock"),
+                    FileMode.CreateNew, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose);
+                return guard;
+            }
+            catch (Exception ex)
+            {
+                guard.Dispose();
+                error = ex.Message;
+                return null;
+            }
+        }
+
         /// <summary>
         /// 按句柄打开目录，并复核「它是真实目录、不是链接」。
         ///
-        /// 两个调用方（<see cref="TryAcquire"/> 与 <see cref="AcquireOrCreate"/>）
-        /// 共用这一段：打开方式与复核判据必须只有一处，否则将来修一处漏一处 ——
+        /// <see cref="TryAcquire"/>、<see cref="AcquireOrCreate"/>、发布重开与路径复核
+        /// 共用这一段：访问权限按用途选择，复核判据集中一处，否则将来修一处漏一处 ——
         /// 那正是「同一份知识写两遍」的典型后果。
         /// </summary>
-        private static MigrationDirectoryLock OpenAndVerify(string directoryPath, out string error)
+        private static MigrationDirectoryLock OpenAndVerify(string directoryPath, out string error,
+            uint desiredAccess = DESIRED_ACCESS)
         {
             error = null;
 
@@ -291,7 +322,7 @@ namespace Auto7z_WPF.Services
             // 我们打开的是联接对象本身，下面才查得出 ReparsePoint 属性。
             SafeFileHandle handle = CreateFileW(
                 directoryPath,
-                DESIRED_ACCESS,
+                desiredAccess,
                 SHARE_READ_WRITE_ONLY,
                 IntPtr.Zero,
                 OPEN_EXISTING,
@@ -318,7 +349,7 @@ namespace Auto7z_WPF.Services
                 return null;
             }
 
-            // **确诊链接**：这就是「创建动作落在别人放的联接上」的唯一可判定证据。
+            // **确诊链接**：检查所打开的末级对象，不能反推创建瞬间的状态。
             // 早先没有这一步，于是 T3→T4 那条路走到底也没人发现。
             if ((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
             {
@@ -341,16 +372,16 @@ namespace Auto7z_WPF.Services
         }
 
         /// <summary>
-        /// 复核「这个目录还是取得锁时那一个」。
+        /// 复核所持句柄的属性与目录身份。
         ///
-        /// 复制要花时间，期间目录可能被删掉再重建（那就成了一个不同的目录，
-        /// 哪怕路径字符串一模一样）。卷序列号 + 文件索引是 NTFS 给对象的唯一标识，
-        /// 变了就说明不是同一个。
+        /// 卷序列号 + 文件索引用于比对取得锁时记录的目录身份。
+        /// 普通锁只查所持句柄；发布锁另按当前路径重开，
+        /// 确认它仍指向身份匹配的目录。
         ///
-        /// 用于「复制完成、删除源文件之前」：确认目标确实落在那棵被锁住的树上。
+        /// 用于「复制完成、删除源文件之前」等检查点，不单独证明逐文件落点。
         /// </summary>
         /// <param name="error">不符时的原因，相符时为 null。</param>
-        /// <returns>仍是同一个目录返回 true。</returns>
+        /// <returns>上述复核通过返回 true。</returns>
         public bool VerifyUnchanged(out string error)
         {
             error = null;
@@ -378,6 +409,19 @@ namespace Auto7z_WPF.Services
                 }
 
                 ulong index = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
+                // 复查发布路径，不只重复读取原句柄；目录上层改名时不可误认同名目录。
+                if (_publisher != null)
+                {
+                    using (var current = OpenAndVerify(_path, out error, 0))
+                    {
+                        if (current == null) return false;
+                        if (current._volumeSerial != _volumeSerial || current._fileIndex != _fileIndex)
+                        {
+                            error = "发布路径已不再指向原目录";
+                            return false;
+                        }
+                    }
+                }
                 if (info.VolumeSerialNumber != _volumeSerial || index != _fileIndex)
                 {
                     error = "目录身份已改变（搬迁期间被替换）";
@@ -399,12 +443,13 @@ namespace Auto7z_WPF.Services
             get { return _path; }
         }
 
-        /// <summary>释放独占。释放之后目录重新可以被改名或删除。</summary>
+        /// <summary>尝试释放发布文件与目录句柄，解除本锁对改名或删除的限制。</summary>
         public void Dispose()
         {
             try
             {
-                if (_handle != null && !_handle.IsInvalid) _handle.Dispose();
+                try { _publisher?.Dispose(); }
+                finally { if (_handle != null && !_handle.IsInvalid) _handle.Dispose(); }
             }
             catch
             {

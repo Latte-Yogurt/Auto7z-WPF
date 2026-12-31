@@ -4,7 +4,7 @@ using System.Collections.Generic;
 namespace Auto7z_WPF.Services
 {
     /// <summary>
-    /// 一个算法目录项：标识、显示名、摘要位数、内核工厂，以及能把它认出来的后缀与别名。
+    /// 一个算法目录项：标识、显示名、摘要字节数、内核工厂，以及能把它认出来的后缀与别名。
     /// </summary>
     public class HashAlgorithmInfo
     {
@@ -29,7 +29,7 @@ namespace Auto7z_WPF.Services
         // `if (Extensions == null ...) return ".checksum";` 这样的判空 ——
         // 同一份数据的两个使用点，一个防了、一个没防，是典型的不一致。
         //
-        // 具体风险在 BuildCatalog 的静态构造里：
+        // 具体风险在 HashAlgorithms 的静态构造里：
         //     foreach (string alias in info.Aliases)      // Aliases 为 null → NRE
         //     foreach (string extension in info.Extensions) // Extensions 为 null → NRE
         // 静态构造抛异常会变成 TypeInitializationException，之后**每一次**访问
@@ -64,7 +64,7 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        /// <summary>名字别名，全部小写且已去掉分隔符，sha256 与 sha-256 都能命中。</summary>
+        /// <summary>保留原写法的名字别名；建立索引与查找时再规范化。</summary>
         public HashSet<string> Aliases
         {
             get { return _aliases ?? (_aliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase)); }
@@ -81,8 +81,8 @@ namespace Auto7z_WPF.Services
     /// 算法目录。设计目标是最宽容的兼容性：
     /// 1. 覆盖 .NET Framework 自带算法与自实现算法；
     /// 2. 同一算法接受多种后缀与写法（.sha256 / .sha256sum / .sha2，名字侧接受 SHA-256 / sha256 / SHA2-256）；
-    /// 3. 后缀认不出时按值的长度推断候选，比对时任一个命中即通过，
-    ///    避免因为分不清 SHA-256 与 SHA3-256 就误报失败。
+    /// 3. 建立按摘要十六进制长度分组的索引；相同长度可能对应多个算法，
+    ///    目录本身不据此比对或判定校验通过。
     /// </summary>
     public static class HashAlgorithms
     {
@@ -144,9 +144,9 @@ namespace Auto7z_WPF.Services
         /// 不要在这里另写 <c>_byId["其它标识"]</c>。全工程的「默认是谁」只由那一个常量决定，
         /// 其余消费者都引用本属性、不再各自写死字符串：
         ///   - AppConfig.ChecksumAlgorithm 的字段初值
-        ///   - ConfigService 读取缺失键时的兜底、以及 DefaultValueFor 的返回值
+        ///   - ConfigService 读取缺失键时的兜底、以及 DefaultValue 的返回值
         ///   - Auto7zViewModel._checksumAlgorithmId 的字段初值
-        ///   - HashingService.Calculate 的 algorithm 为空时的回落
+        ///   - HashingService.CalculateDetailed 的 algorithm 为空时的回落
         /// 改完记得同步 testtools 里 hashprobe 的标准值表所对应的默认算法断言（若默认值影响它）。
         ///
         /// 标识必须存在于 <see cref="All"/> 中：写错会在**首次访问**时抛 KeyNotFoundException，
@@ -175,8 +175,8 @@ namespace Auto7z_WPF.Services
         /// 改法：
         ///   1. 把右边的 "sha256" 换成目标算法的 id（合法值与 18 项清单见上方
         ///      <see cref="Default"/> 的 getter 注释）；
-        ///   2. 重新编译即可 —— AppConfig、ConfigService、Auto7zViewModel、HashingService
-        ///      都引用本常量，会自动跟随，不需要逐个文件改；
+        ///   2. 重新编译：AppConfig、ConfigService、Auto7zViewModel、HashingService
+        ///      通过 Default 获取默认算法，无需逐个修改；
         ///   3. 跑 testtools 的 hashprobe 与 run_regress 复验。
         ///
         /// 注意：本常量只在 <see cref="All"/> 构建完成后被读取，填错值时表现为
@@ -299,9 +299,9 @@ namespace Auto7z_WPF.Services
                 new[] { ".blake2b", ".blake2b-512", ".b2b", ".blake2" },
                 new[] { "blake2b", "blake2b-512", "b2b", "blake2" }));
 
-            // BLAKE3 只有 32 字节这一种输出，不像 BLAKE2 有 b/s 两支与可配长度，
-            // 所以首选后缀必须是独有的 .blake3，绝不能与 .blake2b / .b2b 混用：
-            // 后缀是读回时判定算法的唯一线索，混用会让 BLAKE3 的值按 BLAKE2b 认。
+            // 本目录为 BLAKE3 注册的是 32 字节输出。
+            // 它的首选后缀是 .blake3，不与 .blake2b / .b2b 混用，
+            // 便于按后缀区分算法。
             list.Add(Simple("blake3", "BLAKE3", 32,
                 () => new Blake3Core(),
                 new[] { ".blake3", ".b3", ".blake3sum" },

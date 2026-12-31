@@ -3,7 +3,7 @@ namespace Auto7z_WPF.Models
     public sealed class ProgressInfo
     {
         // 在这里夹紧而不是让调用方各自判断：7-Zip 的百分比流偶尔会越界，
-        // 一旦把 >100 传给进度条，WPF 会直接抛异常。
+        // 统一限制在 0–100，让进度条和其他消费者拿到相同范围的值。
         public ProgressInfo(int percent, ProgressStage stage)
         {
             Percent = percent < 0 ? 0 : (percent > 100 ? 100 : percent);

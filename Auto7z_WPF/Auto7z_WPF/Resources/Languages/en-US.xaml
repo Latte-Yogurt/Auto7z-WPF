@@ -2,8 +2,27 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:sys="clr-namespace:System;assembly=mscorlib">
     <!-- 本文件必须与 zh-CN.xaml、zh-TW.xaml 的 x:Key 集合完全一致：少一个键，
-         对应的 DynamicResource 会静默回落成空字符串，界面上只留一片空白。 -->
+         对应的 DynamicResource 可能无法解析，导致文字或提示缺失，并不一定得到空字符串。 -->
     <sys:String x:Key="Title">Auto7z</sys:String>
+    <sys:String x:Key="AboutVersionFormat">{0} v{1}</sys:String>
+    <sys:String x:Key="CopyrightFormat">Copyright © {0} LatteYogurt, {1}</sys:String>
+    <sys:String x:Key="ThemeSelected">Selected</sys:String>
+    <sys:String x:Key="PickerHexLabel">HEX</sys:String>
+    <sys:String x:Key="ArchiveFormat_SevenZip">7z</sys:String>
+    <sys:String x:Key="ArchiveFormat_Zip">zip</sys:String>
+    <sys:String x:Key="ArchiveFormat_Tar">tar</sys:String>
+    <sys:String x:Key="UnknownValue">unknown</sys:String>
+    <sys:String x:Key="InstalledMode">installed mode</sys:String>
+
+    <!-- Designer samples only, not runtime defaults. -->
+    <sys:String x:Key="PreviewThemeColor">#1C71D8</sys:String>
+    <sys:String x:Key="PreviewVolume">2000</sys:String>
+    <sys:String x:Key="PreviewQuestion">Pack these files into a single archive?</sys:String>
+    <sys:String x:Key="PreviewPasswordPrompt">This archive is encrypted. Enter the password.</sys:String>
+    <sys:String x:Key="PreviewProgressTitle">Task progress</sys:String>
+    <sys:String x:Key="PreviewProgress">Compressing files… 62%</sys:String>
+    <sys:String x:Key="PreviewCopyright">Copyright © LatteYogurt · All rights reserved.</sys:String>
+
     <sys:String x:Key="TitleText">Select Operation Mode</sys:String>
     <sys:String x:Key="AutoModeButton">Auto Mode</sys:String>
     <sys:String x:Key="ZipModeButton">Compress Mode</sys:String>
@@ -17,8 +36,8 @@
     <sys:String x:Key="AboutText">About Auto7z</sys:String>
     <sys:String x:Key="SettingText">Configure Application Settings</sys:String>
     <sys:String x:Key="AboutButton">About</sys:String>
-    <sys:String x:Key="SettingButton">Setting &gt;&gt;</sys:String>
-    <sys:String x:Key="HideSettingButton">&lt;&lt; Hide</sys:String>
+    <sys:String x:Key="SettingButton">Setting  ›</sys:String>
+    <sys:String x:Key="HideSettingButton">‹  Hide</sys:String>
     <sys:String x:Key="GeneralTab">General</sys:String>
     <sys:String x:Key="TopmostCheckBox">Always on Top</sys:String>
     <sys:String x:Key="AutoSaveCheckBox">Save config on Exit</sys:String>
@@ -37,6 +56,30 @@
     <sys:String x:Key="RuntimeMode_High">High</sys:String>
     <sys:String x:Key="OutputPathLabel">Output:</sys:String>
     <sys:String x:Key="BrowseButton">...</sys:String>
+    <sys:String x:Key="ThemeAppearance">Appearance</sys:String>
+    <sys:String x:Key="ThemeResetLabel">Reset</sys:String>
+    <sys:String x:Key="ThemeModeLabel">Theme</sys:String>
+    <sys:String x:Key="ThemeLightLabel">Light</sys:String>
+    <sys:String x:Key="ThemeDarkLabel">Dark</sys:String>
+    <sys:String x:Key="ThemeAutoLabel">Auto</sys:String>
+    <sys:String x:Key="ThemeFollowLight">System · Light</sys:String>
+    <sys:String x:Key="ThemeFollowDark">System · Dark</sys:String>
+    <sys:String x:Key="ThemeHighContrast">High contrast</sys:String>
+    <sys:String x:Key="ThemeColorLabel">Accent color</sys:String>
+    <sys:String x:Key="ThemeBlue">Blue 4</sys:String>
+    <sys:String x:Key="ThemeMint">Mint</sys:String>
+    <sys:String x:Key="ThemePurple">Lilac</sys:String>
+    <sys:String x:Key="ThemeBrown">Gold</sys:String>
+    <sys:String x:Key="ThemeCustom">Custom</sys:String>
+    <sys:String x:Key="PickerTitle">Custom color</sys:String>
+    <sys:String x:Key="PickerCancel">Cancel</sys:String>
+    <sys:String x:Key="PickerApply">Apply</sys:String>
+    <sys:String x:Key="PickerOld">Original</sys:String>
+    <sys:String x:Key="PickerPreview">Preview</sys:String>
+    <sys:String x:Key="PickerHex">Hex color, format #RRGGBB</sys:String>
+    <sys:String x:Key="PickerHue">Hue: use left and right arrows</sys:String>
+    <sys:String x:Key="PickerPlane">Saturation (←/→), brightness (↑/↓)</sys:String>
+    <sys:String x:Key="PickerError">Enter a six-digit hex color, e.g. #1C71D8.</sys:String>
     <sys:String x:Key="VolumeSizeLabel">Split:</sys:String>
     <sys:String x:Key="MBUnit">MB</sys:String>
     <sys:String x:Key="ArchiveFormatLabel">Format:</sys:String>
@@ -44,7 +87,7 @@
     <sys:String x:Key="SolidModeContent">Solid</sys:String>
     <sys:String x:Key="ZstdContent">zstd</sys:String>
     <sys:String x:Key="EncFileNameContent">Encrypt names</sys:String>
-    <sys:String x:Key="GenerateSHA256Content">SHA256 file</sys:String>
+    <sys:String x:Key="GenerateSHA256Content">Checksum file</sys:String>
     <sys:String x:Key="ChecksumLabel">Checksum:</sys:String>
     <sys:String x:Key="ChecksumAlgorithmLabel">Algorithm:</sys:String>
     <sys:String x:Key="AddPasswordLabel">Password:</sys:String>
@@ -89,7 +132,7 @@
     <sys:String x:Key="WarningMessage">Warning: </sys:String>
     <sys:String x:Key="InfoMessage">Info: </sys:String>
     <sys:String x:Key="ProgressText">7z: {0}%</sys:String>
-    <sys:String x:Key="SHA256ProgressText">SHA256: {0}%</sys:String>
+    <sys:String x:Key="SHA256ProgressText">Checksum: {0}%</sys:String>
     <sys:String x:Key="ErrorMessage">An error occurred: </sys:String>
     <sys:String x:Key="Err_ConfigSaveFailed">Saving the configuration failed; see the log for details.</sys:String>
     <sys:String x:Key="ConfigSaved">Configuration saved</sys:String>
@@ -101,6 +144,7 @@
     <sys:String x:Key="Result_PartialWarning">Compression finished, but some files were skipped. See the log for details.</sys:String>
     <sys:String x:Key="Result_ExtractPartialWarning">Extraction finished, but some entries were skipped. See the log for details.</sys:String>
     <sys:String x:Key="Err_UnexpectedExitCode">7-Zip returned a non-zero exit code: {0}</sys:String>
+    <sys:String x:Key="Err_SevenZipTimeout">The 7-Zip operation timed out</sys:String>
     <sys:String x:Key="Err_ProcessNotExited">The 7-Zip process did not exit after cancellation</sys:String>
     <sys:String x:Key="Err_ProcessStillAlive">The 7-Zip process is still running after a forced kill (it may linger): PID {0}</sys:String>
     <sys:String x:Key="Err_OutputTruncated">(output incomplete, the reason may be inaccurate) {0}</sys:String>
@@ -119,12 +163,15 @@
     <sys:String x:Key="Log_VolumeSplitDisabled">Split size is 0, so this archive is not split — 0 is the valid value for "splitting disabled", not an error</sys:String>
     <sys:String x:Key="Log_DialogConfirmed">Prompt: the user chose Yes</sys:String>
     <sys:String x:Key="Log_DialogCancelled">Prompt: the user chose No</sys:String>
-    <sys:String x:Key="Log_SHA256Failed">Failed to generate the SHA256 file: {0}</sys:String>
+    <sys:String x:Key="Log_SHA256Failed">Failed to generate the checksum file: {0}</sys:String>
     <sys:String x:Key="Log_ChecksumIncomplete">The checksum manifest is incomplete: {1} of {0} files could not be read, so it lists only the other {2}. Missing: {3}</sys:String>
     <sys:String x:Key="Log_ChecksumManifestCleared">No file could be hashed, so no new checksum manifest was written; the stale manifest left over from a previous run was removed: {0}</sys:String>
     <sys:String x:Key="Log_ChecksumManifestStaleKept">No file could be hashed, and the previous manifest could not be confirmed as removed (it may still be there). It may not describe these files — please check it manually: {0}</sys:String>
     <sys:String x:Key="Log_ChecksumChangedDuringRead">{0} file(s) in the manifest were modified while being hashed, so their digests may no longer match what is on disk: {1}</sys:String>
-    <sys:String x:Key="Log_ChecksumCancelledArchived">Checksum calculation was cancelled; the archive itself is intact and was kept, but no manifest was written: {0}</sys:String>
+    <sys:String x:Key="Log_ChecksumCancelledArchived">Checksum calculation was cancelled. The archive was kept. No new manifest was written; any existing file at this path was left alone: {0}</sys:String>
+    <sys:String x:Key="Log_ChecksumEnumerationFailed">Incomplete checksum manifest: archive enumeration failed ({0}) after finding {1} item(s): {2}</sys:String>
+    <sys:String x:Key="Log_ChecksumNoOutputs">No archive files found to hash. No new checksum manifest was written: {0}</sys:String>
+    <sys:String x:Key="Log_ChecksumSkippedVolumes">Incomplete checksum manifest: skipped {0} temporary or incorrectly numbered volume file(s) without deleting them: {1}</sys:String>
     <sys:String x:Key="Err_TaskProtectionUnavailable">Task recovery protection could not be established. Processing stopped. Check the issue log and resolve the pending task or data-folder access problem first.</sys:String>
     <sys:String x:Key="Err_NoCompressInput">Nothing to compress</sys:String>
     <sys:String x:Key="Err_UnknownOutputDir">Cannot determine the output directory</sys:String>
@@ -162,6 +209,16 @@
     <sys:String x:Key="Log_OutputPathInvalid">The output path does not exist and was cleared: {0}</sys:String>
     <sys:String x:Key="Log_TaskCancelled">Task cancelled</sys:String>
     <sys:String x:Key="Log_AutoMixed">Auto mode: mixed input, {0} archive(s) extracted one by one, {1} other item(s) compressed</sys:String>
+    <sys:String x:Key="Log_TaskStarted">Task started: mode={0}, inputs={1}, format={2}</sys:String>
+    <sys:String x:Key="Log_TaskFinished">Task finished: status={0}, exitCode={1}, commands={2}, skipped={3}</sys:String>
+    <sys:String x:Key="Log_CompressStageStarted">Compression stage started: format={0}, inputs={1}</sys:String>
+    <sys:String x:Key="Log_ExtractStageStarted">Extraction stage started: format={0}</sys:String>
+    <sys:String x:Key="Log_SevenZipStarted">7-Zip child process started</sys:String>
+    <sys:String x:Key="Log_SevenZipFinished">7-Zip child process finished: exitCode={0}, cancelled={1}, timedOut={2}, outputTruncated={3}</sys:String>
+    <sys:String x:Key="Log_ComponentsChecked">7-Zip component check completed</sys:String>
+    <sys:String x:Key="Log_ThemeModeChanged">Theme mode applied: {0}</sys:String>
+    <sys:String x:Key="Log_ThemeColorChanged">Theme color applied: {0}</sys:String>
+    <sys:String x:Key="Log_LanguageChanged">Language applied: {0}</sys:String>
     <sys:String x:Key="Log_InputRejected">{0} input path(s) do not exist or cannot be accessed and were skipped</sys:String>
     <sys:String x:Key="Log_SizeEstimateIncomplete">Size estimate is incomplete: {0} input path(s) could not be fully read, so the split decision may be conservative (compression itself is unaffected)</sys:String>
     <sys:String x:Key="Log_ArchivesMissing">{0} archive(s) do not exist and were skipped: {1}</sys:String>
@@ -169,7 +226,7 @@
     <sys:String x:Key="ProcessWaiting">Preparing…</sys:String>
     <sys:String x:Key="ProcessStageCompress">Compressing…</sys:String>
     <sys:String x:Key="ProcessStageExtract">Extracting…</sys:String>
-    <sys:String x:Key="ProcessStageSHA256">Calculating SHA256…</sys:String>
+    <sys:String x:Key="ProcessStageSHA256">Calculating checksums…</sys:String>
     <sys:String x:Key="ProcessStageFinished">Done</sys:String>
     <sys:String x:Key="ProcessStageFailed">Failed</sys:String>
     <sys:String x:Key="Console_CompressStart">Compressing: {0}</sys:String>
@@ -183,11 +240,14 @@
     <sys:String x:Key="Console_TaskPartial">Not fully successful: {0}</sys:String>
     <sys:String x:Key="Console_ProgressCompress">7z processed...{0}%</sys:String>
     <sys:String x:Key="Console_ProgressExtract">7z processed...{0}%</sys:String>
-    <sys:String x:Key="Console_ProgressSHA256">SHA256 processed...{0}%</sys:String>
+    <sys:String x:Key="Console_ProgressSHA256">Checksum: {0}%</sys:String>
     <sys:String x:Key="PasswordPrompt">This archive is encrypted. Please enter the password:</sys:String>
+    <sys:String x:Key="Err_HandoffUnknown">Could not confirm whether the request was queued. Check the running instance and its output before submitting again.</sys:String>
+    <sys:String x:Key="Err_HandoffUnavailable">The other instance did not accept this request. Nothing was started here. Try again after that instance exits.</sys:String>
     <sys:String x:Key="Err_InputNotFound">The specified file or folder was not found: {0}</sys:String>
     <sys:String x:Key="Console_RegisterOk">Context menu registered</sys:String>
-    <sys:String x:Key="Console_RegisterFailed">Failed to register the context menu. Run as administrator.</sys:String>
+    <sys:String x:Key="Console_RegisterFailed">Failed to register the context menu.</sys:String>
+    <sys:String x:Key="Console_RegistrationTimeout">The context menu registration operation timed out. The final state is unknown.</sys:String>
     <sys:String x:Key="Console_UnregisterOk">Context menu unregistered</sys:String>
     <sys:String x:Key="Console_UnregisterFailed">Failed to unregister the context menu</sys:String>
     <sys:String x:Key="Console_ShellDllMissing">Auto7zShell.dll not found, cannot register</sys:String>
@@ -200,4 +260,42 @@
     <sys:String x:Key="Warn_WatchdogMissing">The crash-protection component (watchdog) was not found. If the program is force-killed, leftover fragments will not be cleaned up automatically; they are only removed the next time you start this program. Make sure the program folder is complete (it should contain Auto7zWatchdog.exe).</sys:String>
     <sys:String x:Key="FolderTag_Extract">extracted</sys:String>
     <sys:String x:Key="Err_PortableRootNotEmpty">The portable directory still contains other files {0}</sys:String>
+
+    <sys:String x:Key="Algorithm_md5">MD5</sys:String>
+    <sys:String x:Key="Algorithm_sha1">SHA-1</sys:String>
+    <sys:String x:Key="Algorithm_sha224">SHA-224</sys:String>
+    <sys:String x:Key="Algorithm_sha256">SHA-256</sys:String>
+    <sys:String x:Key="Algorithm_sha384">SHA-384</sys:String>
+    <sys:String x:Key="Algorithm_sha512">SHA-512</sys:String>
+    <sys:String x:Key="Algorithm_sha512_224">SHA-512/224</sys:String>
+    <sys:String x:Key="Algorithm_sha512_256">SHA-512/256</sys:String>
+    <sys:String x:Key="Algorithm_sha3_224">SHA3-224</sys:String>
+    <sys:String x:Key="Algorithm_sha3_256">SHA3-256</sys:String>
+    <sys:String x:Key="Algorithm_sha3_384">SHA3-384</sys:String>
+    <sys:String x:Key="Algorithm_sha3_512">SHA3-512</sys:String>
+    <sys:String x:Key="Algorithm_blake2s_256">BLAKE2s-256</sys:String>
+    <sys:String x:Key="Algorithm_blake2b_256">BLAKE2b-256</sys:String>
+    <sys:String x:Key="Algorithm_blake2b_512">BLAKE2b-512</sys:String>
+    <sys:String x:Key="Algorithm_blake3">BLAKE3</sys:String>
+    <sys:String x:Key="Algorithm_crc32">CRC-32</sys:String>
+    <sys:String x:Key="Algorithm_crc64">CRC-64</sys:String>
+    <sys:String x:Key="DetailWithPaths">{0}: {1}</sys:String>
+    <sys:String x:Key="Err_ComponentLink">The component path is a link. It was not used or replaced: {0}</sys:String>
+    <sys:String x:Key="Console_OptionSeparator" xml:space="preserve"> and </sys:String>
+    <sys:String x:Key="Console_Usage" xml:space="preserve">Auto7z command line usage:
+
+  Auto7z.exe [options] [files or folders...]
+
+Options:
+  -a            automatic mode: unpack archives, compress the rest (default)
+  -z            compress
+  -uz           unpack
+  -r            register the Explorer context menu (needs administrator)
+  -ur           unregister the Explorer context menu (needs administrator)
+  -h            show this help
+
+Notes:
+  With no option, the given paths are handled in automatic mode.
+  Switches are case-insensitive (-H is the same as -h).
+  Command line mode opens no window: progress goes to the console and the process exits when the task is done.</sys:String>
 </ResourceDictionary>

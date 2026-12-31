@@ -1,0 +1,68 @@
+<Window x:Class="Auto7z_WPF.MessageWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Auto7z_WPF"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" mc:Ignorable="d"
+        Title="{Binding Title}" WindowStyle="None" ResizeMode="NoResize"
+        AllowsTransparency="True" Background="Transparent" WindowStartupLocation="CenterScreen"
+        Style="{StaticResource WindowBoardStyle}" AllowDrop="True" Width="300" MinHeight="150" MaxHeight="420" SizeToContent="Height"
+        KeyboardNavigation.TabNavigation="Cycle">
+    <WindowChrome.WindowChrome>
+        <WindowChrome GlassFrameThickness="0" CornerRadius="0" CaptionHeight="36" UseAeroCaptionButtons="False"/>
+    </WindowChrome.WindowChrome>
+
+    <Border x:Name="WindowBorder" Style="{StaticResource WindowSurface}">
+        <Grid x:Name="MainGrid" Margin="9" WindowChrome.IsHitTestVisibleInChrome="True">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <DockPanel>
+                <local:CaptionButton x:Name="CloseButton" ToolTip="{DynamicResource CloseText}" AutomationProperties.Name="{DynamicResource CloseText}"
+                       DockPanel.Dock="Right" Background="Transparent" Width="26" Height="26"
+                      Cursor="Hand" KeyboardNavigation.TabIndex="3" Focusable="True">
+                    <local:CaptionButton.InputBindings>
+                        <MouseBinding MouseAction="LeftClick" Command="{Binding CloseCommand}"/>
+                    </local:CaptionButton.InputBindings>
+                    <Border Style="{StaticResource CaptionFace}"/>
+                    <Path Data="M0,0 L9,9 M0,9 L9,0" StrokeThickness="1.4" Style="{DynamicResource MainCaptionPathStyle}"
+                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </local:CaptionButton>
+                <local:CaptionButton x:Name="MinimizeButton" ToolTip="{DynamicResource MinimizeText}" AutomationProperties.Name="{DynamicResource MinimizeText}"
+                       DockPanel.Dock="Right" Background="Transparent" Width="26" Height="26"
+                      Cursor="Hand" KeyboardNavigation.TabIndex="2" Focusable="True" Margin="5,0">
+                    <local:CaptionButton.InputBindings>
+                        <MouseBinding MouseAction="LeftClick" Command="{Binding MinimizeCommand}"/>
+                    </local:CaptionButton.InputBindings>
+                    <Border Style="{StaticResource CaptionFace}"/>
+                    <Path Data="M0,0 L9,0" Margin="0,0,0,2" StrokeThickness="1.4" Style="{DynamicResource MainCaptionPathStyle}"
+                          HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </local:CaptionButton>
+                <TextBlock x:Name="MessageTitle" MinHeight="28" Height="Auto" d:Text="{DynamicResource InfoTitle}" Text="{Binding Title}" Style="{StaticResource DialogTitle}"/>
+            </DockPanel>
+
+            <Border Grid.Row="1" Style="{StaticResource DialogCard}" Margin="0,3,0,5" Padding="0,2" Background="Transparent">
+                <ScrollViewer Style="{StaticResource ReadingScrollStyle}" TabIndex="4" Padding="12,0">
+                    <TextBlock x:Name="QuestionText" MinHeight="28" Height="Auto" d:Text="{DynamicResource PreviewQuestion}" Text="{Binding Message}" Padding="0,6" TextWrapping="Wrap" TextAlignment="Center"
+                               AutomationProperties.LabeledBy="{Binding ElementName=MessageTitle}"
+                               Foreground="{DynamicResource Ink}"/>
+                </ScrollViewer>
+            </Border>
+
+            <Grid Grid.Row="2">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="8"/>
+                    <ColumnDefinition Width="*"/>
+                </Grid.ColumnDefinitions>
+                <!-- 双键时不要把「是」设作默认键，否则焦点在「否」上时回车会误选。 -->
+                <Button x:Name="ConfirmButton" d:Content="{DynamicResource YesButton}" Style="{StaticResource MessageConfirmStyle}" MinWidth="96" MinHeight="28" Height="Auto" TabIndex="0"
+                        IsDefault="{Binding IsOkOnly, Mode=OneWay}" Click="ConfirmButton_Click"/>
+                <Button x:Name="CancelButton" Grid.Column="2" d:Content="{DynamicResource NoButton}" Style="{StaticResource MessageCancelStyle}" Content="{DynamicResource NoButton}" MinWidth="96" MinHeight="28" Height="Auto"
+                        TabIndex="1" Click="CancelButton_Click" HorizontalAlignment="Right"/>
+            </Grid>
+        </Grid>
+    </Border>
+</Window>

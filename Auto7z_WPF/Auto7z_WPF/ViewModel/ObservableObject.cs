@@ -17,7 +17,7 @@ namespace Auto7z_WPF
         protected bool SetProperty<T>(ref T field, T value, [CallerMemberName] string propertyName = null)
         {
             // 值不变就不发通知，免得绑定层白重算一遍；
-            // 需要「相同值也刷新」的场景必须显式传名字并自己调 OnPropertyChanged。
+            // 同值刷新可自行调用 OnPropertyChanged；不在目标属性内调用时需指定属性名。
             if (Equals(field, value)) return false;
 
             field = value;
@@ -67,8 +67,8 @@ namespace Auto7z_WPF
 
         private static T Cast(object parameter)
         {
-            // 参数类型对不上时给 default 而不抛异常：XAML 的 CommandParameter
-            // 是字符串，泛型参数传不进来属于常态，抛异常会让整次点击崩掉。
+            // XAML 中直接写的命令参数可能是字符串，绑定也可以传入其他对象。
+            // 参数为 null 或与 T 不匹配时返回 default(T)，不因强制转换失败而中断点击。
             if (parameter is T typed) return typed;
             if (parameter == null) return default(T);
             return default(T);
