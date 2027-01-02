@@ -77,8 +77,8 @@ namespace Auto7z_WPF
                     // 窗口可能正在关闭，此时恢复状态没有意义。
                 }
 
-                _msgService.ShowError(ex.Message, out string log);
-                _logService.WriteLog(log, LogService.ErrorLevel.Error);
+                _msgService.ShowError(EnumText.GetErrorText("Err_OpenLink", "无法打开链接。请检查默认浏览器设置。"), out string log);
+                _logService.WriteLog(log + " " + TaskErrors.Diagnostic(ex), LogService.ErrorLevel.Error);
             }
         }
     }

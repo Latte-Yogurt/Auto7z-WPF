@@ -50,13 +50,13 @@ namespace Auto7z_WPF.Services
         private static void ExtractResourceIfMissing(string resourcePath, string outputPath)
         {
             if (File.Exists(outputPath) && (File.GetAttributes(outputPath) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException(EnumText.GetErrorText("Err_ComponentLink", "组件路径为链接，未使用或替换：{0}", outputPath));
+                throw TaskErrors.Mark(new IOException(EnumText.GetErrorText("Err_ComponentLink", "组件路径为链接，未使用或替换：{0}", outputPath)), "Err_ComponentLink");
             if (IsComponentUsable(resourcePath, outputPath)) return;
 
             var resourceStream = GetResourceStream(resourcePath);
             if (resourceStream == null)
             {
-                throw new FileNotFoundException(EnumText.GetErrorText("Err_ResourceMissing", "资源未找到: {0}", resourcePath));
+                throw TaskErrors.Mark(new FileNotFoundException(EnumText.GetErrorText("Err_ResourceMissing", "资源未找到: {0}", resourcePath)), "Err_ResourceMissing");
             }
 
             // 先将资源写入本次独占的临时文件。不论复制、探测还是替换失败，都收回它。
@@ -112,11 +112,11 @@ namespace Auto7z_WPF.Services
             }
 
             if ((attributes & FileAttributes.ReparsePoint) != 0)
-                throw new IOException(EnumText.GetErrorText("Err_ComponentLink", "组件路径为链接，未使用或替换：{0}", outputPath));
+                throw TaskErrors.Mark(new IOException(EnumText.GetErrorText("Err_ComponentLink", "组件路径为链接，未使用或替换：{0}", outputPath)), "Err_ComponentLink");
             if ((attributes & FileAttributes.Directory) != 0)
             {
-                throw new IOException(EnumText.GetErrorText("Err_ComponentPathOccupied",
-                    "组件位置被同名目录占用，无法写入 {0}。请移走该目录后重试。", outputPath));
+                throw TaskErrors.Mark(new IOException(EnumText.GetErrorText("Err_ComponentPathOccupied",
+                    "组件位置被同名目录占用，无法写入 {0}。请移走该目录后重试。", outputPath)), "Err_ComponentPathOccupied");
             }
 
             // 旧组件被占用时不能先删后移。替换失败必须让旧文件原样留在原处。
@@ -126,8 +126,8 @@ namespace Auto7z_WPF.Services
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
             {
-                throw new IOException(EnumText.GetErrorText("Err_ComponentReplaceFailed",
-                    "无法替换组件 {0}：旧文件已保留。请关闭正在使用它的程序后重试。", outputPath), ex);
+                throw TaskErrors.Mark(new IOException(EnumText.GetErrorText("Err_ComponentReplaceFailed",
+                    "无法替换组件 {0}：旧文件已保留。请关闭正在使用它的程序后重试。", outputPath), ex), "Err_ComponentReplaceFailed");
             }
         }
 

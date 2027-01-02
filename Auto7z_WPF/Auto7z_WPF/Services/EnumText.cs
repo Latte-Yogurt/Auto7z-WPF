@@ -141,7 +141,8 @@ namespace Auto7z_WPF.Services
         // 先认枚举名，兼容旧配置与英文环境；再按当前语言显示文本反查；都失败才回落默认值。
         public static RuntimeModePreset ParseRuntimeMode(string text)
         {
-            if (!string.IsNullOrWhiteSpace(text))
+            // 非标志预设只接受单值；TryParse 会把逗号分隔的名称按位或成另一个已定义值。
+            if (!string.IsNullOrWhiteSpace(text) && text.IndexOf(',') < 0)
             {
                 // Enum.TryParse 会把任意数字当成有效枚举，必须再用 IsDefined 拦掉未定义值。
                 if (Enum.TryParse(text.Trim(), true, out RuntimeModePreset parsed) && Enum.IsDefined(typeof(RuntimeModePreset), parsed))
@@ -174,7 +175,7 @@ namespace Auto7z_WPF.Services
         // 压缩等级同样先认枚举名，再按当前语言的显示文本反查。
         public static CompressionLevelPreset ParseCompressionLevel(string text)
         {
-            if (!string.IsNullOrWhiteSpace(text))
+            if (!string.IsNullOrWhiteSpace(text) && text.IndexOf(',') < 0)
             {
                 if (Enum.TryParse(text.Trim(), true, out CompressionLevelPreset parsed) && Enum.IsDefined(typeof(CompressionLevelPreset), parsed))
                     return parsed;

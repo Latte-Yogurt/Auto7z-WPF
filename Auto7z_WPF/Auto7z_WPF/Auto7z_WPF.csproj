@@ -30,7 +30,7 @@
     <UpdateRequired>false</UpdateRequired>
     <MapFileExtensions>true</MapFileExtensions>
     <ApplicationRevision>0</ApplicationRevision>
-    <ApplicationVersion>2.6.0.%2a</ApplicationVersion>
+    <ApplicationVersion>2.6.1.%2a</ApplicationVersion>
     <UseApplicationTrust>false</UseApplicationTrust>
     <PublishWizardCompleted>true</PublishWizardCompleted>
     <BootstrapperEnabled>true</BootstrapperEnabled>
@@ -169,6 +169,7 @@
     <Compile Include="Services\MessageService.cs" />
     <Compile Include="Services\PasswordPromptService.cs" />
     <Compile Include="Services\RequestQueue.cs" />
+    <Compile Include="Services\HandoffStore.cs" />
     <Compile Include="Services\WindowHelper.cs" />
   </ItemGroup>
   <ItemGroup>

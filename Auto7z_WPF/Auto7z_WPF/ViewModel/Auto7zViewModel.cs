@@ -46,16 +46,8 @@ namespace Auto7z_WPF
         private string _themeColor = AppConfig.DefaultThemeColor;
         private LogService.ErrorLevel _errorLevel = LogService.ErrorLevel.Warning;
 
-        private int _lastConsolePercent = -1;
-
-        /// <summary>
-        /// 本次任务是否已经往控制台写过「准备中…」。
-        ///
-        /// 与 <see cref="_lastConsolePercent"/> 分开：准备阶段没有有意义的百分比
-        /// （恒为 0），塞进那套去重逻辑里会被后续真正的 0% 顶掉或顶掉它。
-        /// 每进入一次 7-Zip 进度就复位，使同一批里的下一项还能再报一次。
-        /// </summary>
-        private bool _consolePreparingWritten;
+        // 只在当前项内去重；小文件可能只报「准备中」，不能等收到百分比才复位。
+        private ProgressInfo _lastConsoleProgress;
 
         private bool _awaitingPassword;
 

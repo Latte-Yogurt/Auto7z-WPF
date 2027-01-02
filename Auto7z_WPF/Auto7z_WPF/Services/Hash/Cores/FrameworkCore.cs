@@ -15,7 +15,7 @@ namespace Auto7z_WPF.Services
     /// 某个类到底算的是哪个算法，删改某个算法也不必担心动到别人。
     /// 真正共用的只有「怎么喂数据、怎么收尾」这段与算法无关的管道。
     /// </summary>
-    public abstract class FrameworkCore : IHashCore
+    public abstract class FrameworkCore : IHashCore, IDisposable
     {
         private HashAlgorithm _algorithm;
 
@@ -33,11 +33,16 @@ namespace Auto7z_WPF.Services
         /// </summary>
         public void Initialize()
         {
-            if (_algorithm != null)
-            {
-                _algorithm.Dispose();
-            }
+            // 先清空旧引用；新实例创建失败时，批次 finally 也不会重复释放旧实例。
+            Dispose();
             _algorithm = CreateAlgorithm();
+        }
+
+        public void Dispose()
+        {
+            HashAlgorithm previous = _algorithm;
+            _algorithm = null;
+            previous?.Dispose();
         }
 
         public void Append(byte[] buffer, int offset, int count)

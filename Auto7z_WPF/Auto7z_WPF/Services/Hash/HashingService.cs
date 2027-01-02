@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
 namespace Auto7z_WPF.Services
 {
@@ -40,6 +43,12 @@ namespace Auto7z_WPF.Services
         /// </summary>
         public HashBatchResult CalculateDetailed(string[] paths, HashAlgorithmInfo algorithm,
             Action<int> progress, CancellationToken cancellationToken)
+        {
+            return CalculateBatch(paths, algorithm, progress, cancellationToken, null);
+        }
+
+        private static HashBatchResult CalculateBatch(string[] paths, HashAlgorithmInfo algorithm,
+            Action<int> progress, CancellationToken cancellationToken, string manifestPath)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (paths == null || paths.Length == 0) return HashBatchResult.Empty();
@@ -112,8 +121,30 @@ namespace Auto7z_WPF.Services
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            // 清单只保留文件名。目录展开后才能判断重名；独立计算仍返回每一行供诊断。
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool duplicateNames = false;
+            bool existingManifest = manifestPath != null && File.Exists(manifestPath);
+            var destination = existingManifest ? ReadFileIdentity(manifestPath) : default;
+            foreach (string file in files)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!names.Add(Path.GetFileName(file))) duplicateNames = true;
+                if (!existingManifest) continue;
+
+                // 已有目标还要核对展开成员的身份，不能仅靠字符串排除硬链接、短名等别名。
+                if (ReadFileIdentity(file).Equals(destination))
+                    throw ChecksumErrors.Mark(
+                        new ArgumentException("校验清单不能覆盖输入文件。", nameof(manifestPath)),
+                        ChecksumFailure.Conflict);
+            }
+            if (duplicateNames && manifestPath != null)
+                throw ChecksumErrors.Mark(
+                    new InvalidDataException("校验清单中存在重复的文件名，未生成清单。"),
+                    ChecksumFailure.DuplicateNames);
+
             long totalSize = 0;
-            for (int i = 0; i < fileSizes.Count; i++) totalSize += fileSizes[i];
+            for (int i = 0; i < fileSizes.Count; i++) totalSize = AddBytes(totalSize, fileSizes[i]);
 
             var results = new List<string>(files.Count);
             // 记录每个没算出来的文件：调用方据此判断清单是否完整。
@@ -131,8 +162,7 @@ namespace Auto7z_WPF.Services
             //
             // 释放用 try/finally + 运行时判断 IDisposable，而不是给 IHashCore 加接口约束：
             //   ① 不需要显式释放资源的内核不必实现 IDisposable；
-            //   ② FrameworkCore 在重置时会释放前一个框架算法实例并新建一个；
-            //      若内核自身需要在批次结束时释放资源，可实现 IDisposable。
+            //   ② FrameworkCore 在重置时释放前一个实例，批次结束时由 finally 释放最后一个。
             // 这里按「谁实现了就释放谁」处理，两头都不吃亏，且不改变接口契约。
             IHashCore core = target.CreateCore();
             try
@@ -167,7 +197,7 @@ namespace Auto7z_WPF.Services
                                 cancellationToken.ThrowIfCancellationRequested();
 
                                 core.Append(buffer, 0, bytesRead);
-                                processedSize += bytesRead;
+                                processedSize = AddBytes(processedSize, bytesRead);
 
                                 var now = DateTime.UtcNow;
                                 if ((now - lastUi).TotalMilliseconds >= UiRefreshMs)
@@ -216,7 +246,7 @@ namespace Auto7z_WPF.Services
                         // 而它发生在「处理失败文件」的 catch 里，会把一次可恢复的读取失败
                         // 升级成整批计算崩溃，正是本方法最该避免的事。
                         if (i < fileSizes.Count)
-                            processedSize += Math.Max(0L, fileSizes[i] - (processedSize - beforeFile));
+                            processedSize = Math.Max(processedSize, AddBytes(beforeFile, fileSizes[i]));
                         failed.Add(filePath);
                     }
 
@@ -245,7 +275,96 @@ namespace Auto7z_WPF.Services
                 failed.Add(missing);
             }
 
-            return new HashBatchResult(results.ToArray(), failed, changed);
+            return new HashBatchResult(results.ToArray(), failed, changed) { HasDuplicateNames = duplicateNames };
+        }
+
+        // 只查元数据，不申请读取文件内容的权限；句柄共享删除，不改变后续替换或清理的锁语义。
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+            IntPtr security, uint disposition, uint flags, IntPtr template);
+
+        private static (uint Volume, uint High, uint Low) ReadFileIdentity(string path, bool directory = false)
+        {
+            const uint backupSemantics = 0x02000000; // 目录句柄需要 FILE_FLAG_BACKUP_SEMANTICS。
+            uint flags = FileSystemHelper.FileFlagOpenReparsePoint | (directory ? backupSemantics : 0);
+            using (var handle = CreateFileW(path, 0, FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero,
+                FileSystemHelper.OpenExisting, flags, IntPtr.Zero))
+            {
+                if (handle.IsInvalid || !NtfsFileGuard.GetFileInformationByHandle(handle, out var info)
+                    || (info.FileAttributes & (uint)FileAttributes.ReparsePoint) != 0
+                    || ((info.FileAttributes & (uint)FileAttributes.Directory) != 0) != directory)
+                    throw ChecksumErrors.Mark(
+                        new IOException("无法确认校验清单与输入路径的文件系统身份。"),
+                        ChecksumFailure.Identity);
+                return (info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow);
+            }
+        }
+
+        // 只生成比较键，绝不把去掉扩展前缀的结果用于读写。普通相对路径、斜杠和点段
+        // 已经由调用处的 GetFullPath 解析；扩展路径不保证做过这些处理，不能再按普通语义猜测。
+        private static string ManifestPathKey(string fullPath, out int rootLength)
+        {
+            const string extendedUnc = @"\\?\UNC\";
+            ArgumentException InvalidPath() => ChecksumErrors.Mark(
+                new ArgumentException("校验路径必须能明确解析为普通或扩展的盘符绝对路径或 UNC 路径。"),
+                ChecksumFailure.InvalidPath);
+
+            bool extended = fullPath.StartsWith(@"\\?\", StringComparison.Ordinal);
+            bool unc = extended ? fullPath.StartsWith(extendedUnc, StringComparison.OrdinalIgnoreCase)
+                : fullPath.StartsWith(@"\\", StringComparison.Ordinal);
+            // GetDirectoryNameLongPathSafe 在 250 字符起去前缀，仅识别大写 UNC；
+            // 其它拼写会把共享路径的父目录变成相对路径，不能用它检查祖先或放临时件。
+            if (unc && extended && fullPath.Length >= 250 && !fullPath.StartsWith(extendedUnc, StringComparison.Ordinal))
+                throw InvalidPath();
+            int start = extended ? (unc ? extendedUnc.Length : 4) : (unc ? 2 : 0);
+            if (!unc)
+            {
+                if (fullPath.Length < start + 3 || fullPath[start + 1] != ':' || fullPath[start + 2] != '\\'
+                    || !((fullPath[start] >= 'A' && fullPath[start] <= 'Z') || (fullPath[start] >= 'a' && fullPath[start] <= 'z')))
+                    throw InvalidPath();
+            }
+
+            string[] parts = fullPath.Substring(unc ? start : start + 3).Split('\\');
+            if (unc && (parts.Length < 2 || parts[1].Length == 0)) throw InvalidPath();
+            rootLength = unc ? start + parts[0].Length + 1 + parts[1].Length : start + 3;
+            char[] forbidden = Path.GetInvalidFileNameChars();
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i];
+                if (i == parts.Length - 1 && part.Length == 0) break;
+                if (part.Length == 0 || part.IndexOfAny(forbidden) >= 0 || part.EndsWith(".", StringComparison.Ordinal)
+                    || part.EndsWith(" ", StringComparison.Ordinal)
+                    || ((!unc || i >= 2) && Regex.IsMatch(part, @"^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)",
+                        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)))
+                    throw InvalidPath();
+            }
+
+            // 两侧都带一个尾分隔符：同一路径和子项命中，foo 与 foobar 不命中。
+            return (unc ? @"\\" : "") + fullPath.Substring(start).TrimEnd('\\') + "\\";
+        }
+
+        // Directory.Exists 会把探测失败也当作 false。只有明确缺失时才允许略过该层。
+        private static bool IsManifestDirectory(string path)
+        {
+            try { return (File.GetAttributes(path) & FileAttributes.Directory) != 0; }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+        }
+
+        // 新清单没有自己的文件 ID。只在输入含目录时查一次目标父链，补足短名等非词法别名。
+        private static HashSet<(uint, uint, uint)> ReadManifestParents(string path, int rootLength, CancellationToken token)
+        {
+            var parents = new HashSet<(uint, uint, uint)>();
+            int end = path.LastIndexOf('\\');
+            while (end >= rootLength - 1)
+            {
+                token.ThrowIfCancellationRequested();
+                string parent = path.Substring(0, Math.Max(rootLength, end));
+                if (IsManifestDirectory(parent)) parents.Add(ReadFileIdentity(parent, true));
+                if (end <= rootLength) break;
+                end = path.LastIndexOf('\\', end - 1);
+            }
+            return parents;
         }
 
         /// <summary>
@@ -287,12 +406,17 @@ namespace Auto7z_WPF.Services
             return average < SmallFileThreshold ? SmallFileBufferSize : BufferSize;
         }
 
+        // 总量和已处理量只用于进度。超过 long 上限时饱和，不能回绕成负值。
+        private static long AddBytes(long size, long count)
+        {
+            return count > long.MaxValue - size ? long.MaxValue : size + count;
+        }
+
         private static int GetPercent(long processed, long total)
         {
-            if (total <= 0) return 100;
-            int percent = (int)(processed * 100 / total);
-            if (percent < 0) return 0;
-            return percent > 100 ? 100 : percent;
+            if (total <= 0 || processed >= total) return 100;
+            if (processed <= 0) return 0;
+            return (int)(processed * 100m / total);
         }
 
         /// <summary>
@@ -304,7 +428,7 @@ namespace Auto7z_WPF.Services
         /// 那样谁也没法用它校验一整套包。
         /// </summary>
         /// <param name="producedFiles">本次产出的全部文件，按顺序列入清单。</param>
-        /// <param name="checksumFilePath">要写出的清单路径。</param>
+        /// <param name="checksumFilePath">要写出的清单路径，不能与输入相同或位于输入目录内。</param>
         /// <param name="algorithm">要用的算法；为空时退回默认算法。</param>
         /// <param name="progress">进度回调，可为 null。</param>
         /// <param name="cancellationToken">取消标记。</param>
@@ -325,13 +449,42 @@ namespace Auto7z_WPF.Services
             foreach (string file in producedFiles)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (!string.IsNullOrWhiteSpace(file)) paths.Add(file);
+                if (!string.IsNullOrWhiteSpace(file)) paths.Add(Path.GetFullPath(file));
             }
             cancellationToken.ThrowIfCancellationRequested();
             // 公开入口的空请求仍是空操作。交付后的收集异常即使零项也必须走旧清单三态。
             if (paths.Count == 0 && collectionComplete) return HashBatchResult.Empty();
 
-            HashBatchResult batch = CalculateDetailed(paths.ToArray(), algorithm, progress, cancellationToken);
+            // 先固定绝对目标，避免进度回调改变当前目录。即使路径缺失或枚举失败、最终零行，
+            // 也不能把输入或其子项当成旧清单清理。遇到重解析路径或无法确认时保守拒绝。
+            checksumFilePath = Path.GetFullPath(checksumFilePath);
+            string manifestKey = ManifestPathKey(checksumFilePath, out int rootLength);
+            if (FileSystemHelper.HasReparsePointAncestor(checksumFilePath))
+                throw ChecksumErrors.Mark(
+                    new IOException("无法确认校验清单路径的安全性。"),
+                    ChecksumFailure.UnsafeManifest);
+            HashSet<(uint, uint, uint)> parents = null;
+            foreach (string path in paths)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string inputKey = ManifestPathKey(path, out _);
+                if (manifestKey.StartsWith(inputKey, StringComparison.OrdinalIgnoreCase))
+                    throw ChecksumErrors.Mark(
+                        new ArgumentException("校验清单不能覆盖输入或位于输入目录内。", nameof(checksumFilePath)),
+                        ChecksumFailure.Conflict);
+                if (FileSystemHelper.HasReparsePointAncestor(path))
+                    throw ChecksumErrors.Mark(
+                        new IOException("无法确认校验输入路径的安全性。"),
+                        ChecksumFailure.UnsafeInput);
+                if (!IsManifestDirectory(path)) continue;
+                if (parents == null) parents = ReadManifestParents(checksumFilePath, rootLength, cancellationToken);
+                if (parents.Contains(ReadFileIdentity(path, true)))
+                    throw ChecksumErrors.Mark(
+                        new ArgumentException("校验清单不能位于输入目录内。", nameof(checksumFilePath)),
+                        ChecksumFailure.Conflict);
+            }
+
+            HashBatchResult batch = CalculateBatch(paths.ToArray(), algorithm, progress, cancellationToken, checksumFilePath);
             batch.CollectionIncomplete = !collectionComplete;
 
             // 只写一份，且把全部行一次写进去；单文件时与旧行为完全一致。
@@ -392,34 +545,11 @@ namespace Auto7z_WPF.Services
                 return StaleManifestOutcome.RemovalFailed;
             }
 
-            // 第二步：把占用这个路径的东西删掉。
-            //
-            // 顺序很重要：**先判断是不是目录，再处理只读属性**。
-            // 反过来的话，一个带只读属性的同名目录会被先摘掉只读位、再被判定为「目录不动」——
-            // 目录虽然保住了，属性却被我们改了。那不是我们的东西，一个字节都不该动。
+            // 第二步：不改旧件属性。目录、只读文件和重解析点都保留，报告清理失败。
             try
             {
-                if ((attributes & FileAttributes.Directory) == FileAttributes.Directory)
-                {
-                    // 本该是校验清单的位置上是一个目录。不替用户删目录、也不替用户改属性 ——
-                    // 里面的内容与本程序无关，删了就是数据丢失，改属性同样是越界。
+                if ((attributes & (FileAttributes.Directory | FileAttributes.ReadOnly | FileAttributes.ReparsePoint)) != 0)
                     return StaleManifestOutcome.RemovalFailed;
-                }
-
-                if ((attributes & FileAttributes.ReadOnly) == FileAttributes.ReadOnly)
-                {
-                    // 到这里已确认是文件，摘掉只读位是删除的前置动作，属于分内之事。
-                    // 改不动属性就照样尝试删除，真正的失败会在下面暴露。
-                    try
-                    {
-                        File.SetAttributes(checksumFilePath, FileAttributes.Normal);
-                    }
-                    catch
-                    {
-                        // 摘不掉只读位不单独上报：下面的删除会给出真正的失败原因，
-                        // 此处再报一次只会让同一个问题出现两条日志。
-                    }
-                }
 
                 File.Delete(checksumFilePath);
             }

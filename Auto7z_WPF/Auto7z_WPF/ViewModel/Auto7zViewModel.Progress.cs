@@ -1,5 +1,4 @@
 using System;
-using System.IO;
 using Auto7z_WPF.Models;
 using Auto7z_WPF.Services;
 
@@ -21,51 +20,24 @@ namespace Auto7z_WPF
         private static void WriteConsoleText(string text, bool newLine)
         {
             if (text == null || (!newLine && text.Length == 0)) return;
-
-            try
-            {
-                var encoding = Console.OutputEncoding;
-                if (encoding == null || encoding.CodePage == 65001)
-                {
-                    if (newLine) Console.WriteLine(text);
-                    else Console.Write(text);
-                    return;
-                }
-
-                string payload = newLine ? text + Environment.NewLine : text;
-                byte[] bytes = encoding.GetBytes(payload);
-                using (Stream stdout = Console.OpenStandardOutput())
-                {
-                    stdout.Write(bytes, 0, bytes.Length);
-                    stdout.Flush();
-                }
-            }
-            catch
-            {
-                try
-                {
-                    if (newLine) Console.WriteLine(text);
-                    else Console.Write(text);
-                }
-                catch
-                {
-                    // 连标准流都写不进去（控制台已关闭）时只能丢弃这行输出。
-                }
-            }
+            // 与帮助和诊断共用绑定后的 Console.Out，不能按控制台代码页另写重定向流。
+            if (newLine) Console.WriteLine(text);
+            else Console.Write(text);
         }
 
         #endregion
         #region 进度文案生成
         private void WriteConsoleProgress(ProgressInfo info)
         {
-            // 准备阶段是**一次性**提示，不走「百分比去重」那条路：
-            // 它没有百分比（恒为 0），去重逻辑会把它和真正的 0% 混为一谈。
+            if (_awaitingPassword) return;
+
+            // 准备提示不看百分比；真正的 0% 和跨阶段的相同百分比仍需显示。
+            var last = _lastConsoleProgress;
+            if (last?.Stage == info.Stage && (info.Stage == ProgressStage.Preparing || last.Percent == info.Percent)) return;
+
             if (info.Stage == ProgressStage.Preparing)
             {
-                if (_awaitingPassword) return;
-                if (_consolePreparingWritten) return;
-
-                _consolePreparingWritten = true;
+                _lastConsoleProgress = info;
                 WriteConsoleLine(GetStageText(ProgressStage.Preparing));
                 return;
             }
@@ -77,15 +49,7 @@ namespace Auto7z_WPF
                 return;
             }
 
-            if (_awaitingPassword) return;
-
-            // 进入真正的 7-Zip 进度后，准备阶段的那句已经过时了；
-            // 这里清掉标志，让同一批里的**下一项**还能再报一次准备中。
-            _consolePreparingWritten = false;
-
-            if (_lastConsolePercent == info.Percent) return;
-            _lastConsolePercent = info.Percent;
-
+            _lastConsoleProgress = info;
             string template = GetProgressTextTemplate(info.Stage);
             WriteConsoleLine(string.Format(template, info.Percent));
         }

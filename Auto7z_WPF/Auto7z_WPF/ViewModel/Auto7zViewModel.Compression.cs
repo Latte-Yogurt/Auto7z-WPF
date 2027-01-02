@@ -12,6 +12,15 @@ namespace Auto7z_WPF
         // 只有压缩命令逐步通过 AcceptCompressionOutput 门禁后，摘要取消文案才可声称归档完整保留。
         // 该事实按每次 StartCompressCore 复位，避免失败批次沿用上一份成功批次的状态。
         private bool _compressionStageSucceeded;
+        private TaskStateService.CompressionFinish _checksumFinish;
+        private string _checksumVolumeWarning;
+
+        private void FinishOutputTask()
+        {
+            if (_checksumFinish == null) TaskStateService.MarkTaskFinished();
+            else _checksumFinish.Retry();
+        }
+
         #region 压缩分发
         private void CompressFiles(PendingFileBatch batch, Action<ProgressInfo> report)
         {
@@ -21,6 +30,9 @@ namespace Auto7z_WPF
             try
             {
                 CompressFilesCore(batch, report);
+                // 分别压缩也要等整批汇总后再显示首个卷号警告，避免被完成文案覆盖或盖住失败。
+                if (_checksumVolumeWarning != null && IsResultWarning)
+                    SetResult(_checksumVolumeWarning, ResultSeverity.Warning);
                 if (failureBeforeCompression && !LastTaskFailed)
                 {
                     // 最后一项压缩成功不代表混合批次全部成功。控制台与窗口显示同一批次结论。
@@ -31,6 +43,7 @@ namespace Auto7z_WPF
             }
             finally
             {
+                _checksumVolumeWarning = null;
                 LastTaskFailed |= failureBeforeCompression;
             }
         }
@@ -109,6 +122,7 @@ namespace Auto7z_WPF
 
         private void StartCompress(PendingFileBatch batch, Action<ProgressInfo> report)
         {
+            _checksumFinish = null;
             try
             {
                 StartCompressCore(batch, report);
@@ -116,7 +130,7 @@ namespace Auto7z_WPF
             finally
             {
                 // 单个输出目录就是一个持久化 job，不能等整批全部完成才释放锁。
-                TaskStateService.MarkTaskFinished();
+                FinishOutputTask();
             }
         }
 
@@ -160,7 +174,15 @@ namespace Auto7z_WPF
                 return;
             }
 
+            var finish = new TaskStateService.CompressionFinish(outputDirectory);
             string archivePath = FileSystemHelper.MakeUniqueFilePath(outputDirectory, archiveName);
+            if (!string.Equals(archivePath, Path.Combine(outputDirectory, archiveName), StringComparison.Ordinal))
+            {
+                // 登记后有其他文件或目录占位，不能改名偏离计划，也不能按失败产物清理。
+                FailWithError(TaskErrors.Mark(new IOException(EnumText.GetErrorText("Err_ArchivePathOccupied",
+                    "归档或中间文件路径已被占用，未启动压缩：{0}", archiveName)), "Err_ArchivePathOccupied"), report);
+                return;
+            }
 
             IDisposable inputList = null;
             try
@@ -171,7 +193,7 @@ namespace Auto7z_WPF
                     commands = _sevenZipService.BuildTaskCompressCommands(
                         batch.Files.Select(f => f.Path).ToArray(), runtimeConfig, archivePath, out inputList);
                     if (commands.Count == 0)
-                        throw new ArgumentException(EnumText.GetErrorText("Err_BuildCompressCommand", "无法构建压缩命令"));
+                        throw TaskErrors.Mark(new ArgumentException(EnumText.GetErrorText("Err_BuildCompressCommand", "无法构建压缩命令")), "Err_BuildCompressCommand");
                 }
                 catch (Exception ex)
                 {
@@ -191,7 +213,13 @@ namespace Auto7z_WPF
 
             if (GenerateSHA256)
             {
-                WriteChecksumFiles(archivePath, outputDirectory, report);
+                // 命令验收不等于崩溃保护已收尾；在枚举、计算或写清单之前确认本轮正常结案。
+                _checksumFinish = finish;
+                if (finish.TryFinishBeforeChecksum())
+                    WriteChecksumFiles(archivePath, outputDirectory, report);
+                else
+                    ReportChecksumWarning(EnumText.GetErrorText("Log_ChecksumFinishUnconfirmed",
+                        "压缩任务收尾未能完全确认，已跳过校验，未生成新校验清单：{0}", archivePath));
             }
 
             report(new ProgressInfo(100, ProgressStage.Finished));
@@ -235,8 +263,8 @@ namespace Auto7z_WPF
             if (!_sevenZipService.ArchiveExists(path))
             {
                 TaskStateService.CleanupFailedCompression(directory);
-                FailWithError(new FileNotFoundException(EnumText.GetErrorText("Err_ArchiveNotCreated",
-                    "压缩命令已结束，但未生成压缩文件：{0}", path)), report);
+                FailWithError(TaskErrors.Mark(new FileNotFoundException(EnumText.GetErrorText("Err_ArchiveNotCreated",
+                    "压缩命令已结束，但未生成压缩文件：{0}", path)), "Err_ArchiveNotCreated"), report);
                 return false;
             }
 
@@ -249,7 +277,13 @@ namespace Auto7z_WPF
             _logService.WriteLog(detail, LogService.ErrorLevel.Warning);
             if (integrity == ArchiveIntegrity.Incomplete) TaskStateService.CleanupFailedCompression(directory);
             if (CurrentToken.IsCancellationRequested) FailFromCommand(result, report, cancelled: true);
-            else FailWithError(new InvalidDataException(detail), report);
+            else
+            {
+                string displayMessage = integrity == ArchiveIntegrity.Incomplete
+                    ? EnumText.GetErrorText("Err_ArchiveIncomplete", "压缩文件不完整，请勿使用该产物：{0}", path)
+                    : EnumText.GetErrorText("Err_ArchiveIntegrityUnknown", "无法确认压缩文件是否完整，已保留产物供检查：{0}", path);
+                FailWithErrorCore(new InvalidDataException(detail), report, displayMessage);
+            }
             return false;
         }
 

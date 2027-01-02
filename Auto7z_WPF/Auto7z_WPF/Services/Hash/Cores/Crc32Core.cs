@@ -27,6 +27,8 @@ namespace Auto7z_WPF.Services
         public void Append(byte[] buffer, int offset, int count)
         {
             if (buffer == null || count <= 0) return;
+            if (offset < 0 || offset > buffer.Length) throw new System.ArgumentOutOfRangeException(nameof(offset));
+            if (count > buffer.Length - offset) throw new System.ArgumentOutOfRangeException(nameof(count));
 
             uint crc = (uint)_crc;
             int end = offset + count;

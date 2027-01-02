@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using System.Windows;
 
 namespace Auto7z_WPF
@@ -11,6 +12,8 @@ namespace Auto7z_WPF
     public partial class App : Application
     {
         private SingleInstanceService _singleInstance;
+        private RequestQueue _shellRequests;
+        private RequestQueue _mainRequests;
 
         static App()
         {
@@ -57,9 +60,12 @@ namespace Auto7z_WPF
             // 图形入口的拖拽判据：有路径就算（父进程是 explorer 即拖拽；
             // 从快捷方式带路径启动同样期望无主窗口流程）。
             bool dragAndDrop = paths.Count > 0;
+            // 普通 GUI 路径和主窗拖入一样，未指定模式时留给接收端在出队时决定。
+            string handoffMode = fromShell ? mode ?? ShellCommandService.SwitchAuto : mode;
 #else
             // 命令行入口：父进程是 explorer 才算拖拽 —— 用户自己敲命令时不该走无主窗口流程。
             bool dragAndDrop = LaunchContext.IsDragAndDrop(paths.Count > 0);
+            string handoffMode = mode ?? ShellCommandService.SwitchAuto;
 #endif
 
             // 显式帮助只打印用法，即使还传入了路径，也不能转交或启动任务。
@@ -101,6 +107,9 @@ namespace Auto7z_WPF
                 ConsoleAttach.HideOwnConsoleWindow();
             }
 #endif
+
+            // 先完成附加/隐藏再绑定最终句柄；重定向与是否借到父控制台无关。
+            if (consoleSemantics || paths.Count > 0) ConsoleAttach.BindOutputStreams();
 
             // 便携状态不读配置，只看磁盘（程序目录旁有没有 .config 目录），避免自相矛盾。
             //
@@ -156,7 +165,7 @@ namespace Auto7z_WPF
             // 误判成「任务成功」，那比失败更坏。
             if (consoleSemantics)
             {
-                RunConsolePipeline(paths.ToArray(), mode, register, unregister, help, fromShell,
+                RunConsolePipeline(paths.ToArray(), handoffMode, register, unregister, help, fromShell,
                     unknownSwitches, conflictingSwitches, dragAndDrop);
                 return;
             }
@@ -171,7 +180,7 @@ namespace Auto7z_WPF
                     Shutdown();
                     return;
                 }
-                if (!TakeOverOrExit(paths.ToArray(), mode, shellMenuSemantics)) return;
+                if (!TakeOverOrExit(paths.ToArray(), handoffMode, shellMenuSemantics)) return;
             }
 
             string currentDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
@@ -208,7 +217,7 @@ namespace Auto7z_WPF
         /// 这正是脚本需要的那个信号。
         /// </summary>
         /// <param name="paths">解析出的待处理路径。</param>
-        /// <param name="mode">模式开关（-a / -z / -uz），未指定为 null。</param>
+        /// <param name="mode">模式开关（-a / -z / -uz），控制台入口默认 -a。</param>
         /// <param name="register">是否要求注册右键菜单。</param>
         /// <param name="unregister">是否要求注销右键菜单。</param>
         /// <param name="help">是否要求打印用法。</param>
@@ -296,17 +305,19 @@ namespace Auto7z_WPF
         }
 
         // true 只有一种含义：本线程已重新取得单实例权，可以进入本地任务。
-        // 接收进程的当前目录、界面模式都可能不同。交接前按发送端语义固定输入。
+        // 固定发送端的绝对路径；未指定模式的 GUI 请求不能提前按 Auto 归并分卷。
         private bool TakeOverOrExit(string[] paths, string mode, bool interactive)
         {
-            var normalized = ArchiveBatchPlan.PrepareHandoff(paths, ShellCommandService.ParseOperationMode(mode));
+            OperationMode? selected = mode == null ? (OperationMode?)null : ShellCommandService.ParseOperationMode(mode);
+            var normalized = ArchiveBatchPlan.PrepareHandoff(paths, selected);
             if (normalized.Length == 0)
             {
-                Console.WriteLine(EnumText.GetErrorText("Err_InputNotFound", "找不到指定的文件或目录：{0}", string.Join("; ", paths)));
+                Console.WriteLine(ShellRegistrationService.GetConsoleText(
+                    "Err_InputNotFound", "找不到指定的文件或目录：{0}"), string.Join("; ", paths));
                 Shutdown(2);
                 return false;
             }
-            var result = _singleInstance.HandOffOrAcquire(normalized, mode ?? "-a");
+            var result = _singleInstance.HandOffOrAcquire(normalized, mode);
             if (result == HandoffResult.LocalOwner) return true;
             if (result != HandoffResult.Accepted)
             {
@@ -316,7 +327,8 @@ namespace Auto7z_WPF
             // ACK 仅表示已入队；任务执行结果仍由接收端报告。
             int skipped = paths.Length - normalized.Length;
             if (skipped > 0)
-                Console.WriteLine(EnumText.GetErrorText("Log_InputRejected", "{0} 个输入路径不存在或不可访问，已跳过", skipped));
+                Console.WriteLine(ShellRegistrationService.GetConsoleText(
+                    "Log_InputRejected", "{0} 个输入路径不存在或不可访问，已跳过"), skipped);
             Shutdown(skipped == 0 ? 0 : 1);
             return false;
         }
@@ -368,31 +380,127 @@ namespace Auto7z_WPF
             }
 
             var runner = new ConsoleTaskRunner(viewModel);
-            runner.RunPrepared(mode);
+            // CLI 只代收，绝不在此进程消费外来任务（包括旧待办），也不借用脚本的标准流。
+            // 仅交互会话开放收件；退出只等本批和现有的有界协议收尾，不等下一位消费者。
+            using (var incoming = new RequestQueue())
+            {
+                try
+                {
+                    if (Environment.UserInteractive) Listen(incoming, incoming.Defer);
+                    runner.RunPrepared(mode);
+                }
+                finally
+                {
+                    incoming.Seal();
+                    _singleInstance.Dispose();
+                }
+            }
 
             // 用 Shutdown 而不是 Environment.Exit：日志与配置才有机会正常落盘。
-            _singleInstance.Dispose();
             Shutdown(viewModel.LastTaskFailed || someInputRejected ? 1 : 0);
             return;
         }
 
+        private void Listen(RequestQueue requests, Func<Guid, string[], string, bool> commit)
+        {
+            try
+            {
+                requests.Attach();
+                _singleInstance.StartDurableListener(commit);
+            }
+            catch (Exception error)
+            {
+                // 本批仍可运行，未就绪或不能核验持久化的请求不得回 OK。
+                HandoffStore.Report("listener", error);
+            }
+        }
+
         private void RunFromShellMenu(string[] paths, string mode)
         {
+            // 进度窗、询问窗只属于本批。第一扇窗关闭不能带走尚未消费的后续请求。
+            ShutdownMode = ShutdownMode.OnExplicitShutdown;
             var viewModel = new Auto7zViewModel();
             viewModel.LoadConfig();
             WindowTheme.Publish(viewModel.ThemeMode, viewModel.ThemeColor,
                 Appearance.IsDark(viewModel.ThemeMode, viewModel.ThemeMode == "Auto" && Appearance.ReadSystemDark()));
             viewModel.ApplyLanguage();
 
-            viewModel.CurrentOperationMode = ShellCommandService.ParseOperationMode(mode);
+            var requests = new RequestQueue();
+            _shellRequests = requests;
+            requests.Enqueue(paths, mode);
 
-            var runner = new ShellMenuTaskRunner(viewModel);
-            runner.Run(paths, mode);
+            // 监听线程只提交快照。外层 STA 在 Run 真正完成后才取下一批；
+            // 即使密码窗或进度窗在泵消息也不会启动第二个 worker。
+            bool firstBatch = true;
+            bool anyValidInput = false;
+            bool anySkipped = false;
+            bool anyFailed = false;
+            bool interrupted = false;
+            // 领取失败时请求已出队，Seal 的计数不能代替票据状态；回调只记标记，不触碰 UI。
+            int receiptUncertain = 0;
+            void OnReceiptUncertain() => Interlocked.Exchange(ref receiptUncertain, 1);
+            requests.ReceiptUncertain += OnReceiptUncertain;
+            try
+            {
+                Listen(requests, requests.Receive);
+                while (!Dispatcher.HasShutdownStarted && requests.TryTakeOrSeal(out string[] files, out string batchMode))
+                {
+                    try
+                    {
+                        if (!firstBatch)
+                        {
+                            // 不复用密码、取消、进度及错误状态；全局主题和语言只在首批发布。
+                            viewModel = new Auto7zViewModel();
+                            viewModel.LoadConfig();
+                        }
+                        firstBatch = false;
+                        viewModel.CurrentOperationMode = ShellCommandService.ParseOperationMode(batchMode);
+                        var runner = new ShellMenuTaskRunner(viewModel)
+                        {
+                            WaitInterrupted = () => { interrupted = true; requests.Seal(); }
+                        };
+                        runner.Run(files, batchMode);
+                        bool failed = runner.Failed || viewModel.LastTaskFailed;
+                        bool skipped = !viewModel.HasPendingFiles || viewModel.LastRejectedInputCount > 0;
+                        requests.Finish(failed || skipped, viewModel.LastTaskCancelled);
+                        anyValidInput |= viewModel.HasPendingFiles;
+                        anySkipped |= skipped;
+                        anyFailed |= failed || viewModel.LastTaskCancelled;
+                    }
+                    catch (Exception ex) when (!interrupted)
+                    {
+                        requests.Finish(true, false);
+                        // 记录整次运行的失败，但本批异常不能丢掉其余请求。
+                        anyFailed = true;
+                        new LogService().WriteLog(EnumText.GetErrorText("Log_TaskException", "任务执行异常：{0}", ex.Message),
+                            LogService.ErrorLevel.Error);
+                    }
+                }
+            }
+            finally
+            {
+                requests.ReceiptUncertain -= OnReceiptUncertain;
+            }
 
+            int pending = requests.Seal();
+            if (interrupted || pending > 0)
+                new LogService().WriteLog($"小窗任务等待中止，未启动或提交中的批次：{pending}。请在主窗口核对待处理队列。", LogService.ErrorLevel.Error);
+            _shellRequests = null;
             _singleInstance.Dispose();
-            Shutdown(!viewModel.HasPendingFiles ? 2
-                : runner.Failed || viewModel.LastTaskFailed || viewModel.LastRejectedInputCount > 0 ? 1 : 0);
-            return;
+            requests.Dispose();
+            bool uncertain = Volatile.Read(ref receiptUncertain) != 0;
+            if (uncertain)
+            {
+                HandoffStore.Report("小窗无法确认请求领取或结案，请核对主窗口待处理队列和输出，勿直接重复提交。");
+                string message = EnumText.GetErrorText("Queue_Unavailable",
+                    "无法确认待处理队列状态。请核对主窗口和输出，勿直接重复提交。");
+                if (!Dispatcher.HasShutdownStarted && Environment.UserInteractive)
+                    MessageBox.Show(message, "Auto7z", MessageBoxButton.OK, MessageBoxImage.Warning);
+                else Console.Error.WriteLine(message);
+            }
+            // 所有批次都没有可用输入才返回 2；只要有任务运行，跳过整批也算部分失败。
+            bool unsuccessful = uncertain || interrupted || pending > 0 || anyFailed || (anyValidInput && anySkipped);
+            if (!Dispatcher.HasShutdownStarted) Shutdown(unsuccessful ? 1 : anyValidInput ? 0 : 2);
         }
 
         /// <summary>
@@ -439,7 +547,8 @@ namespace Auto7z_WPF
             //
             // 交接里带着模式：右键「解压」送进来的 -uz 必须在接收方也生效，
             // 否则界面停在压缩模式时，这批路径会被压成包。
-            _singleInstance.StartQueueListener(mainWindow.TryEnqueueFiles);
+            _mainRequests = mainWindow.Incoming;
+            mainWindow.StartReceiving(_singleInstance);
         }
 
         private void CheckInstallDirectory(string currentDir)
@@ -454,7 +563,7 @@ namespace Auto7z_WPF
                 {
                     new LogService().WriteLog(
                         EnumText.GetErrorText("Log_InstallDirNotWritable",
-                            "程序所在目录不可写（不影响运行，组件与配置均写入 %LOCALAPPDATA%\\Auto7z）：{0}", currentDir),
+                            "程序所在目录不可写：{0}；当前数据目录：{1}", currentDir, AppPaths.DataDirectory),
                         LogService.ErrorLevel.Warning);
                 }
             }
@@ -466,7 +575,10 @@ namespace Auto7z_WPF
 
         protected override void OnExit(ExitEventArgs e)
         {
-            _singleInstance?.Dispose();
+            // 外部退出可能嵌套在进度窗的消息泵中；此时先封闸，仍由等待 worker 的启动线程收尾。
+            if (_shellRequests != null) _shellRequests.Seal();
+            else _singleInstance?.Dispose();
+            _mainRequests?.Dispose();
 
             // 右键菜单模式没有主窗口，走不到 ViewModel.OnClosing，只能在这里兜底：
             // 否则程序退出后 7z.exe 仍在后台跑，既占 CPU 也会锁住没删干净的半成品目录。

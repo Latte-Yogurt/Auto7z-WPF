@@ -6,6 +6,28 @@ using System.Threading;
 
 namespace Auto7z_WPF.Services
 {
+    internal enum ChecksumFailure
+    {
+        ReadOnly, Conflict, DuplicateNames, Identity, InvalidPath, UnsafeManifest, UnsafeInput
+    }
+
+    // 只标记自有异常。保留 API 的异常类型、消息和参数名，由展示层按当前语言解释原因。
+    internal static class ChecksumErrors
+    {
+        private const string ReasonKey = "Auto7z_WPF.ChecksumFailure";
+
+        internal static T Mark<T>(T error, ChecksumFailure reason) where T : Exception
+        {
+            error.Data[ReasonKey] = reason;
+            return error;
+        }
+
+        internal static ChecksumFailure? GetReason(Exception error)
+        {
+            return error.Data[ReasonKey] as ChecksumFailure?;
+        }
+    }
+
     /// <summary>
     /// 校验文本的格式化和写入。ToHex 生成小写十六进制，
     /// FormatLine 按「值 + 空格 + * + 文件名」组行，路径由调用方剥除。
@@ -44,7 +66,7 @@ namespace Auto7z_WPF.Services
         /// <summary>
         /// 把一批行写出。默认 UTF-8 无 BOM：GBK 遇到非中文字符集的文件名会产生乱码/丢字，
         /// 而 BOM 会让不少校验解析软件把首行哈希当成无效内容。
-        /// 只在提交前处理目标只读位；取消后不回滚已完成的替换。
+        /// 不替换只读目标；取消后不回滚已完成的替换。
         /// </summary>
         public static void Write(string path, IEnumerable<string> lines, Encoding encoding = null)
         {
@@ -89,11 +111,14 @@ namespace Auto7z_WPF.Services
                 if (File.Exists(path))
                 {
                     FileAttributes attributes = File.GetAttributes(path);
-                    File.SetAttributes(tempPath, attributes & ~FileAttributes.ReadOnly);
-                    // 提交线：从调整目标属性到替换是同一步；发布后不检查取消、不回滚。
                     cancellationToken.ThrowIfCancellationRequested();
                     if ((attributes & FileAttributes.ReadOnly) != 0)
-                        File.SetAttributes(path, FileAttributes.Normal);
+                        throw ChecksumErrors.Mark(
+                            new UnauthorizedAccessException("校验清单为只读，未替换原文件。"),
+                            ChecksumFailure.ReadOnly);
+                    File.SetAttributes(tempPath, attributes);
+                    // 提交线：发布后不检查取消、不回滚。
+                    cancellationToken.ThrowIfCancellationRequested();
                     File.Replace(tempPath, path, null);
                 }
                 else

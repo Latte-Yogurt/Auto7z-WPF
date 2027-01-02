@@ -108,7 +108,7 @@ namespace Auto7z_WPF.Services
 
         #region 入口
         /// <summary>
-        /// 进程入口。由 Auto7z_WPF.Watchdog.csproj 的 StartupObject 指到这里。
+        /// 看门狗工程定义 WATCHDOG_ENTRY，并将 App.xaml 改为 Page，避免生成另一个 Main。
         ///
         /// 退出码语义（只在被脚本直接调用时有意义，产品不看它）：
         ///   0 = 未报告拉起恢复实例，包括参数不全、无法核实、没有匹配锁或拉起失败等
@@ -633,7 +633,7 @@ namespace Auto7z_WPF.Services
                     FileName = target,
                     UseShellExecute = true,
                     WorkingDirectory = directory
-                });
+                })?.Dispose();
             }
             catch
             {

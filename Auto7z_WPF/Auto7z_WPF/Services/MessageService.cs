@@ -26,9 +26,14 @@ namespace Auto7z_WPF.Services
         /// <param name="logMessage">拼好的日志文案。</param>
         public void ShowError(string detail, out string logMessage)
         {
-            SystemSounds.Hand.Play();
             logMessage = FormatError(detail);
-            Show(logMessage, ErrorTitleKey, "Error");
+            ShowErrorMessage(logMessage, logTimeout: true);
+        }
+
+        internal void ShowErrorMessage(string message, bool logTimeout)
+        {
+            SystemSounds.Hand.Play();
+            Show(message, ErrorTitleKey, "Error", logTimeout);
         }
 
         internal static string FormatError(string detail) => Compose(ErrorHeadingKey, "Error: ", detail);
@@ -163,7 +168,7 @@ namespace Auto7z_WPF.Services
         #endregion
 
         #region 提示框显示
-        private static void Show(string message, string titleKey, string titleFallback)
+        private static void Show(string message, string titleKey, string titleFallback, bool logTimeout = true)
         {
             var app = Application.Current;
             if (app == null) return;
@@ -181,13 +186,11 @@ namespace Auto7z_WPF.Services
                     window.SetMessage(message);
 
                     return window;
-                });
+                }, logTimeout);
         }
 
-        private static void ShowDialogAndWait(Application app, Func<Window> createWindow)
+        private static void ShowDialogAndWait(Application app, Func<Window> createWindow, bool logTimeout)
         {
-            var completed = new ManualResetEventSlim(false);
-
             Action show = () =>
             {
                 try
@@ -200,10 +203,6 @@ namespace Auto7z_WPF.Services
                 {
                     // 退出过程中窗口创建失败
                 }
-                finally
-                {
-                    completed.Set();
-                }
             };
 
             try
@@ -211,25 +210,18 @@ namespace Auto7z_WPF.Services
                 if (app.Dispatcher.CheckAccess())
                 {
                     show();
+                    return;
                 }
-                else
-                {
-                    // 关闭期间先避免投递。BeginInvoke 同步抛错会直接进入 catch；
-                    // 即使投递未抛错，回调仍可能因关闭而未执行。
-                    if (app.Dispatcher.HasShutdownStarted || app.Dispatcher.HasShutdownFinished)
-                    {
-                        return;
-                    }
+                if (app.Dispatcher.HasShutdownStarted || app.Dispatcher.HasShutdownFinished) return;
 
-                    app.Dispatcher.BeginInvoke(show);
-                }
-
-                // 后台线程通常等 UI 回调结束才返回。
-                // 回调一旦执行，即使建窗失败，finally 也会发出完成信号。
-                // 但回调可能根本没启动，窗口也可能迟迟未关闭，
-                // 因此等待设有上限，避免任务线程一直阻塞。
-                if (!completed.Wait(TimeSpan.FromMinutes(DialogWaitMinutes)))
+                // 完成信号归 DispatcherOperation 所有；等待超时不会提前销毁它。
+                // 已显示的窗口按原规则等真实关窗；尚未执行的委托不可迟到借用下一批 Owner。
+                var operation = app.Dispatcher.BeginInvoke(show);
+                if (!operation.Task.Wait(TimeSpan.FromMinutes(DialogWaitMinutes)))
                 {
+                    operation.Abort();
+                    // 迁移失败时日志根仍可能是源目录，超时诊断也不能写回去。
+                    if (!logTimeout) return;
                     // 纯诊断日志，与 ViewModel 里「解压尝试 N: exit=…」同类，不走资源键。
                     new LogService().WriteLog(
                         $"提示框在 {DialogWaitMinutes} 分钟内没有关闭，按默认结果继续（Owner 可能已失效或 Dispatcher 正在关闭）",
@@ -239,10 +231,6 @@ namespace Auto7z_WPF.Services
             catch
             {
                 // 退出过程中封送失败，忽略
-            }
-            finally
-            {
-                completed.Dispose();
             }
         }
 

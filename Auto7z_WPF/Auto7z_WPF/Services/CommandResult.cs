@@ -45,6 +45,15 @@ namespace Auto7z_WPF.Services
         TimedOut = 5,
     }
 
+    // 只区分显示原因，不参与退出状态、密码重试或归档完整性判断。
+    internal enum CommandFailure
+    {
+        Unknown, Generic, Localized,
+        WrongPassword, PasswordRequired, EncryptedOpen, Data, Crc, Headers, UnexpectedEnd,
+        NotArchive, UnsupportedMethod, UnsupportedArchive, CannotOpen, CannotFind, CannotCreate,
+        AccessDenied, FileUnavailable, FileInUse, DiskFull, NotEnoughMemory, Command, TrailingData, Corrupt
+    }
+
     /// <summary>
     /// 单次 7z.exe 调用的结果快照，调用方据此区分成功、取消、超时与密码错误。
     /// </summary>
@@ -181,51 +190,114 @@ namespace Auto7z_WPF.Services
             return false;
         }
 
-        /// <summary>
-        /// 日志、提示框与控制台共用的摘要。可含固定提示、诊断分类、异常类型名和数值，不直接回显
-        /// 进程输出、异常 Message 或「错误行」中的文件名、路径和命令参数。
-        /// 原始两路输出仍供密码重试等业务判断使用。
-        /// </summary>
-        public string GetFailureDetail()
+        // 技术摘要与显示分类来自同一次识别，不把原始输出或异常对象传给显示层。
+        internal readonly struct FailureInfo
         {
+            internal string TechnicalDetail { get; }
+            internal CommandFailure Kind { get; }
+            internal int? ExitCode { get; }
+
+            internal FailureInfo(string technicalDetail, CommandFailure kind, int? exitCode = null)
+            {
+                TechnicalDetail = technicalDetail;
+                Kind = kind;
+                ExitCode = exitCode == -1 ? null : exitCode;
+            }
+        }
+
+        /// <summary>
+        /// 日志用的技术摘要。只含固定提示、诊断分类、异常类型名和数值，
+        /// 不回显进程输出、异常 Message、文件名、路径和命令参数。
+        /// </summary>
+        public string GetFailureDetail() => GetFailureInfo().TechnicalDetail;
+
+        internal FailureInfo GetFailureInfo()
+        {
+            // 只有以下三条受控资源文案能同时用于显示；缺程序时不回显路径。
             if (Error is TimeoutException)
-                return EnumText.GetErrorText("Err_ProcessNotExited", "7-Zip 进程未能在取消后退出");
-            if (TimedOut) return EnumText.GetErrorText("Err_SevenZipTimeout", "7-Zip: timeout");
+                return new FailureInfo(EnumText.GetErrorText("Err_ProcessNotExited", "7-Zip 进程未能在取消后退出"), CommandFailure.Localized);
+            if (TimedOut)
+                return new FailureInfo(EnumText.GetErrorText("Err_SevenZipTimeout", "7-Zip: timeout"), CommandFailure.Localized);
             if (Error is FileNotFoundException)
-                return EnumText.GetErrorText("Err_SevenZipExeMissing", "未找到 7z.exe：{0}", "[path]");
-            if (Error != null) return $"7-Zip: {Error.GetType().Name} (0x{Error.HResult:X8})";
+                return new FailureInfo(EnumText.GetErrorText("Err_SevenZipExeMissing", "未找到 7z.exe：{0}", "[path]"), CommandFailure.Localized);
+            if (Error != null)
+                return new FailureInfo($"7-Zip: {Error.GetType().Name} (0x{Error.HResult:X8})", CommandFailure.Generic);
 
             // 裸 ERROR: 后常常是路径，真正的原因在下一行或另一路输出。
             string heading = null;
-            string reason = FindErrorLine(StandardError, ref heading) ?? FindErrorLine(StandardOutput, ref heading);
-            if (reason == null && heading == null && ExitCode == -1) return string.Empty;
-            return $"{reason ?? heading ?? "7-Zip"} (exit={ExitCode})";
+            var reason = FindErrorLine(StandardError, ref heading) ?? FindErrorLine(StandardOutput, ref heading);
+            var kind = reason?.Kind ?? (heading == null ? CommandFailure.Unknown : CommandFailure.Generic);
+            string detail = kind == CommandFailure.Unknown && ExitCode == -1
+                ? string.Empty
+                : $"{reason?.Marker ?? heading ?? "7-Zip"} (exit={ExitCode})";
+            return new FailureInfo(detail, kind, ExitCode);
         }
 
         // 按行首而非包含关系识别：进度里的「+ Data Error.txt」并不是诊断。
         // 顺序要让更具体的复合诊断优先；返回的是表中的常量，绝不是匹配到的原文。
-        private static readonly string[] _diagnoses =
+        private static readonly (string Marker, CommandFailure Kind)[] _diagnoses =
         {
-            "Data Error in encrypted file. Wrong password", "Can not open encrypted archive. Wrong password",
-            "Cannot open encrypted archive. Wrong password", "Cannot open encrypted file. Wrong password",
-            "Can not open encrypted file. Wrong password", "Cannot open encrypted archive", "Can not open encrypted archive",
-            "Cannot open encrypted file", "Can not open encrypted file", "密码不正确", "密码不对", "密碼不正確", "密碼不對",
-            "Wrong password", "密码错误", "错误的密码", "密碼錯誤", "Enter password", "请输入密码",
-            "Data Error", "CRC Failed", "CRC Error", "Headers Error", "Unexpected end of archive",
-            "Unexpected end of data", "Is not archive", "Unsupported Method", "Unsupported archive",
-            "Cannot open the file as [7z] archive", "Can not open the file as [7z] archive",
-            "Cannot open the file as archive", "Can not open the file as archive",
-            "Cannot open", "Can not open", "Cannot find", "Can not find", "Cannot create", "Can not create",
-            "Access is denied", "Access denied", "拒绝访问", "The process cannot access the file",
-            "The file is locked", "being used by another process", "进程无法访问", "文件被锁定",
-            "另一个程序正在使用此文件", "The system cannot find the file specified", "系统找不到指定的文件",
-            "There is not enough space on the disk", "磁盘空间不足", "Not enough memory", "Out of memory",
-            "Command Line Error", "There are data after the end of archive", "Archive is corrupted"
+            ("Data Error in encrypted file. Wrong password", CommandFailure.WrongPassword),
+            ("Can not open encrypted archive. Wrong password", CommandFailure.WrongPassword),
+            ("Cannot open encrypted archive. Wrong password", CommandFailure.WrongPassword),
+            ("Cannot open encrypted file. Wrong password", CommandFailure.WrongPassword),
+            ("Can not open encrypted file. Wrong password", CommandFailure.WrongPassword),
+            ("Cannot open encrypted archive", CommandFailure.EncryptedOpen),
+            ("Can not open encrypted archive", CommandFailure.EncryptedOpen),
+            ("Cannot open encrypted file", CommandFailure.EncryptedOpen),
+            ("Can not open encrypted file", CommandFailure.EncryptedOpen),
+            ("密码不正确", CommandFailure.WrongPassword),
+            ("密码不对", CommandFailure.WrongPassword),
+            ("密碼不正確", CommandFailure.WrongPassword),
+            ("密碼不對", CommandFailure.WrongPassword),
+            ("Wrong password", CommandFailure.WrongPassword),
+            ("密码错误", CommandFailure.WrongPassword),
+            ("错误的密码", CommandFailure.WrongPassword),
+            ("密碼錯誤", CommandFailure.WrongPassword),
+            ("Enter password", CommandFailure.PasswordRequired),
+            ("请输入密码", CommandFailure.PasswordRequired),
+            ("Data Error", CommandFailure.Data),
+            ("CRC Failed", CommandFailure.Crc),
+            ("CRC Error", CommandFailure.Crc),
+            ("Headers Error", CommandFailure.Headers),
+            ("Unexpected end of archive", CommandFailure.UnexpectedEnd),
+            ("Unexpected end of data", CommandFailure.UnexpectedEnd),
+            ("Is not archive", CommandFailure.NotArchive),
+            ("Unsupported Method", CommandFailure.UnsupportedMethod),
+            ("Unsupported archive", CommandFailure.UnsupportedArchive),
+            ("Cannot open the file as [7z] archive", CommandFailure.NotArchive),
+            ("Can not open the file as [7z] archive", CommandFailure.NotArchive),
+            ("Cannot open the file as archive", CommandFailure.NotArchive),
+            ("Can not open the file as archive", CommandFailure.NotArchive),
+            ("Cannot open", CommandFailure.CannotOpen),
+            ("Can not open", CommandFailure.CannotOpen),
+            ("Cannot find", CommandFailure.CannotFind),
+            ("Can not find", CommandFailure.CannotFind),
+            ("Cannot create", CommandFailure.CannotCreate),
+            ("Can not create", CommandFailure.CannotCreate),
+            ("Access is denied", CommandFailure.AccessDenied),
+            ("Access denied", CommandFailure.AccessDenied),
+            ("拒绝访问", CommandFailure.AccessDenied),
+            ("The process cannot access the file", CommandFailure.FileUnavailable),
+            ("The file is locked", CommandFailure.FileInUse),
+            ("being used by another process", CommandFailure.FileInUse),
+            ("进程无法访问", CommandFailure.FileUnavailable),
+            ("文件被锁定", CommandFailure.FileInUse),
+            ("另一个程序正在使用此文件", CommandFailure.FileInUse),
+            ("The system cannot find the file specified", CommandFailure.CannotFind),
+            ("系统找不到指定的文件", CommandFailure.CannotFind),
+            ("There is not enough space on the disk", CommandFailure.DiskFull),
+            ("磁盘空间不足", CommandFailure.DiskFull),
+            ("Not enough memory", CommandFailure.NotEnoughMemory),
+            ("Out of memory", CommandFailure.NotEnoughMemory),
+            ("Command Line Error", CommandFailure.Command),
+            ("There are data after the end of archive", CommandFailure.TrailingData),
+            ("Archive is corrupted", CommandFailure.Corrupt)
         };
 
         private static readonly string[] _headings = { "System ERROR", "Open ERROR", "ERROR", "WARNING" };
 
-        private static string FindErrorLine(string text, ref string heading)
+        private static (string Marker, CommandFailure Kind)? FindErrorLine(string text, ref string heading)
         {
             if (string.IsNullOrEmpty(text)) return null;
             using (var reader = new StringReader(text))
@@ -244,11 +316,12 @@ namespace Auto7z_WPF.Services
                         line = rest.TrimStart(':', ' ', '\t');
                         break;
                     }
-                    foreach (string reason in _diagnoses)
+                    foreach (var diagnosis in _diagnoses)
                     {
+                        string reason = diagnosis.Marker;
                         if (line.StartsWith(reason, StringComparison.OrdinalIgnoreCase)
                             && (line.Length == reason.Length || !char.IsLetterOrDigit(line[reason.Length])))
-                            return reason;
+                            return diagnosis;
                     }
                 }
             }

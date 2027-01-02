@@ -214,9 +214,7 @@ namespace Auto7z_WPF.Services
                 // 这比「界面永久失效且无日志」安全得多。
                 if (!_gate.TryEnterWriteLock(SuspendWaitMilliseconds))
                 {
-                    throw new TimeoutException(
-                        "等待进行中的写入完成超时（" + SuspendWaitMilliseconds + " ms）；"
-                        + "本次数据目录搬迁已放弃，磁盘与运行状态均未改变。");
+                    throw new MigrationGateTimeoutException(SuspendWaitMilliseconds);
                 }
 
                 _closed = true;
@@ -259,6 +257,18 @@ namespace Auto7z_WPF.Services
                 _closed = false;
                 _gate.ExitWriteLock();
             }
+        }
+    }
+
+    // 只标识搬迁取闸超时；调用方负责本地化，不把其他操作的超时误报为未开始搬迁。
+    internal sealed class MigrationGateTimeoutException : TimeoutException
+    {
+        internal int TimeoutMilliseconds { get; }
+
+        internal MigrationGateTimeoutException(int timeoutMilliseconds)
+            : base($"MigrationGate.SuspendWrites: timeout={timeoutMilliseconds} ms")
+        {
+            TimeoutMilliseconds = timeoutMilliseconds;
         }
     }
 }

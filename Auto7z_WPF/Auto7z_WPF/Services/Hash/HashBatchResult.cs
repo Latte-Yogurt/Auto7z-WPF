@@ -23,7 +23,7 @@ namespace Auto7z_WPF.Services
             ChangedDuringReadFiles = changedDuringReadFiles ?? new List<string>();
         }
 
-        /// <summary>成功算出的行（格式 "hex *filename"），可直接写进校验清单。</summary>
+        /// <summary>成功算出的行（格式 "hex *filename"）；有重名时保留计算结果，但不可发布为清单。</summary>
         public string[] Lines { get; private set; }
 
         /// <summary>未列入 <see cref="Lines"/> 的失败路径，可能含未能枚举的目录或未规范化的输入。</summary>
@@ -43,11 +43,11 @@ namespace Auto7z_WPF.Services
         /// </summary>
         public IList<string> ChangedDuringReadFiles { get; private set; }
 
-        /// <summary>
-        /// 是否未发现收集缺项、失败路径或读取前后的指纹变化。
-        /// 为 false 时 <see cref="Lines"/> 要么不覆盖全部文件，要么其中某些行可能已经过时。
-        /// </summary>
-        public bool IsComplete { get { return !CollectionIncomplete && FailedFiles.Count == 0 && ChangedDuringReadFiles.Count == 0; } }
+        /// <summary>输入展开后存在相同的清单文件名，无法仅凭行内名称区分各项。</summary>
+        public bool HasDuplicateNames { get; internal set; }
+
+        /// <summary>是否未发现收集缺项、重名、失败路径或读取前后的指纹变化。</summary>
+        public bool IsComplete { get { return !CollectionIncomplete && !HasDuplicateNames && FailedFiles.Count == 0 && ChangedDuringReadFiles.Count == 0; } }
 
         // 交付后收集产物就已缺项；不虚构一个「读取失败」的文件来表示枚举异常。
         internal bool CollectionIncomplete { get; set; }

@@ -44,6 +44,8 @@ namespace Auto7z_WPF
         public ICommand SaveConfigCommand { get; }
 
         public bool LastTaskFailed { get; private set; }
+        // 与本批结束日志一致；TaskCompleted 处理器须在开始下一批前读取。
+        internal bool LastTaskCancelled { get; private set; }
 
         public bool HasPendingFiles => _pendingBatch != null && !_pendingBatch.IsEmpty;
 
@@ -194,9 +196,9 @@ namespace Auto7z_WPF
             {
                 if (missing.Count > 0)
                 {
-                    FailWithError(new FileNotFoundException(
+                    FailWithError(TaskErrors.Mark(new FileNotFoundException(
                         EnumText.GetErrorText("Err_ArchiveNotFound", "压缩文件不存在"),
-                        string.Join("; ", missing)), report);
+                        string.Join("; ", missing)), "Err_ArchiveNotFound"), report);
                 }
                 else
                 {
@@ -217,14 +219,18 @@ namespace Auto7z_WPF
             foreach (var archive in plan.Archives)
             {
                 CurrentToken.ThrowIfCancellationRequested();
+                _lastConsoleProgress = null;
                 ExtractOne(report, archive);
             }
             if (plan.Others.Count == 0) return;
             CurrentToken.ThrowIfCancellationRequested();
+            _lastConsoleProgress = null;
             CompressFiles(new PendingFileBatch(plan.Others), report);
         }
 
-        private void ReportWarningText(string text)
+        private void ReportWarningText(string text) => ReportWarningText(text, text);
+
+        private void ReportWarningText(string text, string logDetail)
         {
             if (string.IsNullOrWhiteSpace(text)) return;
 
@@ -233,14 +239,14 @@ namespace Auto7z_WPF
             if (CurrentRunMode == RunMode.Console)
             {
                 WriteConsoleText(text, true);
-                _logService.WriteLog(text, LogService.ErrorLevel.Warning);
+                _logService.WriteLog(logDetail, LogService.ErrorLevel.Warning);
                 return;
             }
 
             // **GUI 模式同样不能弹模态窗。**（D2-213）
             //
             // 跳过部分输入时只写日志与结果行，不在工作线程等待模态窗口。
-            _logService.WriteLog(text, LogService.ErrorLevel.Warning);
+            _logService.WriteLog(logDetail, LogService.ErrorLevel.Warning);
             SetResult(text, ResultSeverity.Warning);
         }
 
@@ -257,6 +263,7 @@ namespace Auto7z_WPF
                 {
                     CurrentToken.ThrowIfCancellationRequested();
                     LastTaskFailed = false;
+                    _lastConsoleProgress = null;
                     StartCompress(new PendingFileBatch(new[] { file }), report);
                     hadFailure |= LastTaskFailed;
                 }
@@ -302,11 +309,13 @@ namespace Auto7z_WPF
 
             // 批量进度条不能继承上一任的百分比。
             _batchReportedPercent = 0;
+            _lastConsoleProgress = null;
 
             _cancelFeedbackReported = false;
             _taskLastExitCode = -1;
             _taskCommandCount = 0;
             _taskCancelled = false;
+            LastTaskCancelled = false;
             _cancellation = ShellCancellation.CanBeCanceled
                 ? CancellationTokenSource.CreateLinkedTokenSource(ShellCancellation)
                 : new CancellationTokenSource();
@@ -333,6 +342,7 @@ namespace Auto7z_WPF
         // 阻塞入口与后台入口共享失败语义。持久化收尾留在工作线程，不再额外调度一次。
         private void ExecuteTask(Action<Action<ProgressInfo>> task, Action<ProgressInfo> report)
         {
+            var finishScope = new TaskStateService.TaskFinishScope();
             try
             {
                 CurrentToken.ThrowIfCancellationRequested();
@@ -347,23 +357,30 @@ namespace Auto7z_WPF
             {
                 LastTaskFailed = true;
                 _logService.WriteLog(EnumText.GetErrorText("Log_TaskException", "任务执行异常：{0}", ex.Message), LogService.ErrorLevel.Error);
+                string detail = TaskFailureForDisplay(ex);
                 if (CurrentRunMode == RunMode.Console)
-                    WriteConsoleLine(EnumText.GetResourceText("ErrorMessage", "Error: ") + ex.Message);
+                    WriteConsoleLine(EnumText.GetResourceText("ErrorMessage", "Error: ") + detail);
                 else
-                    ReportError(ex.Message);
+                    ReportError(detail, TaskErrors.Diagnostic(ex));
                 MainText = GetDefaultModeText();
-                ReportTaskResult(false, ex.Message);
+                ReportTaskResult(false, detail);
                 SetResult(EnumText.GetResourceText("Result_Failed", "Failed"), ResultSeverity.Failed);
             }
             finally
             {
-                TaskStateService.MarkTaskFinished();
+                try { FinishOutputTask(); }
+                finally
+                {
+                    _checksumFinish = null;
+                    finishScope.Dispose();
+                }
             }
         }
 
         private void EndTask()
         {
-            string status = _taskCancelled || CurrentToken.IsCancellationRequested
+            LastTaskCancelled = _taskCancelled || CurrentToken.IsCancellationRequested;
+            string status = LastTaskCancelled
                 ? "cancelled"
                 : IsResultWarning
                     ? "partial"

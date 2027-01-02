@@ -103,8 +103,10 @@ namespace Auto7z_WPF.Services
             return FallbackLanguage;
         }
 
-        // 先摘掉旧的语言字典再挂新的，否则同一个资源键会因加载顺序不同而随机生效。
         public void SwitchLanguage(string languageCode)
+            => TrySwitchLanguage(languageCode);
+
+        internal bool TrySwitchLanguage(string languageCode)
         {
             // 先归一化，再检查 IsSupported，最后使用处理后的值加载词典。
             //
@@ -120,36 +122,44 @@ namespace Auto7z_WPF.Services
                 normalized = FallbackLanguage;
             }
 
-            // 先加载新词典；加载失败不动旧词典，替换途中出错则记录错误，不保证回滚。
-            bool replaced = false;
+            // 词典可能延迟解析到读取文案时才报错；词典和缓存都就绪后才提交语言。
             try
             {
                 var newDict = LoadLanguageDictionary(normalized);
                 var merged = Application.Current.Resources.MergedDictionaries;
-
-                foreach (var dict in merged.Where(IsLanguageDictionary).ToList())
+                var previous = merged.ToList();
+                try
                 {
-                    merged.Remove(dict);
+                    merged.Add(newDict);
+                    foreach (var dict in previous.Where(IsLanguageDictionary)) merged.Remove(dict);
+                    EnumText.RebuildTextCache(newDict);
+                }
+                catch
+                {
+                    // 只复原本次替换涉及的语言字典，保留其他资源的相对顺序。
+                    merged.Remove(newDict);
+                    for (int i = 0; i < previous.Count; i++)
+                    {
+                        if (IsLanguageDictionary(previous[i]) && !merged.Contains(previous[i]))
+                            merged.Insert(i, previous[i]);
+                    }
+                    throw;
                 }
 
-                merged.Add(newDict);
-
-                // 缓存不重建的话，后台线程仍会读到上一个语言的文案。
-                EnumText.RebuildTextCache(newDict);
-
                 AppState.CurrentLanguage = normalized;
-                replaced = true;
             }
             catch (Exception ex)
             {
                 new LogService().WriteLog(
                     EnumText.GetErrorText("Log_LanguageSwitchFailed",
-                        "切换语言失败（{0}）：{1}", languageCode, ex.Message),
+                        "切换语言失败（{0}）：{1}", normalized, ex.Message),
                     LogService.ErrorLevel.Error);
+                return false;
             }
 
-            if (replaced) _updates.Notify();
+            _updates.Notify();
             LanguageChanged?.Invoke(this, EventArgs.Empty);
+            return true;
         }
 
         /// <summary>

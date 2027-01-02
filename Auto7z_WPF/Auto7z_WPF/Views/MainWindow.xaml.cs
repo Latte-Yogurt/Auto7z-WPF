@@ -656,7 +656,7 @@ namespace Auto7z_WPF
         // 窗口仅按 FileDrop 格式给出 Copy 提示，这里不检查路径是否存在。
         private void Window_DragEnter(object sender, DragEventArgs e)
         {
-            e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Effects = !_closeRequested && e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
         }
 
         // 拖放和管道共用同一条排队、分类与调度路径。
@@ -687,32 +687,194 @@ namespace Auto7z_WPF
         }
 
         private readonly object _queueGate = new object();
-        private bool _closing;
+        private bool _closeRequested; // 停收后仍要处理已经确认的请求
+        private bool _closing;        // 已排空，禁止迟到唤醒
         private int _folderDialogDepth;
 
-        private bool IsBlockingDialogOpen() => _themePicker != null || _folderDialogDepth != 0;
+        private bool _reviewing;
+        private bool IsBlockingDialogOpen() => _reviewing || _themePicker != null || _folderDialogDepth != 0;
+        internal RequestQueue Incoming => _vm.Incoming;
 
-        // false 只能在提交前返回。队列已复制输入后若投递唤醒抛错，不能再回拒绝。
+        internal void StartReceiving(SingleInstanceService instance)
+        {
+            if (_closeRequested || !IsVisible) return;
+            bool opened = Incoming.Attach();
+            var pending = Incoming.Pending(out int unresolved);
+            _reviewing = true;
+            try
+            {
+                // 已有消费者与占位队列后再发布；核对窗的嵌套消息泵不能提前运行后到批次。
+                try { instance.StartDurableListener(CommitIncoming); }
+                catch (Exception error) { HandoffStore.Report("listener", error); }
+                if (!Environment.UserInteractive) return;
+                if (!opened && Directory.Exists(Path.Combine(AppPaths.DataDirectory, HandoffStore.DirectoryName)))
+                    NotifyQueueProblem();
+                if (unresolved != 0)
+                    MessageBox.Show(this, EnumText.GetFormattedText("Queue_Unresolved",
+                        "有 {0} 批执行结果不明或不属于当前会话，不会重试。请核对原会话和输出。", unresolved),
+                        "Auto7z", MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (pending.Length != 0) Incoming.Review(pending, ReviewRequest);
+            }
+            catch (Exception error)
+            {
+                HandoffStore.Report("review", error);
+                if (IsVisible && !Dispatcher.HasShutdownStarted) NotifyQueueProblem();
+            }
+            finally
+            {
+                _reviewing = false;
+                ScheduleQueueProcessing();
+            }
+        }
+
+        private void NotifyQueueProblem()
+        {
+            MessageBox.Show(this, EnumText.GetErrorText("Queue_Unavailable",
+                "无法确认待处理队列状态。请检查数据目录权限和可用空间，勿直接重复提交。"),
+                "Auto7z", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+
+        // 未指定模式时仅展示主窗当前选择，不改写请求；实际模式仍在出队时决定。
+        private static string ReviewModeText(OperationMode mode)
+        {
+            switch (mode)
+            {
+                case OperationMode.Auto: return EnumText.GetResourceText("AutoModeButton", "自动模式");
+                case OperationMode.Zip: return EnumText.GetResourceText("ZipModeButton", "压缩模式");
+                case OperationMode.UnZip: return EnumText.GetResourceText("UnZipModeButton", "解压模式");
+                default: return mode.ToString();
+            }
+        }
+
+        // 复用已有调色板、文本及按钮样式。保留是默认操作；关闭或 Esc 不运行、不删除任何请求。
+        private bool? ReviewRequest(HandoffRecord row)
+        {
+            if (_closeRequested || Dispatcher.HasShutdownStarted) return null;
+            bool? choice = null;
+            var review = new Window
+            {
+                Owner = this, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Width = Math.Min(560, SystemParameters.WorkArea.Width), Height = Math.Min(400, SystemParameters.WorkArea.Height),
+                Title = EnumText.GetResourceText("Queue_Title", "待处理队列")
+            };
+            WindowTheme.Attach(review);
+            review.SetResourceReference(BackgroundProperty, "Paper");
+            var panel = new DockPanel { Margin = new Thickness(14) };
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
+            DockPanel.SetDock(actions, Dock.Bottom);
+            panel.Children.Add(actions);
+            Button ActionButton(string text, bool? answer)
+            {
+                var button = new Button { Content = text, Margin = new Thickness(4), MinWidth = 88, MinHeight = 28,
+                    IsDefault = answer == null, IsCancel = answer == null };
+                button.SetResourceReference(StyleProperty, answer == true ? "PrimaryActionStyle" : "SecondaryActionStyle");
+                button.Click += (s, e) => { choice = answer; review.Close(); };
+                actions.Children.Add(button);
+                return button;
+            }
+            var keep = ActionButton(EnumText.GetResourceText("Queue_Keep", "保留"), null);
+            ActionButton(EnumText.GetResourceText("Queue_Discard", "丢弃"), false);
+            ActionButton(EnumText.GetResourceText("Queue_Run", "继续"), true);
+            var details = new TextBox
+            {
+                IsReadOnly = true, TextWrapping = TextWrapping.NoWrap, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, Padding = new Thickness(8),
+                Text = EnumText.GetFormattedText("Queue_Review",
+                    "此批尚未开始。请核对输入；继续将使用当前设置，路径所指内容可能已变化。{0}时间：{1}{0}数据目录：{2}{0}模式：{3}　项目数：{4}",
+                    Environment.NewLine, new DateTime(row.UtcTicks, DateTimeKind.Utc).ToLocalTime(), AppPaths.DataDirectory,
+                    row.Mode ?? ReviewModeText(_vm.CurrentOperationMode), row.Files.Length)
+                    + Environment.NewLine + Environment.NewLine + string.Join(Environment.NewLine, row.Files)
+            };
+            details.SetResourceReference(BackgroundProperty, "Panel");
+            details.SetResourceReference(ForegroundProperty, "Ink");
+            panel.Children.Add(details);
+            review.Content = panel;
+            review.Loaded += (s, e) => keep.Focus();
+            review.ShowDialog();
+            return choice;
+        }
+
+        internal bool CommitIncoming(Guid id, string[] files, string handedMode)
+        {
+            Func<bool> commit;
+            lock (_queueGate)
+            {
+                if (_closeRequested || !TryPostQueueProcessing()) return false;
+                commit = Incoming.Reserve(id, files, handedMode);
+            }
+            if (commit == null) return false;
+            try { return commit(); }
+            finally { ScheduleQueueProcessing(); }
+        }
+
+        // 先确认唤醒已投递，再提交快照。回调进入时也要过闸，不能抢在提交前空跑。
         internal bool TryEnqueueFiles(string[] files, string handedMode)
         {
             lock (_queueGate)
             {
-                if (_closing || Dispatcher.HasShutdownStarted || !_vm.Enqueue(files, handedMode)) return false;
+                return !_closeRequested && files != null && files.Length > 0
+                    && TryPostQueueProcessing() && _vm.Enqueue(files, handedMode);
             }
-            ScheduleQueueProcessing();
-            return true;
+        }
+
+        private bool TryPostQueueProcessing()
+        {
+            if (_closing || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return false;
+            try
+            {
+                var wake = Dispatcher.BeginInvoke(new Action(ProcessQueue));
+                // Dispatcher 关闭时可能直接返回 Aborted，并不一定会抛异常。
+                wake.Aborted += (s, e) =>
+                {
+                    if (!Dispatcher.HasShutdownStarted && !Dispatcher.HasShutdownFinished)
+                        ScheduleQueueProcessing();
+                };
+                return wake.Status != DispatcherOperationStatus.Aborted;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
         }
 
         private void ScheduleQueueProcessing()
         {
-            // 每次入队和解除阻塞都投递一次，避免空队列与新入队交错时丢唤醒。
-            Dispatcher.BeginInvoke(new Action(() => _vm.DrainRequests(IsBlockingDialogOpen)));
+            lock (_queueGate) TryPostQueueProcessing();
         }
 
-        // 关闭时先取消任务再杀 7z 进程：只发取消信号不杀进程，7z 会带着半截文件继续跑。
+        private bool QueueBlocked() => _closing || Dispatcher.HasShutdownStarted || IsBlockingDialogOpen();
+
+        private void ProcessQueue()
+        {
+            lock (_queueGate)
+            {
+                if (QueueBlocked()) return;
+            }
+            // 启动、进度、问答及 Close 都在锁外，不能在监听线程上同步等 UI。
+            _vm.DrainRequests(QueueBlocked);
+            if (_closeRequested && !QueueBlocked() && _vm.CanFinishClosing) Close();
+        }
+
         private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
-            lock (_queueGate) _closing = true;
+            bool first;
+            lock (_queueGate)
+            {
+                first = !_closeRequested;
+                _closeRequested = true;
+                e.Cancel = !_vm.CanFinishClosing || IsBlockingDialogOpen();
+                if (!e.Cancel) _closing = true;
+            }
+            if (e.Cancel)
+            {
+                if (first)
+                {
+                    // 只取消请求退出时正在执行的那一批。重复关闭不误伤后续已接收的批次。
+                    if (_vm.IsBusy) _vm.CancelCurrentTask();
+                    ScheduleQueueProcessing();
+                }
+                return;
+            }
             _vm.OnClosing();
         }
         #endregion

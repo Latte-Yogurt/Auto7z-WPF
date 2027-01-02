@@ -60,29 +60,44 @@ namespace Auto7z_WPF.Services
         }
 
         // 自动搬迁涉及删除原件；不把路径、大小、时间当作不可靠文件索引的替代品。
-        internal static bool SupportsIdentity(string path)
+        internal static bool SupportsIdentity(string path) => NtfsFileGuard.SupportsIdentity(path);
+
+        // 同步入口，提示只归本次调用者；搬迁中不可经 LogService 写回正在移动的目录。
+        [ThreadStatic] private static MigrationWarning _lastMigrationWarning;
+        internal static string LastMigrationWarning => _lastMigrationWarning?.Diagnostic;
+        internal static MigrationWarning LastMigrationDetails => _lastMigrationWarning;
+
+        // 原诊断保留旧的拼接顺序和分隔符。只保存固定模板和本来就公开的参数，
+        // 不捕获异常、文件句柄或迁移清单；调用方取得快照后，在闸外才查语言资源。
+        internal sealed class MigrationWarning
         {
-            try
+            private readonly string _key, _fallback;
+            private readonly object[] _arguments;
+            private readonly MigrationWarning _previous;
+            internal string Diagnostic { get; }
+
+            internal MigrationWarning(MigrationWarning previous, string separator, string key, string fallback, object[] arguments)
             {
-                string root = Path.GetPathRoot(Path.GetFullPath(path));
-                if (string.IsNullOrEmpty(root) || root.Length != 3 || root[1] != ':') return false;
-                var drive = new DriveInfo(root);
-                return (drive.DriveType == DriveType.Fixed || drive.DriveType == DriveType.Removable)
-                    && string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase);
+                _key = key;
+                _fallback = fallback;
+                _arguments = arguments;
+                _previous = previous;
+                Diagnostic = string.Format(System.Globalization.CultureInfo.InvariantCulture, fallback, arguments)
+                    + separator + previous?.Diagnostic;
             }
-            catch
+
+            internal string ForDisplay(Func<string, string, object[], string> format)
             {
-                return false;
+                string line = format(_key, _fallback, _arguments);
+                return _previous == null ? line : line + Environment.NewLine + _previous.ForDisplay(format);
             }
         }
 
-        // 同步入口，提示只归本次调用者；搬迁中不可经 LogService 写回正在移动的目录。
-        [ThreadStatic] private static string _lastMigrationWarning;
-        internal static string LastMigrationWarning
-        {
-            get { return _lastMigrationWarning; }
-            private set { _lastMigrationWarning = value; }
-        }
+        private static void SetWarning(string key, string fallback, params object[] arguments)
+            => _lastMigrationWarning = new MigrationWarning(null, null, key, fallback, arguments);
+
+        private static void PrependWarning(string separator, string key, string fallback, params object[] arguments)
+            => _lastMigrationWarning = new MigrationWarning(_lastMigrationWarning, separator, key, fallback, arguments);
 
         private const string RecoverySuffix = ".auto7z-rollback";
 
@@ -97,7 +112,8 @@ namespace Auto7z_WPF.Services
         private static bool IsRecoveryDirectory(string directory)
         {
             string name = Path.GetFileName(directory);
-            return name.EndsWith(RecoverySuffix, StringComparison.OrdinalIgnoreCase)
+            return name.Equals(HandoffStore.DirectoryName, StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith(RecoverySuffix, StringComparison.OrdinalIgnoreCase)
                 || name.EndsWith(PendingSuffix, StringComparison.OrdinalIgnoreCase);
         }
 
@@ -108,7 +124,8 @@ namespace Auto7z_WPF.Services
                 string current = TrimTrailingSeparators(Path.GetFullPath(directory));
                 if (current.Split(Path.DirectorySeparatorChar).Any(IsRecoveryDirectory))
                 {
-                    LastMigrationWarning = "不能在旧版恢复区内搬迁：" + current;
+                    SetWarning("Migration_InRecovery",
+                        "不能在旧版恢复区内搬迁：{0}", current);
                     return true;
                 }
                 // 子树迁移也不能绕过父级待处理的恢复区；不向认可根之外探测兄弟项。
@@ -126,8 +143,8 @@ namespace Auto7z_WPF.Services
                         if (IsUnderKnownRoot(recovery) && (HasReparsePointAncestor(recovery)
                             || ProbeDirectory(recovery) != DirectoryProbe.Missing))
                         {
-                            LastMigrationWarning = "迁移记录或恢复区已存在或不可安全访问，请先核对并另存，勿直接删除："
-                                + recovery;
+                            SetWarning("Migration_RecoveryBlocked",
+                                "迁移记录或恢复区已存在或不可安全访问，请先核对并另存，勿直接删除：{0}", recovery);
                             return true;
                         }
                     }
@@ -137,7 +154,8 @@ namespace Auto7z_WPF.Services
             }
             catch
             {
-                LastMigrationWarning = "无法核对待处理的迁移记录：" + directory;
+                SetWarning("Migration_PendingCheck",
+                    "无法核对待处理的迁移记录：{0}", directory);
                 return true;
             }
         }
@@ -145,10 +163,11 @@ namespace Auto7z_WPF.Services
         private static bool MoveWithRollback(string source, string target, string portableRootToRemove,
             string portableSource = null)
         {
-            LastMigrationWarning = null;
+            _lastMigrationWarning = null;
             if (!SupportsIdentity(source) || !SupportsIdentity(target))
             {
-                LastMigrationWarning = "无法确认本地 NTFS 文件身份，已拒绝自动搬迁。";
+                SetWarning("Migration_Identity",
+                    "无法确认本地 NTFS 文件身份，已拒绝自动搬迁。");
                 return false;
             }
             var journal = new CopyJournal
@@ -173,7 +192,8 @@ namespace Auto7z_WPF.Services
                     RemoveEmptyDirectory(portableSource);
                     if (ProbeDirectory(portableSource) != DirectoryProbe.Missing)
                     {
-                        LastMigrationWarning = "便携标识仍存在：" + portableSource;
+                        SetWarning("Migration_PortableMarker",
+                            "便携标识仍存在：{0}", portableSource);
                         return false;
                     }
                 }
@@ -188,11 +208,11 @@ namespace Auto7z_WPF.Services
                 if (!complete && journal.Removed.Count != 0 && (portableSource != null || portableRootToRemove != null))
                     RestoreRemovedFiles(source, target, journal);
                 if (!complete && portableRootToRemove != null && ProbeDirectory(portableRootToRemove) != DirectoryProbe.Missing)
-                    LastMigrationWarning = "便携目录仍存在，下次启动可能切换模式，请先核对：" + portableRootToRemove
-                        + Environment.NewLine + LastMigrationWarning;
+                    PrependWarning(Environment.NewLine, "Migration_PortableRemains",
+                        "便携目录仍存在，下次启动可能切换模式，请先核对：{0}", portableRootToRemove);
                 if (!complete && journal.CleanupStarted)
-                    LastMigrationWarning = "已开始清理源目录，未撤销目标副本。请先核对并另存两侧数据。"
-                        + LastMigrationWarning;
+                    PrependWarning(string.Empty, "Migration_CleanupStarted",
+                        "已开始清理源目录，未撤销目标副本。请先核对并另存两侧数据。");
             }
         }
 
@@ -218,7 +238,7 @@ namespace Auto7z_WPF.Services
         /// <returns>搬移是否成功。</returns>
         public static bool MoveToLocal()
         {
-            LastMigrationWarning = null;
+            _lastMigrationWarning = null;
             string portableRoot = AppPaths.GetPortableRootDirectory();
             string source = Path.Combine(portableRoot, AppPaths.DataFolderName);
             string target = Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName);
@@ -234,7 +254,8 @@ namespace Auto7z_WPF.Services
             }
             catch (Exception ex)
             {
-                LastMigrationWarning = "无法确认便携根可清理：" + ex.GetType().Name + " (0x" + ex.HResult.ToString("X8") + ")";
+                SetWarning("Migration_PortableCheck",
+                    "无法确认便携根可清理：{0}", ex.GetType().Name + " (0x" + ex.HResult.ToString("X8") + ")");
                 return false;
             }
 
@@ -281,8 +302,9 @@ namespace Auto7z_WPF.Services
             }
             finally
             {
-                if (missing != 0) LastMigrationWarning = "有 " + missing + " 项未能安全补回，请按记录核对副本："
-                    + target + Environment.NewLine + LastMigrationWarning;
+                if (missing != 0)
+                    PrependWarning(Environment.NewLine, "Migration_RestoreMissing",
+                        "有 {0} 项未能安全补回，请按记录核对副本：{1}", missing, target);
             }
         }
 
@@ -301,19 +323,29 @@ namespace Auto7z_WPF.Services
             using (var handle = CreateFileW(path, readAttributes, FILE_SHARE_ALL_IDENTITY, IntPtr.Zero,
                        OPEN_EXISTING_IDENTITY, backupSemantics | FILE_FLAG_OPEN_REPARSE_POINT_IDENTITY, IntPtr.Zero))
             {
-                if (handle.IsInvalid || !GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION_MOVER info)
+                if (handle.IsInvalid || !NtfsFileGuard.GetFileInformationByHandle(handle, out var info)
                     || (info.FileAttributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint))
                        != (uint)FileAttributes.Directory) return false;
                 identity.VolumeSerial = info.VolumeSerialNumber;
                 identity.FileIndex = ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow;
                 if (identity.FileIndex == 0) return false;
                 if (!requireNoStreams) return true;
-                byte[] streams = new byte[StreamInfoBufferBytes];
-                if (!GetFileInformationByHandleEx(handle, FileStreamInfo, streams, (uint)streams.Length)
-                    && Marshal.GetLastWin32Error() == ErrorHandleEof) return true;
+                if (NtfsFileGuard.HasNoDirectoryStreams(handle)) return true;
             }
-            LastMigrationWarning = "目录有命名流或无法核实，请保留原目录：" + path;
+            SetWarning("Migration_Streams",
+                "目录有命名流或无法核实，请保留原目录：{0}", path);
             return false;
+        }
+
+        // 必须仍在原写闸内。只在收件箱已清退且原先存在时，按搬迁的空目录规则清理并核实。
+        internal static bool RetireHandoffForMigration(string root)
+        {
+            if (!HandoffStore.RetireForMigration(root, out string directory)) return false;
+            if (directory == null) return true;
+            RemoveEmptyDirectory(directory);
+            try { File.GetAttributes(directory); return false; }
+            catch (FileNotFoundException) { return true; }
+            catch (DirectoryNotFoundException) { return true; }
         }
 
         /// <summary>
@@ -433,7 +465,8 @@ namespace Auto7z_WPF.Services
                 // 现在用四态探测区分。
                 if (!SupportsIdentity(sourceDirectory) || !SupportsIdentity(targetDirectory))
                 {
-                    LastMigrationWarning = "无法确认本地 NTFS 文件身份，已拒绝自动搬迁。";
+                    SetWarning("Migration_Identity",
+                        "无法确认本地 NTFS 文件身份，已拒绝自动搬迁。");
                     return false;
                 }
                 DirectoryProbe sourceState = ProbeDirectory(sourceDirectory);
@@ -454,6 +487,19 @@ namespace Auto7z_WPF.Services
                 if (HasPendingRecovery(Path.Combine(AppPaths.GetLocalRootDirectory(), AppPaths.DataFolderName))
                     || HasPendingRecovery(Path.Combine(AppPaths.GetPortableRootDirectory(), AppPaths.DataFolderName))) return false;
 
+                // 收件箱不是普通数据。目标已有箱子不合并；源只允许清退空箱或纯终态票号。
+                // 后续 CopyTreeItems 仍拒绝任何迟到或嵌套的收件箱，防止待办复制到另一根。
+                using (MigrationGate.SuspendWrites())
+                {
+                    if (HasReparsePointAncestor(Path.Combine(targetDirectory, HandoffStore.DirectoryName))
+                        || ProbeDirectory(Path.Combine(targetDirectory, HandoffStore.DirectoryName)) != DirectoryProbe.Missing
+                        || !RetireHandoffForMigration(sourceDirectory))
+                    {
+                        SetWarning("Migration_Queue",
+                            "请先在原数据目录的主窗口核对待处理队列，勿迁移未确认的收件记录。");
+                        return false;
+                    }
+                }
                 if (sourceState == DirectoryProbe.Missing)
                 {
                     // 仍在创建后按句柄核对，不能把创建期间出现的链接当成正常目标。
@@ -509,8 +555,10 @@ namespace Auto7z_WPF.Services
                     using (MigrationDirectoryLock dirLock =
                         MigrationDirectoryLock.AcquireForPublish(targetDirectory, true, out _))
                     {
-                        if (dirLock == null || HasPendingRecovery(sourceDirectory)
-                            || HasPendingRecovery(targetDirectory)) return false;
+                        if (dirLock == null || HasPendingRecovery(sourceDirectory) || HasPendingRecovery(targetDirectory)
+                            || HasReparsePointAncestor(Path.Combine(targetDirectory, HandoffStore.DirectoryName))
+                            || ProbeDirectory(Path.Combine(targetDirectory, HandoffStore.DirectoryName)) != DirectoryProbe.Missing)
+                            return false;
 
                         CopyThenDeleteSourceCore(sourceDirectory, targetDirectory, journal, dirLock);
                         if (!dirLock.VerifyUnchanged(out _)) return false;
@@ -552,8 +600,9 @@ namespace Auto7z_WPF.Services
             catch (Exception ex)
             {
                 // 保留已有恢复提示；只把故障类别和码交给调用方，不向正在搬迁的根写日志。
-                LastMigrationWarning = "数据目录搬迁失败：" + ex.GetType().Name + " (0x" + ex.HResult.ToString("X8") + ")"
-                    + (string.IsNullOrEmpty(LastMigrationWarning) ? string.Empty : Environment.NewLine + LastMigrationWarning);
+                PrependWarning(string.IsNullOrEmpty(LastMigrationWarning) ? string.Empty : Environment.NewLine,
+                    "Migration_Failure",
+                    "数据目录搬迁失败：{0}", ex.GetType().Name + " (0x" + ex.HResult.ToString("X8") + ")");
                 return false;
             }
         }
@@ -996,7 +1045,8 @@ namespace Auto7z_WPF.Services
                 // 或者把外部文件搬进来。迁移不能跳过后继续清源。
                 if (IsRecoveryDirectory(file))
                 {
-                    LastMigrationWarning = "请先核对并另存已有恢复记录：" + file;
+                    SetWarning("Migration_ExistingRecord",
+                        "请先核对并另存已有恢复记录：{0}", file);
                     throw new IOException("源目录包含待处理的恢复记录。");
                 }
                 if (ExistsAsReparsePoint(file))
@@ -1015,7 +1065,8 @@ namespace Auto7z_WPF.Services
                 // 这里最终要删除整棵子树，判断不了就必须当链接处理。
                 if (IsRecoveryDirectory(directory))
                 {
-                    LastMigrationWarning = "请先核对并另存已有恢复区：" + directory;
+                    SetWarning("Migration_ExistingRecovery",
+                        "请先核对并另存已有恢复区：{0}", directory);
                     throw new IOException("源目录包含待处理的恢复区。");
                 }
                 if (ExistsAsReparsePoint(directory))
@@ -1224,12 +1275,6 @@ namespace Auto7z_WPF.Services
         }
 
         private const int FileDispositionInfo = FileSystemHelper.FileDispositionInfo;
-        private const int FileStreamInfo = 7;
-        private const int ErrorHandleEof = 38;
-        private const int StreamInfoBufferBytes = 4096;
-        // FILE_STREAM_INFO：两个 DWORD 和两个 LARGE_INTEGER 后是 UTF-16 流名。
-        private const int StreamNameOffset = 2 * sizeof(uint) + 2 * sizeof(long);
-        private const string DefaultDataStream = "::$DATA";
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetFileInformationByHandle(SafeFileHandle file, int informationClass,
@@ -1270,32 +1315,6 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct BY_HANDLE_FILE_INFORMATION_MOVER
-        {
-            public uint FileAttributes;
-            public FILETIME_MOVER CreationTime;
-            public FILETIME_MOVER LastAccessTime;
-            public FILETIME_MOVER LastWriteTime;
-            public uint VolumeSerialNumber;
-            public uint FileSizeHigh;
-            public uint FileSizeLow;
-            public uint NumberOfLinks;
-            public uint FileIndexHigh;
-            public uint FileIndexLow;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct FILETIME_MOVER
-        {
-            public uint Low;
-            public uint High;
-        }
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetFileInformationByHandle(
-            SafeFileHandle file, out BY_HANDLE_FILE_INFORMATION_MOVER info);
-
         private const uint FILE_SHARE_ALL_IDENTITY = 0x1 | 0x2 | 0x4; // Read | Write | Delete
         private const uint OPEN_EXISTING_IDENTITY = FileSystemHelper.OpenExisting;
         private const uint FILE_FLAG_OPEN_REPARSE_POINT_IDENTITY = FileSystemHelper.FileFlagOpenReparsePoint;
@@ -1316,8 +1335,7 @@ namespace Auto7z_WPF.Services
             identity = default(FileIdentity);
             if (handle == null || handle.IsInvalid || handle.IsClosed) return false;
 
-            BY_HANDLE_FILE_INFORMATION_MOVER info;
-            if (!GetFileInformationByHandle(handle, out info)) return false;
+            if (!NtfsFileGuard.GetFileInformationByHandle(handle, out var info)) return false;
             if ((info.FileAttributes & (uint)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
                 return false;
 
@@ -1411,10 +1429,6 @@ namespace Auto7z_WPF.Services
         private static extern bool SetRenameInfo(SafeFileHandle file, int informationClass,
             IntPtr buffer, uint size);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int informationClass,
-            [Out] byte[] buffer, uint size);
-
         private static void RenameWithoutReplace(SafeFileHandle handle, string destination)
         {
             if (HasReparsePointAncestor(destination)) throw new IOException("提交路径不安全。");
@@ -1468,18 +1482,7 @@ namespace Auto7z_WPF.Services
 
         // 只迁移可以完整表示成一个普通数据流的文件。只复制主流再清源会丢掉 ADS；
         // 硬链接和 EFS 也不能在新对象上等价重建。清源、撤销前要在最终句柄上再查。
-        private static bool HasPlainData(SafeFileHandle handle)
-        {
-            byte[] streams = new byte[StreamInfoBufferBytes];
-            int nameBytes = DefaultDataStream.Length * sizeof(char);
-            return GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION_MOVER info)
-                && info.NumberOfLinks == 1
-                && (info.FileAttributes & (uint)(FileAttributes.ReadOnly | FileAttributes.Encrypted)) == 0
-                && GetFileInformationByHandleEx(handle, FileStreamInfo, streams, (uint)streams.Length)
-                && BitConverter.ToUInt32(streams, 0) == 0
-                && BitConverter.ToUInt32(streams, sizeof(uint)) == nameBytes
-                && Encoding.Unicode.GetString(streams, StreamNameOffset, nameBytes) == DefaultDataStream;
-        }
+        internal static bool HasPlainData(SafeFileHandle handle) => NtfsFileGuard.HasPlainData(handle);
 
         private static FileStream OpenPrevious(string path, out FileIdentity identity)
         {
@@ -1651,8 +1654,12 @@ namespace Auto7z_WPF.Services
                     // 释放失败不能掩盖迁移故障，也不能据此删除待核对的记录。
                 }
             }
-            LastMigrationWarning = (journal.Pending == null ? "无法创建迁移记录，请检查：" : "请另存两侧，并核对待处理记录，勿直接删除：")
-                + journal.PendingPath + Environment.NewLine + LastMigrationWarning;
+            if (journal.Pending == null)
+                PrependWarning(Environment.NewLine, "Migration_PendingCreate",
+                    "无法创建迁移记录，请检查：{0}", journal.PendingPath);
+            else
+                PrependWarning(Environment.NewLine, "Migration_PendingRetained",
+                    "请另存两侧，并核对待处理记录，勿直接删除：{0}", journal.PendingPath);
         }
 
         private static void PublishReplacements(CopyJournal journal)
@@ -1799,8 +1806,8 @@ namespace Auto7z_WPF.Services
             if (!retain && journal.RecoveryLock != null && !HasReparsePointAncestor(journal.RecoveryRoot))
                 RemoveEmptyDirectory(journal.RecoveryRoot);
             if (retain || ProbeDirectory(journal.RecoveryRoot) != DirectoryProbe.Missing)
-                LastMigrationWarning = "请保留并核对旧版恢复区（如有 index.tsv，按其中的原路径核对）：" + journal.RecoveryRoot
-                    + Environment.NewLine + LastMigrationWarning;
+                PrependWarning(Environment.NewLine, "Migration_RecoveryRetained",
+                    "请保留并核对旧版恢复区（如有 index.tsv，按其中的原路径核对）：{0}", journal.RecoveryRoot);
         }
 
         /// <summary>

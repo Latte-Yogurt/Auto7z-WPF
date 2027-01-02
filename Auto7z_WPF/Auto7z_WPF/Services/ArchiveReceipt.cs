@@ -10,9 +10,9 @@ using Microsoft.Win32.SafeHandles;
 namespace Auto7z_WPF.Services
 {
     /// <summary>
-    /// 压缩残片的附加凭据。前三行仍是旧标记；第四行绑定这批文件的对象和版本。
-    /// 正常失败清理只认本次子进程打开过的文件。崩溃恢复对明确残缺的临时文件与分卷
-    /// 另有受限兼容规则，绝不在恢复时按目录现状补签。
+    /// 压缩计划标记的可选第四行记录观测到的文件集摘要，供 DeleteSet 严格核对。
+    /// TaskStateService 的普通失败与崩溃恢复清理不以该摘要限定文件集：归属匹配时
+    /// 可清理目录树，崩溃恢复缺标时还可按顶层文件名降级（风险见 DL-11～13）。
     /// </summary>
     internal sealed class ArchiveReceipt
     {
@@ -63,7 +63,7 @@ namespace Auto7z_WPF.Services
             }
             catch (Exception)
             {
-                // 不支持查询、锁冲突等只影响自动清理。禁止用文件名作为降级判据。
+                // 不支持查询或锁冲突时停止采样，不在此处按文件名补签。
                 _nextSample = long.MaxValue;
             }
         }

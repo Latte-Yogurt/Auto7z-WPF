@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 using System.Threading;
@@ -129,12 +130,30 @@ namespace Auto7z_WPF.Services
         private static volatile RegisteredJob _currentJob;
         private static string CurrentContextJobId => _currentJob?.Owner.JobId;
 
+        // ExecuteTask 在实际工作线程内同步执行。作用域不随 ExecutionContext 流向其它线程；
+        // 同线程嵌套执行时保存上一层，不能让未登记的内层 finally 拾取外层或其它 VM 的任务。
+        [ThreadStatic] private static TaskFinishScope _finishScope;
+
+        internal sealed class TaskFinishScope : IDisposable
+        {
+            private readonly TaskFinishScope _previous = _finishScope;
+            private RegisteredJob _registered;
+
+            internal TaskFinishScope() { _finishScope = this; }
+            internal void CaptureRegistration() { _registered = _currentJob; }
+            internal bool OwnsCurrentJob => _registered != null && _registered == _currentJob;
+            internal void Finish() { TryFinishTask(_registered); }
+            public void Dispose() { _finishScope = _previous; }
+        }
+
         // 登记与提交均在状态互斥体内。只有实际进入收尾（或登记失败）才允许重试；
         // 闸/互斥体超时时也只向原对象单向发布请求，绝不能把请求转给后来的任务。
         private sealed class RegisteredJob
         {
             public readonly JobLockSnapshot Owner;
             public readonly string OutputDirectory;
+            public readonly bool HasFinishScope = _finishScope != null;
+            public readonly int RegistrationThread = Thread.CurrentThread.ManagedThreadId;
             public volatile bool ActivePublished;
             public volatile bool FinishRequested;
             public bool DonePublished;
@@ -188,6 +207,17 @@ namespace Auto7z_WPF.Services
 
         internal static bool TryRegisterTask(string outputDirectory, string archiveFormat, string operation, string archiveName)
         {
+            return TryRegisterTaskCore(outputDirectory, archiveFormat, operation, archiveName, false);
+        }
+
+        internal static bool TryRegisterExtraction(string outputDirectory, string archiveFormat)
+        {
+            return TryRegisterTaskCore(outputDirectory, archiveFormat, "Extract", null, true);
+        }
+
+        private static bool TryRegisterTaskCore(string outputDirectory, string archiveFormat, string operation,
+            string archiveName, bool newExtraction)
+        {
             if (archiveName != null && (operation != "Compress" || !IsValidPlan(archiveName)
                 || Directory.Exists(outputDirectory))) return false;
             if (string.IsNullOrWhiteSpace(outputDirectory)) return false;
@@ -202,6 +232,7 @@ namespace Auto7z_WPF.Services
             }
 
             RegisteredJob registering = null;
+            IDisposable extractionPin = null;
 
             try
             {
@@ -224,6 +255,9 @@ namespace Auto7z_WPF.Services
                         LogService_Write("无法核实任务保护路径，已拒绝启动任务", LogService.ErrorLevel.Warning);
                         return false;
                     }
+
+                    // 解压目标若已占用，连恢复也不在本次登记中触发。此检查不能代替后面的独占创建。
+                    if (newExtraction && !ConfirmedMissing(outputDirectory)) return false;
 
                     // 活动任务不能因重复登记而提前结束。尚未确认收尾时也不能退回通用崩溃恢复，
                     // 否则换锁、缺锁或 PID 时间不符可能被当成过期任务清理。
@@ -249,9 +283,25 @@ namespace Auto7z_WPF.Services
                     _finishedLock = null;
                     registering = new RegisteredJob(owner, outputDirectory);
                     _currentJob = registering;
+                    // 持互斥体，在发布 active 前绑定；登记中途失败也只重试本次实际建立的凭据。
+                    _finishScope?.CaptureRegistration();
                     string jobId = owner.JobId;
 
-                    // 先写 active 状态，再由 WriteOwnerMarker 创建目录并写归属标记。
+                    // 真实解压在发布 active 前独占创建末级目录。冲突时只能撤回本次锁，
+                    // 不能把别人的目录记成可恢复的产物，也不能清理原目录（即使为空）。
+                    if (newExtraction)
+                    {
+                        using (DataFileGuard.PinExistingDirectory(FileSystemHelper.GetDirectoryNameLongPathSafe(outputDirectory)))
+                        {
+                            if (!CreateDirectoryW(outputDirectory, IntPtr.Zero))
+                                throw new IOException("无法独占创建解压目录");
+                            extractionPin = DataFileGuard.PinExistingDirectory(outputDirectory);
+                        }
+                        if (Directory.GetFileSystemEntries(outputDirectory).Length != 0)
+                            throw new IOException("新建解压目录已被占用");
+                    }
+
+                    // 发布 active 后写归属标记。压缩和兼容入口仍由 WriteOwnerMarker 建目录。
                     registering.ActivePublished = WriteState(StateActive, jobId, outputDirectory, owner.JobStartedAt,
                         archiveFormat, operation);
                     if (!registering.ActivePublished || !MatchesActiveState(registering))
@@ -272,7 +322,7 @@ namespace Auto7z_WPF.Services
                         // 发布 active 后须提交并复核 done 才尝试撤锁；未确认时保留登记凭据，
                         // 供外层 finally 或下次登记前重试，不假定盘上仍是 active。
                         registering.FinishRequested = true;
-                        if (TryCommitPendingFinish(registering))
+                        if (TryCommitPendingFinish(registering) && !newExtraction)
                             TryDeleteEmptyGeneratedDirectory(outputDirectory);
                         return false;
                     }
@@ -308,7 +358,7 @@ namespace Auto7z_WPF.Services
                             }
                             else if (_currentJob == registering)
                             {
-                                if (TryCommitPendingFinish(registering) && registering.ActivePublished)
+                                if (TryCommitPendingFinish(registering) && registering.ActivePublished && !newExtraction)
                                     TryDeleteEmptyGeneratedDirectory(outputDirectory);
                             }
                         }
@@ -326,9 +376,13 @@ namespace Auto7z_WPF.Services
             }
             finally
             {
+                extractionPin?.Dispose();
                 MigrationGate.ExitWrite();
             }
         }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern bool CreateDirectoryW(string path, IntPtr security);
 
         private static bool IsPersistedJob(string jobId, string stateName, string outputDirectory)
         {
@@ -400,8 +454,40 @@ namespace Auto7z_WPF.Services
         /// <summary>任务结束（成功/失败/取消）后请求收尾；已发布的任务须提交并复核 done 后才尝试撤锁。</summary>
         public static void MarkTaskFinished()
         {
+            if (_finishScope != null)
+            {
+                _finishScope.Finish();
+                return;
+            }
+
+            // 保留无作用域调用方及正常待提交重试；不能从域外提前结束正在执行的 VM 任务。
             var job = _currentJob;
-            if (job == null) return;
+            if (job != null && (!job.HasFinishScope || job.FinishRequested)) TryFinishTask(job);
+        }
+
+        // 登记成功时绑定原对象；摘要期间可能已有另一个任务登记，两层 finally 都只能重试这一份。
+        internal sealed class CompressionFinish
+        {
+            private readonly RegisteredJob _job;
+
+            internal CompressionFinish(string outputDirectory)
+            {
+                var job = _currentJob;
+                if (job != null && job.OutputDirectory == outputDirectory && job.ActivePublished && !job.FinishRequested)
+                    _job = job;
+            }
+
+            internal bool TryFinishBeforeChecksum() => TryFinishTask(_job, beforeChecksum: true);
+
+            internal void Retry()
+            {
+                if (_job != null && _job.FinishRequested) TryFinishTask(_job);
+            }
+        }
+
+        private static bool TryFinishTask(RegisteredJob job, bool beforeChecksum = false)
+        {
+            if (job == null || job != _currentJob) return false;
 
             // **收尾必须收敛，不能因为一次 100ms 的锁竞争就永久放弃。**（P1-B）
             //
@@ -448,7 +534,7 @@ namespace Auto7z_WPF.Services
                 if (MigrationGate.IsWritingByCurrentThread)
                 {
                     job.FinishRequested = true;
-                    return;
+                    return false;
                 }
 
                 if (budget.ElapsedMilliseconds >= FinishGateBudgetMs) break;
@@ -462,7 +548,7 @@ namespace Auto7z_WPF.Services
                 // 预算耗尽：只更新原对象的内存请求，不越闸改盘（见上面 ①）。
                 // 此处不写日志，日志写入同样要取闸。
                 job.FinishRequested = true;
-                return;
+                return false;
             }
 
         #endregion
@@ -473,11 +559,20 @@ namespace Auto7z_WPF.Services
                 {
                     if (mutex != null)
                     {
-                        if (_currentJob != job) return;
+                        if (_currentJob != job) return false;
+                        bool fresh = job.ActivePublished && !job.FinishRequested && !job.Recovered && !job.DonePublished;
                         job.FinishRequested = true;
+                        if (beforeChecksum && (!fresh || !HasOwnerMarker(job.OutputDirectory, job.Owner.JobId)
+                            || FileSystemHelper.HasReparsePointAncestor(StateFilePath)
+                            || GetValue(TryParse(StateFilePath), JobOperationKey) != "Compress")) return false;
                         if (!TryCommitPendingFinish(job))
+                        {
                             LogService_Write("任务收尾未能确认锁身份或状态，保留凭据供重试", LogService.ErrorLevel.Warning);
-                        return;
+                            return false;
+                        }
+                        // 普通收尾允许摘标或解锁暂未成功；只有确认本代已提交、原锁及标记已退才放行摘要。
+                        return !beforeChecksum || (job.DonePublished && _finishedLock == null
+                            && ConfirmedMissing(LockFilePath) && ConfirmedMissing(OwnerMarkerPath(job.OutputDirectory)));
                     }
                     // **拿不到互斥体时不能什么都不做。**
                     //
@@ -502,6 +597,15 @@ namespace Auto7z_WPF.Services
             {
                 MigrationGate.ExitWrite();
             }
+            return false;
+        }
+
+        private static bool ConfirmedMissing(string path)
+        {
+            if (FileSystemHelper.HasReparsePointAncestor(path)) return false;
+            try { File.GetAttributes(path); }
+            catch (FileNotFoundException) { return true; }
+            return false;
         }
 
         // 本进程登记任务的收尾复核只以主文件为准：旧 .bak 中也可能正好有 active，或上一次空 JobId 的 done。
@@ -597,7 +701,9 @@ namespace Auto7z_WPF.Services
                     RemoveOwnerMarker(job.OutputDirectory, job.Owner.JobId);
                 }
 
-                LogService_Write("任务收尾未能取得状态互斥体：已摘除所有权标记，产物目录将在下次启动被保守保留",
+                // 摘标是尽力而为；即使成功，也不能保证下次恢复不清理匹配的残片。
+                LogService_Write("任务收尾未能取得状态互斥体：已尝试摘除所有权标记，未能确认收尾；"
+                    + "请人工核查产物，缺标时仍可能按顶层文件名清理匹配项",
                     LogService.ErrorLevel.Warning);
             }
             catch
@@ -720,7 +826,7 @@ namespace Auto7z_WPF.Services
                 {
                     // 有 active/cleaning 状态却未检出锁：无法交叉验证任务归属。
                     // 不删产物，只尝试清空 job 并记一条告警。
-                    LogService_Write("任务状态异常：有未完成任务标记但锁文件缺失，已清空状态、保留磁盘文件", LogService.ErrorLevel.Warning);
+                    LogService_Write("任务状态异常：有未完成任务标记但锁文件缺失，尝试清空状态、保留磁盘文件", LogService.ErrorLevel.Warning);
                     ClearJob();
                     return;
                 }
@@ -887,6 +993,15 @@ namespace Auto7z_WPF.Services
                 verdict = JudgeProductSet(outputDir, archiveFormat, operation);
             }
 
+            // 只补充崩溃恢复的保留证据；不改变原候选、普通失败/取消或后续清理授权。
+            if (verdict == ProductSetVerdict.Incomplete && operation == "Compress")
+            {
+                verdict = ProtectRenamedArchive(outputDir, archiveFormat);
+                if (verdict == ProductSetVerdict.Complete)
+                    LogService_Write("崩溃恢复：发现无标准后缀但完整性测试通过的归档，保留产物目录",
+                        LogService.ErrorLevel.Warning);
+            }
+
             if (verdict == ProductSetVerdict.Complete)
             {
                 LogService_Write(
@@ -920,6 +1035,90 @@ namespace Auto7z_WPF.Services
                     ? "清理检查后未检出产物目录。"
                     : "产物目录保留或未清理完，请人工检查。") + " 产物目录=" + outputDir, LogService.ErrorLevel.Warning);
             TryMarkRecoveredJobDoneAndReleaseLock(outputDir, jobId, removeOwnerMarker: true);
+        }
+
+        // 只有完整通过指定格式的 7z t 才提升为 Complete。任何查不清的新增候选都不进入删除。
+        // 固定祖先与顶层普通文件，不跟随链接；先核对全部条目，再让 7z 接触可能有邻卷的目录。
+        private static ProductSetVerdict ProtectRenamedArchive(string directory, string archiveFormat)
+        {
+            const int maxEntries = 128, maxTests = 2;
+            var budget = Stopwatch.StartNew();
+            var files = new Dictionary<string, FileStream>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (!IsSafeOutput(directory) || !FileSystemHelper.IsGeneratedFolderName(Path.GetFileName(directory))
+                    || !DataDirectoryMover.SupportsIdentity(directory)) return ProductSetVerdict.Unknown;
+                using (DataFileGuard.PinExistingDirectory(directory))
+                {
+                    foreach (string path in Directory.EnumerateFileSystemEntries(directory))
+                    {
+                        if (files.Count >= maxEntries || budget.ElapsedMilliseconds >= ArchiveVerifier.RecoveryProbeBudgetMs
+                            || files.ContainsKey(path) || (File.GetAttributes(path) & (FileAttributes.Directory
+                                | FileAttributes.Device | FileAttributes.ReparsePoint)) != 0) return ProductSetVerdict.Unknown;
+                        DataFileGuard.CheckPath(path, directory);
+                        var handle = CreateFileW(path, FileSystemHelper.GenericRead, (uint)FileShare.Read, IntPtr.Zero,
+                            FileSystemHelper.OpenExisting, FileSystemHelper.FileFlagOpenReparsePoint, IntPtr.Zero);
+                        try
+                        {
+                            DataFileGuard.CheckFile(path, directory, handle);
+                            files.Add(path, new FileStream(handle, FileAccess.Read, 262));
+                        }
+                        catch { handle.Dispose(); throw; }
+                    }
+
+                    int tests = 0;
+                    var result = ProductSetVerdict.Incomplete;
+                    foreach (var entry in files)
+                    {
+                        if (budget.ElapsedMilliseconds >= ArchiveVerifier.RecoveryProbeBudgetMs) return ProductSetVerdict.Unknown;
+                        string name = Path.GetFileName(entry.Key);
+                        if (string.Equals(name, OwnerMarkerFileName, StringComparison.OrdinalIgnoreCase)
+                            || HasArchiveExtension(name)) continue; // 含两步任务的 .tar 中间件，已走原判据。
+                        if (HasVolumeSuffix(name) || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // 不能用孤立卷或尚未发布的文件证明交付，也不因缺卷或纯暂存放行删除。
+                            result = ProductSetVerdict.Unknown;
+                            continue;
+                        }
+
+                        var file = entry.Value;
+                        string magic = ArchiveFormatMap.ReadMagic(file);
+                        if (magic == null || !HasArchiveExtension("." + magic)) continue;
+                        if (magic == "tar" && string.Equals(archiveFormat, "Tar+Zstd", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // 原名 .tar 已按旧判据排除。改名后不能确认是中间件还是另一份包，不认作成品。
+                            result = ProductSetVerdict.Unknown;
+                            continue;
+                        }
+                        if (++tests > maxTests || !GetFileInformationByHandle(file.SafeFileHandle, out TempFileInfo before))
+                            return ProductSetVerdict.Unknown;
+                        var integrity = ArchiveVerifier.CheckRenamedArchiveIntegrity(entry.Key, magic, budget);
+                        DataFileGuard.CheckFile(entry.Key, directory, file.SafeFileHandle);
+                        if (!GetFileInformationByHandle(file.SafeFileHandle, out TempFileInfo after)
+                            || before.SizeLow != after.SizeLow || before.SizeHigh != after.SizeHigh
+                            || before.Write.dwLowDateTime != after.Write.dwLowDateTime
+                            || before.Write.dwHighDateTime != after.Write.dwHighDateTime) return ProductSetVerdict.Unknown;
+                        if (integrity == ArchiveIntegrity.Intact)
+                        {
+                            result = ProductSetVerdict.Complete;
+                            break;
+                        }
+                        result = ProductSetVerdict.Unknown;
+                    }
+
+                    int count = 0;
+                    foreach (string path in Directory.EnumerateFileSystemEntries(directory))
+                    {
+                        if (!files.TryGetValue(path, out FileStream file) || ++count > files.Count)
+                            return ProductSetVerdict.Unknown;
+                        DataFileGuard.CheckFile(path, directory, file.SafeFileHandle);
+                    }
+                    return count == files.Count && budget.ElapsedMilliseconds < ArchiveVerifier.RecoveryProbeBudgetMs
+                        ? result : ProductSetVerdict.Unknown;
+                }
+            }
+            catch { return ProductSetVerdict.Unknown; }
+            finally { foreach (var file in files.Values) file.Dispose(); }
         }
 
         /// <summary>
@@ -1487,12 +1686,29 @@ namespace Auto7z_WPF.Services
                         DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), processStart };
                 string path = LockFilePath;
                 if (!FileSystemHelper.IsWithinFilesystemBoundary(path, AppPaths.DataDirectory)) return false;
-                using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                using (var writer = new StreamWriter(fs, _utf8NoBom))
+                // 只给本次独占新建的对象申请删除权；成功时正常关闭，保留四行锁。
+                using (var fs = new FileStream(path, FileMode.CreateNew, FileSystemRights.Write | FileSystemRights.Delete,
+                    FileShare.None, 4096, FileOptions.None))
                 {
-                    foreach (string line in lines) writer.WriteLine(line);
-                    writer.Flush();
-                    fs.Flush(true);
+                    // 写前取句柄，避免出错后再取句柄触发缓冲区刷新。writer 不能关闭它。
+                    SafeFileHandle handle = fs.SafeFileHandle;
+                    try
+                    {
+                        using (var writer = new StreamWriter(fs, _utf8NoBom, 1024, true))
+                        {
+                            foreach (string line in lines) writer.WriteLine(line);
+                            writer.Flush();
+                        }
+                        fs.Flush(true);
+                    }
+                    catch
+                    {
+                        // 不按路径重开、不凭空文件认领；无法置删除标志时保留锁，禁止接管。
+                        byte remove = 1;
+                        if (!SetFileInformationByHandle(handle, FileSystemHelper.FileDispositionInfo, ref remove, 1))
+                            LogService_Write("新建任务锁写入失败，未能撤回，请核对 job.lock", LogService.ErrorLevel.Warning);
+                        throw;
+                    }
                 }
                 owner = new JobLockSnapshot(lines);
                 return true;
@@ -1866,7 +2082,7 @@ namespace Auto7z_WPF.Services
                     return;
                 }
                 bool removed = DeleteOutputDirectoryCore(directory, job.Owner.JobId, CleanupOrigin.Ordinary) == CleanupDisposition.Deleted;
-                LogService_Write((removed ? "压缩未完成，已清理残片目录：" : "压缩残片未清理完，请人工检查：") + directory,
+                LogService_Write((removed ? "压缩未完成，检查后未检出残片目录：" : "压缩残片未清理完，请人工检查：") + directory,
                     LogService.ErrorLevel.Warning);
             }
             catch (Exception ex)
@@ -2045,14 +2261,21 @@ namespace Auto7z_WPF.Services
                 return false;
             }
 
+            int matched = 0;
+            int skipped = 0;
             int deleted = 0;
             int failed = 0;
             foreach (string file in files)
             {
                 string name = Path.GetFileName(file);
                 if (!IsIncompleteWriteArtifact(name) && !IsSplitArchiveVolumeArtifact(name)) continue;
+                matched++;
                 if (!FileSystemHelper.IsWithinFilesystemBoundary(file, directory)
-                    || FileSystemHelper.ExistsAsReparsePoint(file)) continue;
+                    || FileSystemHelper.ExistsAsReparsePoint(file))
+                {
+                    skipped++;
+                    continue;
+                }
                 try
                 {
                     File.Delete(file);
@@ -2096,8 +2319,9 @@ namespace Auto7z_WPF.Services
                 }
             }
 
-            LogService_Write(deleted > 0
-                ? "降级清理完成：目录 " + directory + "，删除 " + deleted + " 个残片"
+            LogService_Write(matched > 0
+                ? "降级清理：目录 " + directory + "，命中 " + matched + "，保护跳过 " + skipped
+                    + "，删除调用返回 " + deleted + "，失败 " + failed
                 : "降级清理：目录里没有匹配清理规则的文件（保留不动）：" + directory,
                 LogService.ErrorLevel.Warning);
             return false;
@@ -2180,42 +2404,81 @@ namespace Auto7z_WPF.Services
             return state;
         }
 
-        internal static void RecordSevenZipChild(Process process)
+        // 在 Start 之前绑定本次同步工作线程的登记；日志、回调或重试期间都不能换成新任务。
+        internal static Action<Process> CaptureChildRegistration(CancellationToken cancellation)
         {
-            string jobId = ActiveJobId;
-            if (string.IsNullOrEmpty(jobId)) return;
+            var job = _currentJob;
+            if (job == null || !CanRegisterChild(job)) return null;
+            return process => RecordSevenZipChild(process, job, cancellation);
+        }
+
+        private static bool CanRegisterChild(RegisteredJob job)
+        {
+            return job == _currentJob && job.ActivePublished && !job.FinishRequested
+                && job.RegistrationThread == Thread.CurrentThread.ManagedThreadId
+                && (job.HasFinishScope ? _finishScope?.OwnsCurrentJob == true : _finishScope == null);
+        }
+
+        private static void RecordSevenZipChild(Process process, RegisteredJob job, CancellationToken cancellation)
+        {
+            string stage = "身份";
             try
             {
                 // SafeHandle 由调用者持有；此处不释放、不按 PID 重开。登记失败不妨碍正常压解。
                 SafeProcessHandle child = process.SafeHandle;
-                if (!GetProcessTimes(child, out long created, out _, out _, out _)
-                    || WaitForSingleObject(child, 0) != WaitTimeout || !MigrationGate.TryEnterWrite()) return;
-                try
+                var elapsed = Stopwatch.StartNew();
+                if (WaitForSingleObject(child, 0) == 0) return;
+                string receipt = GetProcessTimes(child, out long created, out _, out _, out _)
+                    ? BuildChildReceipt(job.Owner, process.Id, created) : null;
+                // 互斥体只即时试取；两次短退让在闸和锁以外，100ms 是重试门槛，不封顶文件 I/O。
+                for (int attempt = 0; receipt != null && attempt < 3; attempt++)
                 {
-                    using (var mutex = AcquireMutex(immediate: true))
-                    using (var current = Process.GetCurrentProcess())
+                    if (attempt > 0 && (elapsed.ElapsedMilliseconds >= 100 || cancellation.IsCancellationRequested
+                        || cancellation.WaitHandle.WaitOne(attempt == 1 ? 10 : 25) || elapsed.ElapsedMilliseconds >= 100)) break;
+                    if (WaitForSingleObject(child, 0) == 0) return;
+                    // 原有的首尝试不因刚收到取消而跳过；取消只截断后续退让和补写。
+                    if (!CanRegisterChild(job)) break;
+                    stage = "写入闸";
+                    if (!MigrationGate.TryEnterWrite()) break;
+                    try
                     {
-                        if (mutex == null || jobId != ActiveJobId) return;
-                        JobLockSnapshot owner = ReadJobLock();
-                        if (owner == null || owner.Pid != current.Id
-                            || owner.ProcessStartTime != GetCurrentProcessStartTimeUtc()) return;
-                        var state = ReadActiveOwner(owner, jobId);
-                        string receipt = BuildChildReceipt(owner, process.Id, created);
-                        if (state == null || receipt == null || !MatchesChild(child, owner, receipt,
-                            SevenZipComponents.SevenZipExePath)) return;
-                        WriteState(StateActive, jobId, GetValue(state, JobOutputDirKey), owner.JobStartedAt,
-                            GetValue(state, JobArchiveFormatKey), GetValue(state, JobOperationKey), receipt);
+                        stage = "状态互斥体";
+                        using (var mutex = AcquireMutex(immediate: true))
+                        {
+                            if (mutex == null) continue;
+                            stage = "原锁和主状态";
+                            if (!CanRegisterChild(job) || (attempt > 0 && cancellation.IsCancellationRequested)
+                                || FileSystemHelper.HasReparsePointAncestor(LockFilePath)) break;
+                            using (var file = File.Open(LockFilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                            {
+                                if (!MatchesOwnedLock(file, job.Owner)) break;
+                                var state = ReadActiveOwner(job.Owner, job.Owner.JobId);
+                                if (state == null) continue;
+                                if (GetValue(state, JobOutputDirKey) != job.OutputDirectory) break;
+                                stage = "子进程身份";
+                                if (!MatchesChild(child, job.Owner, receipt, SevenZipComponents.SevenZipExePath)
+                                    || !CanRegisterChild(job)) break;
+                                // 上次发布结果不明时先查 active 主件；不把旧子、备份或同文跳写当本次发布。
+                                if (GetValue(state, ChildReceiptKey) == receipt) return;
+                                stage = "写入";
+                                if (!WriteState(StateActive, job.Owner.JobId, job.OutputDirectory, job.Owner.JobStartedAt,
+                                    GetValue(state, JobArchiveFormatKey), GetValue(state, JobOperationKey), receipt)) continue;
+                                stage = "回读";
+                                var primary = ReadActiveOwner(job.Owner, job.Owner.JobId);
+                                if (GetValue(primary, JobOutputDirKey) == job.OutputDirectory
+                                    && GetValue(primary, ChildReceiptKey) == receipt) return;
+                            }
+                        }
                     }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    { /* 临时占用可在原身份下短暂重试；下轮先复核主件。 */ }
+                    finally { MigrationGate.ExitWrite(); }
                 }
-                finally
-                {
-                    MigrationGate.ExitWrite();
-                }
+                if (WaitForSingleObject(child, 0) == 0) return;
             }
-            catch (Exception ex)
-            {
-                LogService_Write("未能登记 7-Zip 子进程，恢复时不猜测进程身份：" + ex.Message, LogService.ErrorLevel.Warning);
-            }
+            catch (Exception) { /* 只记录固定阶段，不输出命令、路径或异常正文。 */ }
+            LogService_Write("未能确认 7-Zip 子进程登记（" + stage + "）；缺少回执不能证明进程已退出",
+                LogService.ErrorLevel.Warning);
         }
 
         // true 表示传入状态没有子进程回执（旧任务仍走原有产物判据），或按打开/等待结果判定登记进程已退出。

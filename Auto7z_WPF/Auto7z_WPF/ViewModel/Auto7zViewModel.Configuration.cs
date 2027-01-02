@@ -1,4 +1,6 @@
+using System;
 using System.IO;
+using System.Threading;
 using Auto7z_WPF.Services;
 
 namespace Auto7z_WPF
@@ -48,6 +50,24 @@ namespace Auto7z_WPF
 
         #endregion
         #region 便携模式切换
+        // 失败后日志根仍是源目录。只暂存本轮首次失败的目标模式和原始诊断，
+        // 待该目标真正提交后尝试一次；不向源目录补写，也不无限积压重复失败。
+        private Tuple<bool, string> _pendingMigrationError;
+
+        private void TryLogMigrationError()
+        {
+            var pending = Volatile.Read(ref _pendingMigrationError);
+            if (pending == null || !MigrationGate.TryEnterWrite()) return;
+            try
+            {
+                // 普通写入许可覆盖目标核对和日志调用，避免中间再次切换到源目录。
+                if (_isPortable != pending.Item1 || AppPaths.IsPortable != pending.Item1) return;
+                if (Interlocked.CompareExchange(ref _pendingMigrationError, null, pending) == pending)
+                    _logService.WriteLog("此前迁移失败（延迟记录，行首时间为写入时间）：" + pending.Item2, LogService.ErrorLevel.Error);
+            }
+            finally { MigrationGate.ExitWrite(); }
+        }
+
         public bool SetPortableMode(bool portable)
         {
             if (portable == _isPortable) return true;
@@ -79,7 +99,8 @@ namespace Auto7z_WPF
 
             // 在闸门内观察便携目录，开闸后再提示。
             string portableRootNotEmpty = null;
-            string migrationWarning;
+            DataDirectoryMover.MigrationWarning migrationWarning;
+            bool moved;
 
             // **搬迁与模式切换必须是一个事务，闸门要罩住整段**（BUG-03）。
             //
@@ -105,44 +126,56 @@ namespace Auto7z_WPF
             using (MigrationGate.SuspendWrites())
             {
                 // 只有搬迁和便携标识都提交后才切换内存状态；部分清源失败需保留恢复提示。
-                bool moved = portable ? DataDirectoryMover.MoveToPortable()
-                                          : DataDirectoryMover.MoveToLocal();
+                moved = portable ? DataDirectoryMover.MoveToPortable()
+                                 : DataDirectoryMover.MoveToLocal();
 
-                migrationWarning = DataDirectoryMover.LastMigrationWarning;
-                if (!moved)
+                migrationWarning = DataDirectoryMover.LastMigrationDetails;
+                if (moved)
                 {
-                    string message = EnumText.GetErrorText("Err_PortableMoveFailed", "切换{0}失败：数据目录没能移动", modeName);
-                    if (!string.IsNullOrEmpty(migrationWarning))
-                        message += System.Environment.NewLine + migrationWarning;
-                    ReportError(message);
-                    return false;
-                }
+                    // 搬运已经在闸门内完成，下面几步必须**也在闸门内**做完，
+                    // 否则又会打开上面那个「旧模式写回旧目录」的窗口。
+                    _isPortable = portable;
+                    // 先设模式（它会作废缓存的数据目录），再重置日志句柄 ——
+                    // LogService 的日志路径是从 AppPaths.DataDirectory 现算的，顺序反了就会
+                    // 把句柄重置到旧目录上。这两个动作以前被塞在 AppPaths.IsPortable 的 setter 里，
+                    // 造成 AppPaths ↔ LogService 循环依赖，现在由调用方显式串起来。
+                    AppPaths.IsPortable = portable;
+                    LogService.ResetLogFiles();
 
-                // 搬运已经在闸门内完成，下面几步必须**也在闸门内**做完，
-                // 否则又会打开上面那个「旧模式写回旧目录」的窗口。
-                _isPortable = portable;
-                // 先设模式（它会作废缓存的数据目录），再重置日志句柄 ——
-                // LogService 的日志路径是从 AppPaths.DataDirectory 现算的，顺序反了就会
-                // 把句柄重置到旧目录上。这两个动作以前被塞在 AppPaths.IsPortable 的 setter 里，
-                // 造成 AppPaths ↔ LogService 循环依赖，现在由调用方显式串起来。
-                AppPaths.IsPortable = portable;
-                LogService.ResetLogFiles();
-
-                // 取消便携之后要确认 .config 真的没了：便携判定看的就是这个目录，
-                // 它还留着的话下次启动会被判回便携、把数据又搬回来，等于取消不掉。
-                // 目录里还有别的文件时不能强删（不是本程序的东西），只能如实告警。
-                //
-                // 这一步放在闸门内是刻意的：它决定「下次启动算不算便携」，
-                // 属于模式提交的一部分，不该在闸门外被别人抢着把目录建回来。
-                if (!portable && Directory.Exists(AppPaths.GetPortableRootDirectory()))
-                {
-                    portableRootNotEmpty = AppPaths.GetPortableRootDirectory();
+                    // 取消便携之后要确认 .config 真的没了：便携判定看的就是这个目录，
+                    // 它还留着的话下次启动会被判回便携、把数据又搬回来，等于取消不掉。
+                    // 目录里还有别的文件时不能强删（不是本程序的东西），只能如实告警。
+                    //
+                    // 这一步放在闸门内是刻意的：它决定「下次启动算不算便携」，
+                    // 属于模式提交的一部分，不该在闸门外被别人抢着把目录建回来。
+                    if (!portable && Directory.Exists(AppPaths.GetPortableRootDirectory()))
+                    {
+                        portableRootNotEmpty = AppPaths.GetPortableRootDirectory();
+                    }
                 }
             }
 
-            // 走到这里闸门已经打开：下面的日志与配置写入都是正常写入路径。
+            // 错误格式化、日志和等待用户关窗都不能占着搬迁独占闸。
+            if (!moved)
+            {
+                string message = MessageService.FormatError(
+                    EnumText.GetErrorText("Err_PortableMoveFailed", "切换{0}失败：数据目录没能移动", modeName));
+                string diagnostic = message;
+                if (migrationWarning != null)
+                {
+                    diagnostic += Environment.NewLine + migrationWarning.Diagnostic;
+                    message += Environment.NewLine + migrationWarning.ForDisplay(EnumText.GetErrorText);
+                }
+                Interlocked.CompareExchange(ref _pendingMigrationError, Tuple.Create(portable, diagnostic), null);
+                TryLogMigrationError();
+                if (CurrentRunMode == Models.RunMode.Console) WriteConsoleLine(message);
+                else _messageService.ShowErrorMessage(message, logTimeout: false);
+                return false;
+            }
 
-            if (!string.IsNullOrEmpty(migrationWarning)) ReportWarningText(migrationWarning);
+            TryLogMigrationError();
+            if (migrationWarning != null)
+                ReportWarningText(migrationWarning.ForDisplay(EnumText.GetErrorText), migrationWarning.Diagnostic);
 
             // 只在开闸后保存一次；加载失败时不能用临时默认值覆盖刚迁移的文件。
             if (_hasConfigSnapshot && !SaveConfig())

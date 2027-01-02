@@ -2,12 +2,55 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
+using System.Diagnostics;
+using System.Security.Principal;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace Auto7z_WPF.Services
 {
+    public enum SingleInstanceListenerState
+    {
+        Stopped,
+        Starting,
+        Published,
+        Stopping,
+        Failed
+    }
+
+    public sealed class SingleInstanceListenerStatus
+    {
+        internal SingleInstanceListenerStatus(SingleInstanceListenerState state, string failureType,
+            int failureHResult, int retryCount, long elapsedMilliseconds, bool published)
+        {
+            State = state;
+            FailureType = failureType;
+            FailureHResult = failureHResult;
+            RetryCount = retryCount;
+            ElapsedMilliseconds = elapsedMilliseconds;
+            IsPublished = published;
+        }
+
+        public SingleInstanceListenerState State { get; private set; }
+        public string FailureType { get; private set; }
+        public int FailureHResult { get; private set; }
+        public int RetryCount { get; private set; }
+        public long ElapsedMilliseconds { get; private set; }
+        public bool IsPublished { get; private set; }
+    }
+
+    public sealed class SingleInstanceListenerStatusChangedEventArgs : EventArgs
+    {
+        public SingleInstanceListenerStatusChangedEventArgs(SingleInstanceListenerStatus status)
+        {
+            Status = status;
+        }
+
+        public SingleInstanceListenerStatus Status { get; private set; }
+    }
+
     internal enum HandoffResult
     {
         Unknown,     // 正文可能已发送，不能重放，也不能据此接管
@@ -25,9 +68,9 @@ namespace Auto7z_WPF.Services
         #region 通道命名
         // 两个可执行体共用同一互斥名与管道名：它们读写同一份配置、处理同一批任务，
         // 只要有一个已经在跑，另一个就该把路径交出去而不是另起一份。
-        private const string MutexName = "Local\\Auto7z_WPF_SingleInstance";
+        private const string LegacyMutexName = "Local\\Auto7z_WPF_SingleInstance";
 
-        private const string PipeName = "Auto7z_WPF_InstancePipe";
+        private const string LegacyPipeName = "Auto7z_WPF_InstancePipe";
 
         private const char PathSeparator = '\n';
 
@@ -35,8 +78,51 @@ namespace Auto7z_WPF.Services
         private const string AckOk = "AUTO7Z_ACK_OK";
         private const string AckFail = "AUTO7Z_ACK_FAIL";
 
-        /// <summary>客户端连接、单次写入、等待请求号或 ACK 各自的限时（毫秒）。</summary>
+        /// <summary>未传入共享预算的重载使用的独立等待预算（毫秒）。</summary>
         private const int AckTimeoutMs = 5000;
+
+        // One monotonic budget covers connect, handshake, body and reply. A slow
+        // peer may make progress, but cannot renew the whole connection forever.
+        private const int ConnectionBudgetMs = 25000;
+
+        private const int ListenerRetryDelayMs = 200;
+        private const int ListenerRetryDelayMaxMs = 2000;
+
+        private sealed class IoBudget
+        {
+            private readonly long _deadline;
+
+            internal IoBudget(int milliseconds)
+            {
+                long delta = (long)(milliseconds * (Stopwatch.Frequency / 1000.0));
+                _deadline = Stopwatch.GetTimestamp() + Math.Max(1L, delta);
+            }
+
+            internal bool Expired { get { return RemainingMilliseconds <= 0; } }
+
+            internal int RemainingMilliseconds
+            {
+                get
+                {
+                    long remaining = _deadline - Stopwatch.GetTimestamp();
+                    if (remaining <= 0) return 0;
+                    long milliseconds = (long)(remaining * 1000.0 / Stopwatch.Frequency);
+                    if (milliseconds <= 0) return 1;
+                    return milliseconds > int.MaxValue ? int.MaxValue : (int)milliseconds;
+                }
+            }
+        }
+
+        private static bool WaitForTask(Task task, IoBudget budget)
+        {
+            // 已故障或取消的任务也已完成；交给 Wait 观察并传播，不能当作写入成功。
+            if (task.Status == TaskStatus.RanToCompletion || task.Wait(budget.RemainingMilliseconds)) return true;
+
+            // 超时由调用方断开本次连接；只观察迟到故障，不继续读写或重放。
+            task.ContinueWith(t => { var ignored = t.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            return false;
+        }
 
         /// <summary>
         /// 请求载荷的字节上限。
@@ -51,13 +137,106 @@ namespace Auto7z_WPF.Services
         // 即使收据已被覆盖，或进程重启丢失了收据，也不能用旧号再次入队。
         private const int OpenRequest = -2;
         private const int QueryReceipt = -3;
+        private const int ScopeRequest = -4;
         private const string AckUnknown = "AUTO7Z_ACK_UNKNOWN";
+        private const string AckReady = "AUTO7Z_ACK_READY";
+        private const int MaxScopeBytes = 4096;
         private readonly Guid[] _accepted = new Guid[1024]; // 仅单个监听线程访问，不保留路径
         private int _nextReceipt;
         private bool _disposed;
         private Mutex _mutex;
         private volatile Thread _listener;
         private volatile bool _running;
+        private SingleInstanceListenerStatus _listenerStatus =
+            new SingleInstanceListenerStatus(SingleInstanceListenerState.Stopped, null, 0, 0, 0, false);
+        private long _listenerStartedTimestamp;
+        private string _listenerScopeIdentity;
+
+        public event EventHandler<SingleInstanceListenerStatusChangedEventArgs> ListenerStatusChanged;
+
+        public SingleInstanceListenerStatus ListenerStatus
+        {
+            get { lock (_lifecycleLock) return _listenerStatus; }
+        }
+
+        /// <summary>
+        /// Stable owner domain for durable handoff records. It deliberately
+        /// includes the current SID, session, coarse elevation class and the
+        /// effective data root. The existing Local mutex/pipe names remain
+        /// session-local; this helper does not widen them to Global.
+        /// </summary>
+        internal static string GetCurrentInstanceScopeIdentity()
+        {
+            try
+            {
+                string sid;
+                bool elevated;
+                using (var identity = WindowsIdentity.GetCurrent())
+                {
+                    sid = identity.User == null ? "unknown" : identity.User.Value;
+                    elevated = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+                }
+                int session;
+                using (var process = Process.GetCurrentProcess()) session = process.SessionId;
+                string root = NormalizeScopePath(AppPaths.DataDirectory);
+                string program = NormalizeScopePath(AppPaths.GetProgramDirectory());
+                string material = sid + "|session=" + session + "|elevated=" + (elevated ? "1" : "0")
+                    + "|root=" + root + "|program=" + program;
+                using (SHA256 sha = SHA256.Create())
+                {
+                    return "scope-v1:" + BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(material)))
+                        .Replace("-", string.Empty);
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        // 仅规范化 Windows 路径拼写，不访问目录，也不解析链接、短名称或共享目标。
+        private static string NormalizeScopePath(string path)
+        {
+            return Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                .ToUpperInvariant();
+        }
+
+        private static bool UsesLegacyInstanceDomain()
+        {
+            try
+            {
+                if (AppPaths.IsPortable) return false;
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrEmpty(local)) return false;
+                string expected = Path.GetFullPath(Path.Combine(local, AppPaths.DataFolderName))
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string actual = Path.GetFullPath(AppPaths.DataDirectory)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                return string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string GetInstanceObjectName(string legacyName, string scope)
+        {
+            if (UsesLegacyInstanceDomain()) return legacyName;
+            // A missing identity must not collapse all users/roots into one
+            // object. PID makes the fail-closed name private to this process.
+            string material = scope;
+            if (material == null)
+            {
+                using (var process = Process.GetCurrentProcess()) material = "unavailable|pid=" + process.Id;
+            }
+            using (SHA256 sha = SHA256.Create())
+            {
+                string suffix = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(material)))
+                    .Replace("-", string.Empty);
+                return legacyName + "_" + suffix;
+            }
+        }
 
         /// <summary>
         /// 监听线程的**生命周期锁**。锁内复查运行状态并发布管道，或置停并摘下管道引用；
@@ -74,6 +253,8 @@ namespace Auto7z_WPF.Services
         /// 此时 `_running` 已为 false，它关掉刚建的管道直接退出，窗口消失。
         /// </summary>
         private readonly object _lifecycleLock = new object();
+        private readonly string _mutexName;
+        private readonly string _pipeName;
 
         /// <summary>
         /// 监听线程当前阻塞在其上的服务端管道。`Dispose()` 靠关闭它来打断
@@ -81,6 +262,21 @@ namespace Auto7z_WPF.Services
         /// **只在 `_lifecycleLock` 内读写。**
         /// </summary>
         private NamedPipeServerStream _currentPipe;
+        private bool _replyInProgress;
+        private Task _drainTask;
+
+        public SingleInstanceService()
+        {
+            string scope = GetCurrentInstanceScopeIdentity();
+            _mutexName = GetInstanceObjectName(LegacyMutexName, scope);
+            _pipeName = GetInstanceObjectName(LegacyPipeName, scope);
+        }
+
+        // 线程启动不是服务就绪；只有管道确实已发布时才为真（连接交替时可短暂为假）。
+        internal bool IsListenerPublished
+        {
+            get { lock (_lifecycleLock) return _running && _currentPipe != null; }
+        }
 
         /// <summary>
         /// Dispose 里第一次等待监听线程退出的上限。
@@ -164,29 +360,34 @@ namespace Auto7z_WPF.Services
         {
             var result = HandoffResult.NotSent;
             Guid request = Guid.Empty;
+            var budget = new IoBudget(ConnectionBudgetMs);
+            bool connected = false;
             try
             {
                 var data = BuildPayload(paths, mode);
                 if (data == null) return result;
-                using (var pipe = Connect())
+                using (var pipe = Connect(budget))
                 {
-                    request = Open(pipe);
+                    connected = true;
+                    request = Open(pipe, budget);
                     if (request != Guid.Empty)
                     {
-                        Write(pipe, request.ToByteArray());
-                        result = HandoffResult.Unknown; // 从这里开始，任何异常都不能触发本地执行
-                        result = Submit(pipe, data);
+                        Write(pipe, request.ToByteArray(), budget);
+                        if (!NegotiateScope(pipe, budget))
+                        {
+                            // No body has been sent. An endpoint that cannot
+                            // prove the same data-root domain is a hard reject,
+                            // never a V1 fallback.
+                            result = HandoffResult.Rejected;
+                        }
+                        else
+                        {
+                            result = HandoffResult.Unknown; // 从这里开始，任何异常都不能触发本地执行
+                            result = Submit(pipe, data, budget);
+                        }
                     }
                 }
-                if (request == Guid.Empty)
-                {
-                    // 探测阶段没有发过正文。旧端另开一次连接，仍只投递一份 V1 请求。
-                    using (var legacy = Connect())
-                    {
-                        result = HandoffResult.Unknown;
-                        result = Submit(legacy, data);
-                    }
-                }
+                if (request == Guid.Empty && connected) result = HandoffResult.Rejected;
             }
             catch (Exception)
             {
@@ -194,17 +395,19 @@ namespace Auto7z_WPF.Services
             }
 
             // 不论原互斥量是否还存在，未知态只允许无正文的只读查询。
-            if (result == HandoffResult.Unknown && request != Guid.Empty && ConfirmReceipt(request))
+            if (result == HandoffResult.Unknown && request != Guid.Empty && ConfirmReceipt(request, budget))
                 return HandoffResult.Accepted;
             return result;
         }
 
-        private static NamedPipeClientStream Connect()
+        private static NamedPipeClientStream Connect(IoBudget budget)
         {
-            var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            var pipe = new NamedPipeClientStream(".",
+                GetInstanceObjectName(LegacyPipeName, GetCurrentInstanceScopeIdentity()),
+                PipeDirection.InOut, PipeOptions.Asynchronous);
             try
             {
-                pipe.Connect(AckTimeoutMs);
+                pipe.Connect(budget.RemainingMilliseconds);
                 return pipe;
             }
             catch
@@ -216,36 +419,61 @@ namespace Auto7z_WPF.Services
 
         private static void Write(Stream pipe, byte[] bytes)
         {
-            if (!pipe.WriteAsync(bytes, 0, bytes.Length).Wait(AckTimeoutMs)) throw new TimeoutException();
+            Write(pipe, bytes, new IoBudget(AckTimeoutMs));
+        }
+
+        private static void Write(Stream pipe, byte[] bytes, IoBudget budget)
+        {
+            Task write = pipe.WriteAsync(bytes, 0, bytes.Length);
+            if (!WaitForTask(write, budget)) throw new TimeoutException();
+            write.GetAwaiter().GetResult();
         }
 
         // 按字节流读到指定上限或 EOF。ACK 只认完整匹配，截断、前缀或多余字节不是拒绝证明。
         private static async Task<byte[]> ReadReplyAsync(Stream pipe, int limit)
         {
+            return await ReadReplyAsync(pipe, limit, new IoBudget(AckTimeoutMs)).ConfigureAwait(false);
+        }
+
+        private static Task<byte[]> ReadReplyAsync(Stream pipe, int limit, IoBudget budget)
+        {
             var bytes = new byte[limit];
             int count = 0;
             while (count < limit)
             {
-                int read = await pipe.ReadAsync(bytes, count, limit - count).ConfigureAwait(false);
+                Task<int> pending = pipe.ReadAsync(bytes, count, limit - count);
+                if (!WaitForTask(pending, budget)) throw new TimeoutException();
+                int read = pending.GetAwaiter().GetResult();
                 if (read == 0) break;
                 count += read;
             }
             if (count < limit) Array.Resize(ref bytes, count);
-            return bytes;
+            return Task.FromResult(bytes);
         }
 
         private static Guid Open(Stream pipe)
         {
+            return Open(pipe, new IoBudget(AckTimeoutMs));
+        }
+
+        private static Guid Open(Stream pipe, IoBudget budget)
+        {
             try
             {
-                Write(pipe, BitConverter.GetBytes(OpenRequest));
+                Write(pipe, BitConverter.GetBytes(OpenRequest), budget);
                 // 固定 16 字节。V1 的 ACK_FAIL 只有 15 字节，不会被当成请求号。
-                var reply = ReadReplyAsync(pipe, 16);
-                if (!reply.Wait(AckTimeoutMs)) throw new TimeoutException();
-                return reply.Result.Length == 16 ? new Guid(reply.Result) : Guid.Empty;
+                var reply = ReadReplyAsync(pipe, 16, budget);
+                if (!WaitForTask(reply, budget)) throw new TimeoutException();
+                return reply.GetAwaiter().GetResult().Length == 16 ? new Guid(reply.GetAwaiter().GetResult()) : Guid.Empty;
             }
             catch (IOException)
             {
+                return Guid.Empty;
+            }
+            catch (TimeoutException)
+            {
+                // The probe has not written a body; caller treats this as a
+                // non-delivery rejection and never falls back to V1.
                 return Guid.Empty;
             }
             catch (AggregateException ex) when (ex.GetBaseException() is IOException)
@@ -256,16 +484,26 @@ namespace Auto7z_WPF.Services
 
         private static HandoffResult Submit(Stream pipe, byte[] data)
         {
-            Write(pipe, BitConverter.GetBytes(data.Length));
-            Write(pipe, data);
-            return WaitForAck(pipe);
+            return Submit(pipe, data, new IoBudget(AckTimeoutMs));
+        }
+
+        private static HandoffResult Submit(Stream pipe, byte[] data, IoBudget budget)
+        {
+            Write(pipe, BitConverter.GetBytes(data.Length), budget);
+            Write(pipe, data, budget);
+            return WaitForAck(pipe, budget);
         }
 
         private static HandoffResult WaitForAck(Stream pipe)
         {
-            var read = ReadReplyAsync(pipe, 32);
-            if (!read.Wait(AckTimeoutMs)) return HandoffResult.Unknown;
-            string reply = Encoding.UTF8.GetString(read.Result);
+            return WaitForAck(pipe, new IoBudget(AckTimeoutMs));
+        }
+
+        private static HandoffResult WaitForAck(Stream pipe, IoBudget budget)
+        {
+            var read = ReadReplyAsync(pipe, 32, budget);
+            if (!WaitForTask(read, budget)) return HandoffResult.Unknown;
+            string reply = Encoding.UTF8.GetString(read.GetAwaiter().GetResult());
             if (string.Equals(reply, AckOk, StringComparison.Ordinal)) return HandoffResult.Accepted;
             if (string.Equals(reply, AckFail, StringComparison.Ordinal)) return HandoffResult.Rejected;
             return HandoffResult.Unknown;
@@ -273,19 +511,52 @@ namespace Auto7z_WPF.Services
 
         private static bool ConfirmReceipt(Guid request)
         {
+            return ConfirmReceipt(request, new IoBudget(AckTimeoutMs));
+        }
+
+        private static bool ConfirmReceipt(Guid request, IoBudget budget)
+        {
             try
             {
-                using (var pipe = Connect())
+                using (var pipe = Connect(budget))
                 {
-                    Write(pipe, BitConverter.GetBytes(QueryReceipt));
-                    Write(pipe, request.ToByteArray());
-                    return WaitForAck(pipe) == HandoffResult.Accepted;
+                    Write(pipe, BitConverter.GetBytes(QueryReceipt), budget);
+                    if (!NegotiateScope(pipe, budget)) return false;
+                    Write(pipe, request.ToByteArray(), budget);
+                    return WaitForAck(pipe, budget) == HandoffResult.Accepted;
                 }
             }
             catch (Exception)
             {
                 return false;
             } // 查询失败、换主、旧端的 FAIL 都不能推翻未知态
+        }
+
+        private static bool NegotiateScope(Stream pipe, IoBudget budget)
+        {
+            string scope = GetCurrentInstanceScopeIdentity();
+            if (string.IsNullOrEmpty(scope)) return false;
+            byte[] bytes = Encoding.UTF8.GetBytes(scope);
+            if (bytes.Length == 0 || bytes.Length > MaxScopeBytes) return false;
+            Write(pipe, BitConverter.GetBytes(ScopeRequest), budget);
+            Write(pipe, BitConverter.GetBytes(bytes.Length), budget);
+            Write(pipe, bytes, budget);
+            return WaitForReady(pipe, budget);
+        }
+
+        private static bool WaitForReady(Stream pipe, IoBudget budget)
+        {
+            try
+            {
+                var read = ReadReplyAsync(pipe, Encoding.UTF8.GetByteCount(AckReady), budget);
+                if (!WaitForTask(read, budget)) return false;
+                string reply = Encoding.UTF8.GetString(read.GetAwaiter().GetResult());
+                return string.Equals(reply, AckReady, StringComparison.Ordinal);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         #endregion
@@ -300,53 +571,155 @@ namespace Auto7z_WPF.Services
         /// <returns>控制码或载荷长度；未读满即遇到 EOF 返回 -1。</returns>
         private static int ReadInt32(NamedPipeServerStream pipe)
         {
+            return ReadInt32(pipe, new IoBudget(AckTimeoutMs));
+        }
+
+        private static int ReadInt32(NamedPipeServerStream pipe, IoBudget budget)
+        {
             byte[] buf = new byte[4];
             int offset = 0;
             while (offset < 4)
             {
-                int n = pipe.Read(buf, offset, 4 - offset);
+                int n = ReadWithProgress(pipe, buf, offset, 4 - offset, budget);
                 if (n <= 0) return -1;
                 offset += n;
             }
             return BitConverter.ToInt32(buf, 0);
         }
 
+        // 此重载为单次读取创建独立预算；监听循环调用下方重载，沿用本连接的 25 秒总预算。
+        // 读到部分正文不会重置截止时间。
+        private static int ReadWithProgress(Stream pipe, byte[] buffer, int offset, int count)
+        {
+            return ReadWithProgress(pipe, buffer, offset, count, new IoBudget(AckTimeoutMs));
+        }
+
+        private static int ReadWithProgress(Stream pipe, byte[] buffer, int offset, int count, IoBudget budget)
+        {
+            var read = pipe.ReadAsync(buffer, offset, count);
+            if (WaitForTask(read, budget)) return read.GetAwaiter().GetResult();
+            throw new TimeoutException();
+        }
+
         private static Guid ReadRequestId(Stream pipe)
+        {
+            return ReadRequestId(pipe, new IoBudget(AckTimeoutMs));
+        }
+
+        private static Guid ReadRequestId(Stream pipe, IoBudget budget)
         {
             byte[] bytes = new byte[16];
             int offset = 0;
             while (offset < bytes.Length)
             {
-                int read = pipe.Read(bytes, offset, bytes.Length - offset);
+                int read = ReadWithProgress(pipe, bytes, offset, bytes.Length - offset, budget);
                 if (read == 0) return Guid.Empty;
                 offset += read;
             }
             return new Guid(bytes);
         }
 
+        private bool TryReadScope(NamedPipeServerStream pipe, IoBudget budget)
+        {
+            int marker = ReadInt32(pipe, budget);
+            if (marker != ScopeRequest) return false;
+            int length = ReadInt32(pipe, budget);
+            if (length <= 0 || length > MaxScopeBytes) return false;
+            byte[] bytes = new byte[length];
+            int offset = 0;
+            while (offset < bytes.Length)
+            {
+                int count = ReadWithProgress(pipe, bytes, offset, bytes.Length - offset, budget);
+                if (count <= 0) return false;
+                offset += count;
+            }
+            string scope = Encoding.UTF8.GetString(bytes);
+            bool match = !string.IsNullOrEmpty(_listenerScopeIdentity)
+                && string.Equals(_listenerScopeIdentity, scope, StringComparison.Ordinal);
+            if (!match)
+            {
+                new LogService().WriteLog("单实例接收域校验失败，拒绝请求；旧客户端或数据根不匹配，需升级/核对数据目录",
+                    LogService.ErrorLevel.Warning);
+            }
+            return match;
+        }
+
         // 回写失败不撤销入队，也不删除查询收据。
-        private static void WriteAck(NamedPipeServerStream pipe, string reply)
+        private void WriteAck(NamedPipeServerStream pipe, string reply)
+        {
+            WriteAck(pipe, reply, new IoBudget(AckTimeoutMs));
+        }
+
+        private void WriteAck(NamedPipeServerStream pipe, string reply, IoBudget budget)
+        {
+            Task pendingDrain = null;
+            try
+            {
+                WriteAckCoreBounded(pipe, reply, pipe.WaitForPipeDrain, budget, out pendingDrain);
+            }
+            catch (Exception) when (reply != AckReady)
+            {
+                // 最终应答失败不撤销收据；READY 写失败则由外层断开，不继续读取。
+            }
+            if (pendingDrain != null) TrackPendingDrain(pendingDrain);
+        }
+
+        private void TrackPendingDrain(Task pendingDrain)
         {
             try
             {
-                WriteAckCore(pipe, reply, pipe.WaitForPipeDrain);
+                pendingDrain.Wait(SecondJoinTimeoutMs);
             }
-            catch
+            catch (AggregateException)
             {
-                // 客户端可能已退出；失败应答或断连都表示未确认。
+                // 对端断开也能结束排空任务；应答失败不撤回收据，更不代表线程仍在运行。
             }
+            if (pendingDrain.IsCompleted) return;
+
+            // WaitForPipeDrain 不能取消。超时停收；监听线程退出不代表排空线程也已退出。
+            SingleInstanceListenerStatus failed;
+            lock (_lifecycleLock)
+            {
+                _drainTask = pendingDrain;
+                _running = false;
+                failed = _listenerStatus = MakeListenerStatusLocked(SingleInstanceListenerState.Failed,
+                    new TimeoutException(), 0, false);
+            }
+            RaiseListenerStatus(failed);
         }
 
         private static void WriteAckCore(Stream output, string reply, Action drain)
         {
+            Task ignored;
+            WriteAckCoreBounded(output, reply, drain, new IoBudget(AckTimeoutMs), out ignored);
+        }
+
+        private static bool WriteAckCoreBounded(Stream output, string reply, Action drain, IoBudget budget,
+            out Task drainTask)
+        {
+            drainTask = null;
             byte[] bytes = Encoding.UTF8.GetBytes(reply);
-            output.Write(bytes, 0, bytes.Length);
+            // 默认管道缓冲区下，停读可能卡在 Write 本身，尚未走到 WaitForPipeDrain。
+            // 只限本次写入；超时关闭连接，不改动已提交的队列和收据。
+            Write(output, bytes, budget);
 
             // 拒绝超长请求时旧客户端可能还阻塞在写正文，不能再等它读 ACK。
             // 失败应答尽力发送即可；成功时仍等对端读走，避免交接成功却重复执行。
-            if (!string.Equals(reply, AckOk, StringComparison.Ordinal)) return;
+            if (!string.Equals(reply, AckOk, StringComparison.Ordinal)) return false;
             output.Flush();
-            drain();
+            drainTask = Task.Factory.StartNew(drain, CancellationToken.None,
+                TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            if (!WaitForTask(drainTask, budget))
+            {
+                // WaitForPipeDrain has no cancellation API. Closing this exact
+                // pipe is the only safe bounded stop; do not reuse its handle
+                // for the next connection and do not withdraw the receipt.
+                try { output.Dispose(); } catch { }
+                return false;
+            }
+            drainTask.GetAwaiter().GetResult();
+            drainTask = null;
+            return true;
         }
 
 
@@ -357,7 +730,7 @@ namespace Auto7z_WPF.Services
             lock (_lifecycleLock)
             {
                 if (_disposed || _mutex != null) return false;
-                var mutex = new Mutex(true, MutexName, out bool createdNew);
+                var mutex = new Mutex(true, _mutexName, out bool createdNew);
                 if (!createdNew)
                 {
                     mutex.Dispose();
@@ -380,27 +753,109 @@ namespace Auto7z_WPF.Services
         internal void StartQueueListener(Func<string[], string, bool> onFiles)
         {
             if (onFiles == null) throw new ArgumentNullException(nameof(onFiles));
+            StartListenerCore((request, files, mode) => onFiles(files, mode));
+        }
+
+        /// <summary>
+        /// Starts the durable handoff adapter. A V2 ticket is passed to the
+        /// commit callback; V1 (no ticket) is deliberately rejected because it
+        /// cannot be tied to a durable receipt. Callback exceptions remain
+        /// Unknown (no FAIL is fabricated after a possible commit).
+        /// </summary>
+        internal void StartDurableListener(Func<Guid, string[], string, bool> commit)
+        {
+            if (commit == null) throw new ArgumentNullException(nameof(commit));
+            StartListenerCore((request, files, mode) => request != Guid.Empty && commit(request, files, mode));
+        }
+
+        private void StartListenerCore(Func<Guid, string[], string, bool> onFiles)
+        {
+            SingleInstanceListenerStatus startupStatus;
+            SingleInstanceListenerStatus failureStatus = null;
             lock (_lifecycleLock)
             {
                 // 发布线程与 Start 必须同锁完成，不能让 Dispose 误判为尚未启动。
                 if (_disposed || _mutex == null || _listener != null) throw new InvalidOperationException();
                 _running = true;
+                _listenerScopeIdentity = GetCurrentInstanceScopeIdentity();
+                _listenerStartedTimestamp = Stopwatch.GetTimestamp();
+                _listenerStatus = MakeListenerStatusLocked(SingleInstanceListenerState.Starting, null, 0, false);
+                startupStatus = _listenerStatus;
                 _listener = new Thread(() => ListenLoop(onFiles))
                 {
                     IsBackground = true,
                     Name = "Auto7z 单实例监听"
                 };
-                _listener.Start();
+                try
+                {
+                    _listener.Start();
+                }
+                catch (Exception ex)
+                {
+                    _running = false;
+                    _listenerStatus = MakeListenerStatusLocked(SingleInstanceListenerState.Failed, ex, 0, false);
+                    failureStatus = _listenerStatus;
+                }
+            }
+            RaiseListenerStatus(failureStatus ?? startupStatus);
+            if (failureStatus != null) throw new InvalidOperationException("单实例监听线程启动失败", null);
+        }
+
+        private SingleInstanceListenerStatus MakeListenerStatusLocked(SingleInstanceListenerState state,
+            Exception failure, int retryCount, bool published)
+        {
+            long elapsed = _listenerStartedTimestamp == 0
+                ? 0
+                : (long)((Stopwatch.GetTimestamp() - _listenerStartedTimestamp) * 1000.0 / Stopwatch.Frequency);
+            return new SingleInstanceListenerStatus(state,
+                failure == null ? null : failure.GetType().Name,
+                failure == null ? 0 : failure.HResult,
+                retryCount, elapsed, published);
+        }
+
+        private SingleInstanceListenerStatus UpdatePublishedStatus()
+        {
+            lock (_lifecycleLock)
+            {
+                _listenerStatus = MakeListenerStatusLocked(SingleInstanceListenerState.Published, null, 0, true);
+                return _listenerStatus;
+            }
+        }
+
+        private SingleInstanceListenerStatus UpdateFailedStatus(Exception failure, int retryCount)
+        {
+            lock (_lifecycleLock)
+            {
+                _listenerStatus = MakeListenerStatusLocked(SingleInstanceListenerState.Failed, failure, retryCount, false);
+                return _listenerStatus;
+            }
+        }
+
+        private void RaiseListenerStatus(SingleInstanceListenerStatus status)
+        {
+            EventHandler<SingleInstanceListenerStatusChangedEventArgs> handler = ListenerStatusChanged;
+            if (handler == null) return;
+            try
+            {
+                handler(this, new SingleInstanceListenerStatusChangedEventArgs(status));
+            }
+            catch
+            {
+                // A diagnostic subscriber must never kill the listener thread.
             }
         }
 
         #endregion
         #region 命名管道监听循环
-        private void ListenLoop(Func<string[], string, bool> onFiles)
+        private void ListenLoop(Func<Guid, string[], string, bool> onFiles)
         {
+            bool unavailable = false;
+            int retryCount = 0;
+            int retryDelayMs = ListenerRetryDelayMs;
             while (_running)
             {
                 NamedPipeServerStream pipe = null;
+                IoBudget budget = null;
                 try
                 {
 #if DEBUG
@@ -413,7 +868,7 @@ namespace Auto7z_WPF.Services
                     //
                     // **InOut 而不是 In**：要给发送方回 ACK（P2-03）。
                     pipe = new NamedPipeServerStream(
-                        PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                        _pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
 
                     bool stopRequested;
                     lock (_lifecycleLock)
@@ -446,6 +901,15 @@ namespace Auto7z_WPF.Services
                         return;
                     }
 
+                    RaiseListenerStatus(UpdatePublishedStatus());
+                    retryCount = 0;
+                    retryDelayMs = ListenerRetryDelayMs;
+
+                    if (unavailable)
+                    {
+                        unavailable = false;
+                        new LogService().WriteLog("单实例接收管道已恢复发布", LogService.ErrorLevel.Info);
+                    }
                     // 当前管道已在锁内登记，让 Dispose 能主动打断等待。
                     //
                     // **不能只靠 `_running` 标志。** `WaitForConnection()` 是阻塞调用，
@@ -458,6 +922,8 @@ namespace Auto7z_WPF.Services
                     // 唤醒后立刻复查：可能是 Dispose 关掉管道才让我们出来的。
                     if (!_running) return;
 
+                    budget = new IoBudget(ConnectionBudgetMs);
+
                     // **按「长度前缀」读，而不是 ReadToEnd。**
                     //
                     // ReadToEnd 要等写端关闭才返回，而发送方写完还要等 ACK ——
@@ -465,31 +931,50 @@ namespace Auto7z_WPF.Services
                     pipe.ReadMode = PipeTransmissionMode.Byte;
 
                     Guid request = Guid.Empty;
-                    int length = ReadInt32(pipe);
+                    int length = ReadInt32(pipe, budget);
                     if (length == QueryReceipt)
                     {
-                        Guid id = ReadRequestId(pipe);
+                        if (!TryReadScope(pipe, budget))
+                        {
+                            WriteAck(pipe, AckFail, budget);
+                            continue;
+                        }
+                        WriteAck(pipe, AckReady, budget);
+                        Guid id = ReadRequestId(pipe, budget);
                         bool found = id != Guid.Empty && Array.IndexOf(_accepted, id) >= 0;
-                        WriteAck(pipe, found ? AckOk : AckUnknown);
+                        WriteAck(pipe, found ? AckOk : AckUnknown, budget);
                         continue;
                     }
                     if (length == OpenRequest)
                     {
                         request = Guid.NewGuid();
                         byte[] ticket = request.ToByteArray();
-                        pipe.Write(ticket, 0, ticket.Length);
-                        if (ReadRequestId(pipe) != request)
+                        Write(pipe, ticket, budget);
+                        if (ReadRequestId(pipe, budget) != request)
                         {
                             // 旧票重放不是新请求，也不是「从未接收」的证据。
-                            WriteAck(pipe, AckUnknown);
+                            WriteAck(pipe, AckUnknown, budget);
                             continue;
                         }
-                        length = ReadInt32(pipe);
+                        if (!TryReadScope(pipe, budget))
+                        {
+                            WriteAck(pipe, AckFail, budget);
+                            continue;
+                        }
+                        WriteAck(pipe, AckReady, budget);
+                        length = ReadInt32(pipe, budget);
+                    }
+                    else
+                    {
+                        // V1/old V2 clients cannot prove their data-root
+                        // domain. Reject before reading any path bytes.
+                        WriteAck(pipe, AckFail, budget);
+                        continue;
                     }
                     if (!IsValidPayloadLength(length))
                     {
                         // 长度非法：本连接没有提交任何路径。
-                        WriteAck(pipe, AckFail);
+                        WriteAck(pipe, AckFail, budget);
                         continue;
                     }
 
@@ -497,7 +982,7 @@ namespace Auto7z_WPF.Services
                     int offset = 0;
                     while (offset < length)
                     {
-                        int n = pipe.Read(buffer, offset, length - offset);
+                        int n = ReadWithProgress(pipe, buffer, offset, length - offset, budget);
                         if (n <= 0) break;
                         offset += n;
                     }
@@ -505,7 +990,7 @@ namespace Auto7z_WPF.Services
                     string text = offset == length ? Encoding.UTF8.GetString(buffer) : null;
                     if (string.IsNullOrWhiteSpace(text))
                     {
-                        WriteAck(pipe, AckFail);
+                        WriteAck(pipe, AckFail, budget);
                         continue;
                     }
 
@@ -543,9 +1028,28 @@ namespace Auto7z_WPF.Services
                     }
 
                     // false 必须表示未入队；回调若在提交后异常，直接断开，不能发 FAIL。
-                    if (paths.Count == 0 || !_running || !onFiles(paths.ToArray(), mode))
+                    bool scopeMismatch;
+                    lock (_lifecycleLock)
                     {
-                        WriteAck(pipe, AckFail);
+                        if (!_running) return;
+                        scopeMismatch = !string.Equals(_listenerScopeIdentity, GetCurrentInstanceScopeIdentity(), StringComparison.Ordinal);
+                        if (!scopeMismatch)
+                        {
+                            // 先标记整个提交/记票/回执区间，Dispose 给它一次有界完成机会。
+                            // 锁外调用业务回调，不能用生命周期锁等待 GUI 或任意回调。
+                            _replyInProgress = true;
+                        }
+                    }
+                    if (scopeMismatch)
+                    {
+                        // The data root/session/elevation domain changed while
+                        // this owner was alive. Never commit across that boundary.
+                        WriteAck(pipe, AckFail, budget);
+                        continue;
+                    }
+                    if (paths.Count == 0 || !onFiles(request, paths.ToArray(), mode))
+                    {
+                        WriteAck(pipe, AckFail, budget);
                         continue;
                     }
                     if (request != Guid.Empty)
@@ -553,14 +1057,28 @@ namespace Auto7z_WPF.Services
                         _accepted[_nextReceipt] = request;
                         _nextReceipt = (_nextReceipt + 1) % _accepted.Length;
                     }
-                    WriteAck(pipe, AckOk);
+                    WriteAck(pipe, AckOk, budget);
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
-                    // 未在内层处理的异常才到这里；短读或回写失败也可能在内层处理。
-                    // 已停止就退出，否则稍等再重建，避免异常时空转。
                     if (!_running) return;
-                    try { Thread.Sleep(200); } catch { /* 有意忽略：重试间隔，线程中止无需处理 */ }
+                    if (pipe == null)
+                    {
+                        retryCount++;
+                        unavailable = true;
+                        retryDelayMs = Math.Min(ListenerRetryDelayMaxMs,
+                            Math.Max(ListenerRetryDelayMs, retryDelayMs * 2));
+                        SingleInstanceListenerStatus failed = UpdateFailedStatus(ex, retryCount);
+                        RaiseListenerStatus(failed);
+                        if (retryCount == 1)
+                        {
+                            new LogService().WriteLog($"单实例接收管道发布失败，正在重试：{ex.GetType().Name} (0x{ex.HResult:X8})",
+                                LogService.ErrorLevel.Warning);
+                        }
+
+                    }
+                    // 保留异常重试间隔，避免持续错误时空转；已耗尽单段进度预算时直接重建。
+                    if (!(ex is TimeoutException)) Thread.Sleep(retryDelayMs);
                 }
                 finally
                 {
@@ -568,6 +1086,7 @@ namespace Auto7z_WPF.Services
                     {
                         // 只清「确实是自己」的那一条：Dispose 可能已经把 _currentPipe 关掉，
                         // 而下一轮尚未发布新管道，此时别把 null 之外的别人写回去。
+                        _replyInProgress = false;
                         if (ReferenceEquals(_currentPipe, pipe)) _currentPipe = null;
                     }
                     try { if (pipe != null) pipe.Dispose(); } catch { /* 有意忽略：管道可能已被 Dispose 关闭 */ }
@@ -590,6 +1109,7 @@ namespace Auto7z_WPF.Services
         public void Dispose()
         {
             NamedPipeServerStream pipe;
+            SingleInstanceListenerStatus stoppingStatus;
 
             // **停止标志与管道落空必须原子。**
             //
@@ -603,11 +1123,15 @@ namespace Auto7z_WPF.Services
             {
                 _disposed = true;
                 _running = false;
+                _listenerStatus = MakeListenerStatusLocked(SingleInstanceListenerState.Stopping, null, 0, false);
+                stoppingStatus = _listenerStatus;
 
-                // 锁内摘下当前管道，锁外尝试关闭以打断等待。
-                pipe = _currentPipe;
-                _currentPipe = null;
+                // 无业务提交时立即中断连接。已在提交时先等第一次 Join，超时才强制断开。
+                pipe = _replyInProgress ? null : _currentPipe;
+                if (!_replyInProgress) _currentPipe = null;
             }
+
+            RaiseListenerStatus(stoppingStatus);
 
             if (pipe != null)
             {
@@ -631,6 +1155,14 @@ namespace Auto7z_WPF.Services
             // 单实例权，让它安静退出，比制造「两个实例都以为自己唯一」的假象安全。
             if (!exited) return;
 
+            lock (_lifecycleLock)
+            {
+                // Join 后监听线程不再登记新任务。若排空线程仍持有旧管道，保留互斥量；
+                // 其结束后可由原所有者线程再次 Dispose 收尾。
+                if (_drainTask != null && !_drainTask.IsCompleted) return;
+                _drainTask = null;
+            }
+
             try
             {
                 if (_mutex != null)
@@ -644,6 +1176,14 @@ namespace Auto7z_WPF.Services
             {
                 // 忽略释放或处置互斥量时的异常。
             }
+
+            SingleInstanceListenerStatus stoppedStatus;
+            lock (_lifecycleLock)
+            {
+                _listenerStatus = MakeListenerStatusLocked(SingleInstanceListenerState.Stopped, null, 0, false);
+                stoppedStatus = _listenerStatus;
+            }
+            RaiseListenerStatus(stoppedStatus);
         }
 
         /// <summary>等待监听线程退出；没有线程（从未启动）视为已退出。</summary>

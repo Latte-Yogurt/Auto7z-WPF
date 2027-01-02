@@ -48,6 +48,7 @@ namespace Auto7z_WPF.Services
         private static extern bool SetConsoleMode(IntPtr hHandle, uint dwMode);
 
         private const int STD_OUTPUT_HANDLE = -11;
+        private const int STD_ERROR_HANDLE = -12;
 
         private const uint ENABLE_PROCESSED_OUTPUT = 0x0001;
         private const uint ENABLE_WRAP_AT_EOL_OUTPUT = 0x0002;
@@ -108,7 +109,7 @@ namespace Auto7z_WPF.Services
                     return false;
                 }
 
-                RebuildStreams();
+                Console.SetIn(new StreamReader(Console.OpenStandardInput(), GetInputEncoding()));
                 EnsureOutputMode();
                 _attached = true;
                 return true;
@@ -122,47 +123,19 @@ namespace Auto7z_WPF.Services
 
         #endregion
         #region 标准流与编码
-        // AttachConsole 只决定进程挂在哪块控制台上，.NET 的 Console 流仍指向启动时的空句柄，
-        // 必须重新打开标准句柄并绑定，否则后续输出与 Y/N 读取都会落空。
-        private static void RebuildStreams()
+        // stdout、stderr 可以分别重定向。只给真实控制台沿用当前代码页，文件和管道统一用
+        // 无 BOM 的 UTF-8；不更改共享控制台的代码页，也不向空的错误流写入前导字节。
+        internal static void BindOutputStreams()
         {
-            try
-            {
-                // 编码跟随控制台当前代码页，用户改过 chcp 后中文才不会乱码。
-                Encoding outEnc = GetOutputEncoding();
-                Encoding inEnc = GetInputEncoding();
+            Console.SetOut(CreateWriter(Console.OpenStandardOutput(), STD_OUTPUT_HANDLE));
+            Console.SetError(CreateWriter(Console.OpenStandardError(), STD_ERROR_HANDLE));
+        }
 
-                try
-                {
-                    if (Console.OutputEncoding == null || Console.OutputEncoding.CodePage != outEnc.CodePage)
-                    {
-                        Console.OutputEncoding = outEnc;
-                    }
-                }
-                catch
-                {
-                    // 有些环境改不了编码，忽略
-                }
-
-                // AutoFlush 让每行立刻写出，进程异常退出时不会丢掉最后几行提示。
-                var stdout = new StreamWriter(Console.OpenStandardOutput(), outEnc)
-                {
-                    AutoFlush = true
-                };
-                Console.SetOut(stdout);
-
-                var stderr = new StreamWriter(Console.OpenStandardError(), outEnc)
-                {
-                    AutoFlush = true
-                };
-                Console.SetError(stderr);
-
-                Console.SetIn(new StreamReader(Console.OpenStandardInput(), inEnc));
-            }
-            catch
-            {
-                // 绑定失败不阻断启动，也不回滚已经完成的设置。
-            }
+        private static StreamWriter CreateWriter(Stream stream, int handle)
+        {
+            Encoding encoding = GetConsoleMode(GetStdHandle(handle), out _) ? GetOutputEncoding() : null;
+            if (encoding == null || encoding.CodePage == 65001) encoding = new UTF8Encoding(false);
+            return new StreamWriter(stream, encoding) { AutoFlush = true };
         }
 
         // 优先读控制台代码页，取不到才退回 .NET 当前编码。

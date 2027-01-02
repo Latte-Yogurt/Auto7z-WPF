@@ -8,6 +8,7 @@ using System.Text;
 using System.Threading;
 using System.Windows;
 using Auto7z_WPF.Models;
+using Microsoft.Win32.SafeHandles;
 
 namespace Auto7z_WPF.Services
 {
@@ -482,20 +483,20 @@ namespace Auto7z_WPF.Services
 
         #endregion
         #region 目录探测与写入探针
-        // 用随机文件名做写入探针：固定名会覆盖并截断用户目录里的同名文件，随机名写完立即删除。
+        // 只写本次独占新建的探针。重名或缺少删除权限均失败；异常退出也随句柄关闭删除，不再按名删除。
         public static bool IsDirectoryWritable(string directoryPath)
         {
             if (string.IsNullOrWhiteSpace(directoryPath) || !Directory.Exists(directoryPath))
                 return false;
 
-            string probePath = Path.Combine(directoryPath, "Auto7z_" + Path.GetRandomFileName() + ".tmp");
             try
             {
-                using (var stream = new FileStream(probePath, FileMode.Create, FileAccess.Write, FileShare.None))
+                string probePath = Path.Combine(directoryPath, "Auto7z_" + Path.GetRandomFileName() + ".tmp");
+                using (var stream = new FileStream(probePath, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 4096, FileOptions.DeleteOnClose))
                 {
                     stream.WriteByte(0);
                 }
-                File.Delete(probePath);
                 return true;
             }
             catch
@@ -990,9 +991,8 @@ namespace Auto7z_WPF.Services
         // 生成侧主动不产出 `_`，`IsGeneratedFolderName` 靠「哈希起点 + 恰好 16 位」
         // 定位，尾巴内部不会再出现假分隔符，识别更稳。
         //
-        // **识别侧仍然接受 `_`（`IsHashTokenChar` 未改）。** 这是刻意的：磁盘上已有的
-        // 旧产物目录有约四分之一的尾巴含 `_`，若同步收紧识别口径就会让它们「认不出来」，
-        // 崩溃恢复就不再清理它们。生成侧收紧、识别侧放宽，新旧目录都能正确识别。
+        // 识别侧仍接受旧尾巴中的 `_`，但先取最后一个 `_词_` 再验长度。
+        // 若旧尾巴内恰好也有完整标签，可能因剩余长度不足而拒识，恢复时保留该目录。
         //
         // **跳过 `_` 而不是把它替换成 `-`。** 替换会让两个不同的 base64 字符塌缩成
         // 同一个输出字符，凭空增加碰撞；跳过只是把字母表从 64 缩到 63
@@ -1031,25 +1031,138 @@ namespace Auto7z_WPF.Services
             }
         }
 
-        // 重名时在文件名后追加递增序号，与资源管理器的命名习惯一致。
+        internal static string PathTooLongMessage =>
+            EnumText.GetErrorText("Err_PathTooLong", "路径过长。请尝试较短的路径。");
+
+        // 只选择当前未占用的候选路径，不预留文件。重名时在完整扩展名前追加序号。
         public static string MakeUniqueFilePath(string directory, string fileName)
         {
             string candidate = Path.Combine(directory, fileName);
-            if (!File.Exists(candidate)) return candidate;
+            if (!IsArchivePathOccupied(candidate, 0)) return candidate;
 
             string name = Path.GetFileNameWithoutExtension(fileName);
             string extension = Path.GetExtension(fileName);
-            int index = 2;
-            while (File.Exists(candidate) && index <= 1000)
+            // 长后缀的内层名就是剥去最后一个扩展后的名字；.tgz 等短后缀则不是。
+            if (ArchiveFormatMap.TryGetCompressedTar(fileName, out _, out string innerName) && innerName == name)
             {
-                candidate = Path.Combine(directory, $"{name} ({index}){extension}");
-                index++;
+                int split = name.Length - ".tar".Length;
+                extension = name.Substring(split) + extension;
+                name = name.Substring(0, split);
             }
-            // 试到序号 1000 仍重名时，改用 8 位随机尾巴；这里没有缩短文件名。
-            if (File.Exists(candidate))
-                candidate = Path.Combine(directory, name + " (" + Guid.NewGuid().ToString("N").Substring(0, 8) + ")" + extension);
-            return candidate;
+
+            // 规划只为两位序号留了位置；按实际尾缀重新留足当前最长清单后缀的空间。
+            int checksumRoom = ".blake2b-256".Length;
+            const int lastNumber = 1000;
+            const int randomAttempts = 8;
+            for (int index = 2; index <= lastNumber + randomAttempts; index++)
+            {
+                string token = index <= lastNumber ? index.ToString(CultureInfo.InvariantCulture)
+                    : Guid.NewGuid().ToString("N").Substring(0, 8);
+                string suffix = " (" + token + ")" + extension;
+                int room = MaxPathComponentLength - checksumRoom - suffix.Length;
+                if (room < 1 || (room == 1 && name.Length > 0 && char.IsHighSurrogate(name[0])))
+                    throw new PathTooLongException(PathTooLongMessage);
+                candidate = Path.Combine(directory, TruncateWithoutSplittingSurrogates(name, room) + suffix);
+                if (!IsArchivePathOccupied(candidate, checksumRoom)) return candidate;
+            }
+            throw TaskErrors.Mark(new IOException(EnumText.GetErrorText("Err_ArchiveNameExhausted", "无法分配未占用的归档文件名。")), "Err_ArchiveNameExhausted");
+        }
+
+        private static bool IsArchivePathOccupied(string candidate, int reserved)
+        {
+            // Exists 也可能因路径过长而返回 false。先核对组件和扩展绝对路径（含终止符）。
+            const int maxPath = 32767;
+            if (candidate.Length >= maxPath - reserved || Path.GetFileName(candidate).Length > MaxPathComponentLength - reserved)
+                throw new PathTooLongException(PathTooLongMessage);
+            string path = Path.GetFullPath(candidate);
+            if (path.Length >= LongPathThreshold) path = ToExtendedPath(path);
+            if (path.Length >= maxPath - reserved) throw new PathTooLongException(PathTooLongMessage);
+            if (File.Exists(path) || Directory.Exists(path)) return true;
+
+            // .tar.zst 还会先写中间 tar，成功后按名清理，也不能选中已有文件或目录。
+            if (!path.EndsWith(".tar.zst", StringComparison.OrdinalIgnoreCase)) return false;
+            string tar = SevenZipService.BuildIntermediateTarPath(path);
+            return File.Exists(tar) || Directory.Exists(tar);
         }
         #endregion
+    }
+
+    // 搬迁与持久收件共用的只读检查；不决定是否允许删除，也不接管调用方的句柄。
+    internal static class NtfsFileGuard
+    {
+        private const int FileStreamInfo = 7;
+        private const int ErrorHandleEof = 38;
+        private const int StreamInfoBufferBytes = 4096;
+        // FILE_STREAM_INFO：两个 DWORD 和两个 LARGE_INTEGER 后是 UTF-16 流名。
+        private const int StreamNameOffset = 2 * sizeof(uint) + 2 * sizeof(long);
+        private const string DefaultDataStream = "::$DATA";
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct ByHandleFileInformation
+        {
+            internal uint FileAttributes;
+            internal NativeFileTime CreationTime;
+            internal NativeFileTime LastAccessTime;
+            internal NativeFileTime LastWriteTime;
+            internal uint VolumeSerialNumber;
+            internal uint FileSizeHigh;
+            internal uint FileSizeLow;
+            internal uint NumberOfLinks;
+            internal uint FileIndexHigh;
+            internal uint FileIndexLow;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct NativeFileTime
+        {
+            internal uint Low;
+            internal uint High;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool GetFileInformationByHandle(
+            SafeFileHandle file, out ByHandleFileInformation info);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int informationClass,
+            [Out] byte[] buffer, uint size);
+
+        internal static bool SupportsIdentity(string path)
+        {
+            try
+            {
+                string root = Path.GetPathRoot(Path.GetFullPath(path));
+                if (string.IsNullOrEmpty(root) || root.Length != 3 || root[1] != ':') return false;
+                var drive = new DriveInfo(root);
+                return (drive.DriveType == DriveType.Fixed || drive.DriveType == DriveType.Removable)
+                    && string.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // 对目录，只有明确报告没有任何流才安全；缓冲不足或其它查询失败不能放行。
+        internal static bool HasNoDirectoryStreams(SafeFileHandle handle)
+        {
+            byte[] streams = new byte[StreamInfoBufferBytes];
+            return !GetFileInformationByHandleEx(handle, FileStreamInfo, streams, (uint)streams.Length)
+                && Marshal.GetLastWin32Error() == ErrorHandleEof;
+        }
+
+        // 只接受一个普通、可写、未加密的默认数据流；链接数也必须恰好为一。
+        internal static bool HasPlainData(SafeFileHandle handle)
+        {
+            byte[] streams = new byte[StreamInfoBufferBytes];
+            int nameBytes = DefaultDataStream.Length * sizeof(char);
+            return GetFileInformationByHandle(handle, out ByHandleFileInformation info)
+                && info.NumberOfLinks == 1
+                && (info.FileAttributes & (uint)(FileAttributes.ReadOnly | FileAttributes.Encrypted)) == 0
+                && GetFileInformationByHandleEx(handle, FileStreamInfo, streams, (uint)streams.Length)
+                && BitConverter.ToUInt32(streams, 0) == 0
+                && BitConverter.ToUInt32(streams, sizeof(uint)) == nameBytes
+                && Encoding.Unicode.GetString(streams, StreamNameOffset, nameBytes) == DefaultDataStream;
+        }
     }
 }

@@ -14,7 +14,7 @@ namespace Auto7z_WPF.Services
         private readonly byte[] _block = new byte[BlockBytes];
         private readonly ulong[] _w = new ulong[80];
         private int _blockLength;
-        private long _totalLength;
+        private ulong _totalLength;
 
         protected Sha512FamilyCore(ulong[] initial)
         {
@@ -38,7 +38,7 @@ namespace Auto7z_WPF.Services
         {
             if (buffer == null || count <= 0) return;
 
-            _totalLength += count;
+            _totalLength = checked(_totalLength + (ulong)count);
 
             while (count > 0)
             {
@@ -60,7 +60,9 @@ namespace Auto7z_WPF.Services
 
         public byte[] Finish()
         {
-            long bitLength = _totalLength * 8;
+            // 128 位大端位数：字节数左移三位，移出的三位进入高半部。
+            ulong bitLengthHigh = _totalLength >> 61;
+            ulong bitLengthLow = _totalLength << 3;
 
             _block[_blockLength++] = 0x80;
             if (_blockLength > BlockBytes - 16)
@@ -74,11 +76,9 @@ namespace Auto7z_WPF.Services
 
             for (int i = 0; i < 8; i++)
             {
-                _block[BlockBytes - 16 + i] = 0;
-            }
-            for (int i = 0; i < 8; i++)
-            {
-                _block[BlockBytes - 8 + i] = (byte)((bitLength >> (56 - 8 * i)) & 0xFF);
+                int shift = 56 - 8 * i;
+                _block[BlockBytes - 16 + i] = (byte)((bitLengthHigh >> shift) & 0xFF);
+                _block[BlockBytes - 8 + i] = (byte)((bitLengthLow >> shift) & 0xFF);
             }
 
             Compress(_block, 0);

@@ -100,6 +100,34 @@ namespace Auto7z_WPF.Services
         }
 
         internal static ArchiveIntegrity CheckArchiveIntegrity(string archivePath)
+            => CheckArchiveIntegrityCore(archivePath, null, null);
+
+        // 仅用于恢复时的改名候选；扫头、所有候选的测试与排空共用同一扫描时钟。
+        internal const int RecoveryProbeBudgetMs = 12000;
+
+        internal static ArchiveIntegrity CheckRenamedArchiveIntegrity(string archivePath, string magic, Stopwatch budget)
+        {
+            // 固定开关显式选解码器，不让后缀把目标解释成无校验的 split 容器。
+            string type;
+            switch (magic)
+            {
+                case "7z": type = "-t7z"; break;
+                case "zip": type = "-tzip"; break;
+                case "tar": type = "-ttar"; break;
+                case "gz": type = "-tgzip"; break;
+                case "xz": type = "-txz"; break;
+                case "bz2": type = "-tbzip2"; break;
+                case "zst": type = "-tzstd"; break;
+                default: return ArchiveIntegrity.Unknown;
+            }
+            if (budget == null || !budget.IsRunning || string.IsNullOrWhiteSpace(archivePath)
+                || archivePath.IndexOfAny(Path.GetInvalidPathChars()) >= 0 || archivePath.IndexOf('"') >= 0
+                || Path.GetFullPath(archivePath) != archivePath || Path.GetFileName(archivePath).Length == 0)
+                return ArchiveIntegrity.Unknown;
+            return CheckArchiveIntegrityCore(archivePath, type, budget);
+        }
+
+        private static ArchiveIntegrity CheckArchiveIntegrityCore(string archivePath, string type, Stopwatch budget)
         {
             if (string.IsNullOrWhiteSpace(archivePath)) return ArchiveIntegrity.Incomplete;
             try
@@ -107,8 +135,8 @@ namespace Auto7z_WPF.Services
                 // 缺失与无权限不能都按 File.Exists 的 false 处理。
                 File.GetAttributes(archivePath);
             }
-            catch (FileNotFoundException) { return ArchiveIntegrity.Incomplete; }
-            catch (DirectoryNotFoundException) { return ArchiveIntegrity.Incomplete; }
+            catch (FileNotFoundException) { return budget == null ? ArchiveIntegrity.Incomplete : ArchiveIntegrity.Unknown; }
+            catch (DirectoryNotFoundException) { return budget == null ? ArchiveIntegrity.Incomplete : ArchiveIntegrity.Unknown; }
             catch (Exception) { return ArchiveIntegrity.Unknown; }
 
             try
@@ -117,7 +145,8 @@ namespace Auto7z_WPF.Services
                 var startInfo = new ProcessStartInfo
                 {
                     FileName = SevenZipComponents.SevenZipExePath,
-                    Arguments = "t -sccUTF-8 \"" + archivePath + "\"",
+                    Arguments = (budget == null ? "t -sccUTF-8 " : "t -sccUTF-8 -spd " + type + " -- ")
+                        + "\"" + archivePath + "\"",
                     UseShellExecute = false,
                     CreateNoWindow = true,
                     RedirectStandardOutput = true,
@@ -129,11 +158,14 @@ namespace Auto7z_WPF.Services
 
                 using (var process = new Process { StartInfo = startInfo })
                 {
+                    if (budget != null && budget.ElapsedMilliseconds >= RecoveryProbeBudgetMs) return ArchiveIntegrity.Unknown;
                     process.Start();
 
                     // 与 ExecuteCommand 同样的理由：立刻关 stdin，
                     // 否则 7z 可能停在等输入上而不退出。
                     try { process.StandardInput.Close(); } catch { /* 进程可能已退出 */ }
+
+                    if (budget != null) return CheckRenamedProcess(process, budget);
 
                     // 同时排空两路；任一路超时或读取失败时都不能凭半截诊断做删除决定。
                     var stdout = process.StandardOutput.ReadToEndAsync();
@@ -169,6 +201,32 @@ namespace Auto7z_WPF.Services
             {
                 // 组件缺失、路径异常、权限不足 —— 一律「无法判定」，交由调用方保守保留。
                 return ArchiveIntegrity.Unknown;
+            }
+        }
+
+        private static ArchiveIntegrity CheckRenamedProcess(Process process, Stopwatch budget)
+        {
+            // 未知后缀下的报错也可能来自缺卷、加密或不支持的变体，不用诊断授权删除。
+            // 流式丢弃回显，不缓存用户内容。超时只对本次启动的进程请求结束并有界复核。
+            bool exited = false;
+            try
+            {
+                var stdout = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
+                var stderr = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+                long left = RecoveryProbeBudgetMs - budget.ElapsedMilliseconds;
+                if (left <= 0 || !process.WaitForExit((int)left)) return ArchiveIntegrity.Unknown;
+                exited = true;
+                left = RecoveryProbeBudgetMs - budget.ElapsedMilliseconds;
+                if (left <= 0 || !Task.WaitAll(new[] { stdout, stderr }, (int)left)) return ArchiveIntegrity.Unknown;
+                return process.ExitCode == 0 ? ArchiveIntegrity.Intact : ArchiveIntegrity.Unknown;
+            }
+            finally
+            {
+                if (!exited)
+                {
+                    try { process.Kill(); } catch { /* 已退或无法终止，不授权清理。 */ }
+                    try { process.WaitForExit(KillWaitMs); } catch { /* 未确认，仍保留。 */ }
+                }
             }
         }
 

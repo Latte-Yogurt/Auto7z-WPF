@@ -130,6 +130,8 @@ using System.Windows;
 //      「既没有配置、也没有证据」的局面。
 //   新增套件 configbak_test.py（32 项），run_all_tests.py 从 20 个套件变为 21 个。
 //   内容见 Auto7z_ReleaseFix.md。
-[assembly: AssemblyVersion("2.6.0.0")]
-[assembly: AssemblyFileVersion("2.6.0.0")]
+//
+// 2.6.0 → 2.6.1：同步托管程序集、发布工程和原生资源的版本元数据；不改变算法、接口或历史验证结论。
+[assembly: AssemblyVersion("2.6.1.0")]
+[assembly: AssemblyFileVersion("2.6.1.0")]
 [assembly: Guid("F5D3B688-37B2-4259-B9CE-C8B4B0E2E8CD")]

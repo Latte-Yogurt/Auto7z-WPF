@@ -74,7 +74,7 @@ namespace Auto7z_WPF
                 string command = _sevenZipService.BuildExtractCommand(sourceArchive, destinationDirectory, runtimeConfig);
                 if (string.IsNullOrWhiteSpace(command))
                 {
-                    FailWithError(new ArgumentException(EnumText.GetErrorText("Err_BuildExtractCommand", "无法构建解压命令")), report);
+                    FailWithError(TaskErrors.Mark(new ArgumentException(EnumText.GetErrorText("Err_BuildExtractCommand", "无法构建解压命令")), "Err_BuildExtractCommand"), report);
                     return;
                 }
 
@@ -139,8 +139,8 @@ namespace Auto7z_WPF
             // 既不报失败、也不写结果，界面停在上一轮的状态 —— 那种「什么都没发生」最难查。
             // 显式兜底的成本是一行日志与一次报错，值得。
             _sevenZipService.CleanupUnfinished(destinationDirectory);
-            FailWithError(new InvalidOperationException(
-                EnumText.GetErrorText("Err_PasswordRetries", "连续多次密码错误，已放弃解压")), report);
+            FailWithError(TaskErrors.Mark(new InvalidOperationException(
+                EnumText.GetErrorText("Err_PasswordRetries", "连续多次密码错误，已放弃解压")), "Err_PasswordRetries"), report);
         }
 
         private bool AskPasswordAndRetry(CommandResult result, int attempt, int maxAttempts,
@@ -150,7 +150,7 @@ namespace Auto7z_WPF
             if (attempt >= maxAttempts)
             {
                 _sevenZipService.CleanupUnfinished(destinationDirectory);
-                FailWithError(new InvalidOperationException(EnumText.GetErrorText("Err_PasswordRetries", "连续多次密码错误，已放弃解压")), report);
+                FailWithError(TaskErrors.Mark(new InvalidOperationException(EnumText.GetErrorText("Err_PasswordRetries", "连续多次密码错误，已放弃解压")), "Err_PasswordRetries"), report);
                 return false;
             }
 
@@ -296,7 +296,7 @@ namespace Auto7z_WPF
                         FailFromCommand(cancelledResult, report, cancelled: true);
                         return;
                     }
-                    FailWithError(new InvalidOperationException(EnumText.GetErrorText("Err_InnerTarFailed", "解压压缩 tar 失败：未能解开内部的 tar")), report);
+                    FailWithError(TaskErrors.Mark(new InvalidOperationException(EnumText.GetErrorText("Err_InnerTarFailed", "解压压缩 tar 失败：未能解开内部的 tar")), "Err_InnerTarFailed"), report);
                     return;
                 }
             }

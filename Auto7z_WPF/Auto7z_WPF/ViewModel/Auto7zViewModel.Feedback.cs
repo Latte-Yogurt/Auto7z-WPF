@@ -127,7 +127,10 @@ namespace Auto7z_WPF
                 ready ? "7-Zip 组件校验完成" : "7-Zip 组件校验失败"), LogService.ErrorLevel.Info);
             if (ready) return true;
 
-            FailWithError(error ?? new FileNotFoundException(EnumText.GetErrorText("Err_ComponentMissing", "未找到 7-Zip 组件")), report);
+            string detail = error == null
+                ? EnumText.GetErrorText("Err_ComponentMissing", "未找到 7-Zip 组件")
+                : TaskErrors.GetDisplayText(error) ?? EnumText.GetErrorText("Err_ComponentPreparation", "无法准备 7-Zip 组件。");
+            FailWithErrorCore(error ?? new FileNotFoundException(detail), report, detail);
             return false;
         }
 
@@ -180,7 +183,7 @@ namespace Auto7z_WPF
         {
             string reason = MissingExeLogDetail(result) ?? result.GetFailureDetail();
             return result.OutputTruncated
-                ? EnumText.GetErrorText("Err_OutputTruncated", "（输出未读全，原因可能不准确）{0}", reason)
+                ? WithTruncationWarning(reason)
                 : reason;
         }
 
@@ -192,18 +195,79 @@ namespace Auto7z_WPF
             return text.Substring(0, match.Index) + (match.Length == 1 ? " […]" : "[path]");
         }
 
+        private static string TaskFailureForDisplay(Exception error) =>
+            TaskErrors.GetDisplayText(error) ?? EnumText.GetErrorText("Err_TaskUnexpected", "无法完成任务。");
+
         private void FailWithError(Exception error, Action<ProgressInfo> report)
+        {
+            FailWithErrorCore(error, report, null);
+        }
+
+        // 用户提示可以另取本地化文案，错误日志仍保留异常原文。
+        private void FailWithErrorCore(Exception error, Action<ProgressInfo> report, string displayMessage)
         {
             LastTaskFailed = true;
 
             string message = error?.Message ?? string.Empty;
-            string detail = TaskErrorForDisplay(message);
+            string detail = TaskErrorForDisplay(displayMessage ?? TaskFailureForDisplay(error));
             ReportError(detail, message);
 
             report(new ProgressInfo(0, ProgressStage.Failed));
             MainText = GetDefaultModeText();
             SetResult(EnumText.GetResourceText("Result_Failed", "Failed"), ResultSeverity.Failed);
             ReportTaskResult(false, detail);
+        }
+
+        private static string WithTruncationWarning(string detail) =>
+            EnumText.GetErrorText("Err_OutputTruncated", "（输出未读全，原因可能不准确）{0}", detail);
+
+        private static string CommandFailureForDisplay(CommandResult.FailureInfo failure)
+        {
+            if (failure.Kind == CommandFailure.Localized) return failure.TechnicalDetail;
+
+            string fallback = EnumText.GetResourceText("Err_SevenZipFailure", "7-Zip 操作失败。");
+            if (failure.Kind == CommandFailure.Unknown)
+            {
+                // 未取得退出码或没有非零码时，不声称 7-Zip 返回了非零值。
+                return failure.ExitCode.GetValueOrDefault() == 0 ? fallback
+                    : EnumText.GetErrorText("Err_UnexpectedExitCode", "7-Zip 返回非 0 退出码：{0}",
+                        failure.ExitCode.Value.ToString(CultureInfo.InvariantCulture));
+            }
+
+            string reason = CommandFailureReason(failure.Kind, fallback);
+            return failure.ExitCode.HasValue
+                ? EnumText.GetErrorText("Err_SevenZipExitCodeFormat", "{0}（退出码：{1}）",
+                    reason, failure.ExitCode.Value.ToString(CultureInfo.InvariantCulture))
+                : reason;
+        }
+
+        private static string CommandFailureReason(CommandFailure kind, string fallback)
+        {
+            switch (kind)
+            {
+                case CommandFailure.WrongPassword: return EnumText.GetResourceText("Err_SevenZipWrongPassword", fallback);
+                case CommandFailure.EncryptedOpen: return EnumText.GetResourceText("Err_SevenZipEncryptedOpen", fallback);
+                case CommandFailure.PasswordRequired: return EnumText.GetResourceText("Err_SevenZipPasswordRequired", fallback);
+                case CommandFailure.Data: return EnumText.GetResourceText("Err_SevenZipData", fallback);
+                case CommandFailure.Crc: return EnumText.GetResourceText("Err_SevenZipCrc", fallback);
+                case CommandFailure.Headers: return EnumText.GetResourceText("Err_SevenZipHeaders", fallback);
+                case CommandFailure.UnexpectedEnd: return EnumText.GetResourceText("Err_SevenZipUnexpectedEnd", fallback);
+                case CommandFailure.NotArchive: return EnumText.GetResourceText("Err_SevenZipNotArchive", fallback);
+                case CommandFailure.UnsupportedMethod: return EnumText.GetResourceText("Err_SevenZipUnsupportedMethod", fallback);
+                case CommandFailure.UnsupportedArchive: return EnumText.GetResourceText("Err_SevenZipUnsupportedArchive", fallback);
+                case CommandFailure.CannotOpen: return EnumText.GetResourceText("Err_SevenZipCannotOpen", fallback);
+                case CommandFailure.CannotFind: return EnumText.GetResourceText("Err_SevenZipCannotFind", fallback);
+                case CommandFailure.CannotCreate: return EnumText.GetResourceText("Err_SevenZipCannotCreate", fallback);
+                case CommandFailure.AccessDenied: return EnumText.GetResourceText("Err_AccessDenied", fallback);
+                case CommandFailure.FileUnavailable: return EnumText.GetResourceText("Err_FileUnavailable", fallback);
+                case CommandFailure.FileInUse: return EnumText.GetResourceText("Err_FileInUse", fallback);
+                case CommandFailure.DiskFull: return EnumText.GetResourceText("Err_DiskFull", fallback);
+                case CommandFailure.NotEnoughMemory: return EnumText.GetResourceText("Err_NotEnoughMemory", fallback);
+                case CommandFailure.Command: return EnumText.GetResourceText("Err_SevenZipCommand", fallback);
+                case CommandFailure.TrailingData: return EnumText.GetResourceText("Err_SevenZipTrailingData", fallback);
+                case CommandFailure.Corrupt: return EnumText.GetResourceText("Err_SevenZipCorrupt", fallback);
+                default: return fallback;
+            }
         }
 
         private void FailFromCommand(CommandResult result, Action<ProgressInfo> report, bool cancelled)
@@ -233,27 +297,26 @@ namespace Auto7z_WPF
                 return;
             }
 
-            string detail = result?.GetFailureDetail();
-            string logDetail = MissingExeLogDetail(result);
-            if (string.IsNullOrWhiteSpace(detail))
+            var failure = result?.GetFailureInfo() ?? default(CommandResult.FailureInfo);
+            string detail = CommandFailureForDisplay(failure);
+            string logDetail = MissingExeLogDetail(result) ?? failure.TechnicalDetail;
+            if (string.IsNullOrWhiteSpace(logDetail))
             {
-                detail = EnumText.GetErrorText("Err_UnexpectedExitCode", "7-Zip 返回非 0 退出码：{0}",
+                // 保留原有日志兜底，即使没有取得可供用户显示的退出码。
+                logDetail = EnumText.GetErrorText("Err_UnexpectedExitCode", "7-Zip 返回非 0 退出码：{0}",
                     result?.ExitCode.ToString(CultureInfo.InvariantCulture) ?? EnumText.GetResourceText("UnknownValue", "?"));
             }
 
-            // 输出排空超时时，如果 detail 来自命令输出，真正的错误行可能已经丢失。
-            // detail 也可能来自异常或退出码，不一定是解析输出得到的。
-            // 这里统一提示原因可能不完整。
+            // 排空超时可能丢失真正的原因。先记录未包装的技术摘要，再分别提示两端。
             if (result != null && result.OutputTruncated)
             {
                 _logService.WriteLog(
                     EnumText.GetErrorText("Log_OutputTruncated",
-                        "7-Zip 输出未能完整读取（排空超时），下面的失败原因可能不完整：{0}", logDetail ?? detail),
+                        "7-Zip 输出未能完整读取（排空超时），下面的失败原因可能不完整：{0}", logDetail),
                     LogService.ErrorLevel.Warning);
 
-                if (logDetail != null) logDetail = DescribeCommand(result);
-                detail = EnumText.GetErrorText("Err_OutputTruncated",
-                    "（输出未读全，原因可能不准确）{0}", detail);
+                logDetail = WithTruncationWarning(logDetail);
+                detail = WithTruncationWarning(detail);
             }
 
             ReportError(detail, logDetail);
@@ -291,38 +354,12 @@ namespace Auto7z_WPF
 
         public void ApplyLanguage()
         {
-            // 归一化到白名单里的规范写法，再往下传。
-            //
-            // 不能只判 IsSupported 就原样使用：IsSupported 内部会 Trim + 忽略大小写地比较，
-            // 所以 " ZH-cn " 会被判为支持，但这不会改变原字符串。
-            // ShellRegistrationService.SetLanguage 检查空白、便携模式与 DLL 路径，
-            // 允许调用时把原值传给外壳扩展，不会替调用方规范化语言名。
-            // 因此要在传入前对齐写法，避免界面与菜单使用不同的语言。
-            //
-            // SwitchLanguage 内部自己会归一（见 LanguageService.Normalize），
-            // 但 SetLanguage 走的是另一条路、拿的是这里的字面量，所以必须在本方法归一。
-            string language = LanguageService.IsSupported(CurrentLanguage)
-                ? CurrentLanguage.Trim()
-                : LanguageService.FallbackLanguage;
+            // 以实际生效的词典为准：成功时取规范代号，失败时恢复旧选择，不同步外壳。
+            bool applied = _languageService.TrySwitchLanguage(CurrentLanguage);
+            string language = AppState.CurrentLanguage;
+            CurrentLanguage = language;
+            if (!applied) return;
 
-            // 大小写也对齐到白名单里的那份：LocalApplicationData 之外，
-            // 资源文件名 zh-CN.xaml 在部分宿主里区分大小写。
-            foreach (string supported in LanguageService.GetSupportedLanguages())
-            {
-                if (string.Equals(supported, language, StringComparison.OrdinalIgnoreCase))
-                {
-                    language = supported;
-                    break;
-                }
-            }
-
-            // 属性本身也要回到规范值：它是公开状态、界面与后续调用都读它。
-            if (!string.Equals(CurrentLanguage, language, StringComparison.Ordinal))
-            {
-                CurrentLanguage = language;
-            }
-
-            _languageService.SwitchLanguage(language);
             _logService.WriteLog(EnumText.GetErrorText("Log_LanguageChanged",
                 "语言已应用：{0}", language), LogService.ErrorLevel.Info);
 

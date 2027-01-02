@@ -81,59 +81,68 @@ namespace Auto7z_WPF.Services
             try
             {
                 // 共享读：文件可能正被别的程序占用，独占打开会在这里误判成「不是压缩包」。
-                using (var fs = new System.IO.FileStream(filePath, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite))
-                {
-                    // 取 262 字节是因为 tar 的特征串 ustar 落在偏移 257 处，
-                    // 只读开头几个字节就会把它漏掉。
-                    var header = new byte[262];
-                    int read = fs.Read(header, 0, header.Length);
-
-                    if (read >= 6 && header[0] == 0x37 && header[1] == 0x7A && header[2] == 0xBC && header[3] == 0xAF && header[4] == 0x27 && header[5] == 0x1C)
-                        return "7z";
-
-                    if (read >= 7 && header[0] == 0x52 && header[1] == 0x61 && header[2] == 0x72 && header[3] == 0x21 && header[4] == 0x1A && header[5] == 0x07
-                        && (header[6] == 0 || (read >= 8 && header[6] == 1 && header[7] == 0)))
-                        return "rar";
-
-                    if (read >= 4 && header[0] == 0x50 && header[1] == 0x4B
-                        && ((header[2] == 0x03 && header[3] == 0x04) || (header[2] == 0x05 && header[3] == 0x06)
-                            || (header[2] == 0x07 && header[3] == 0x08)))
-                        return "zip";
-
-                    if (read >= 2 && header[0] == 0x1F && header[1] == 0x8B)
-                        return "gz";
-
-                    // BZh 后必须是块大小标记 1–9，不能把 BZhello 等普通文本当作归档。
-                    if (read >= 4 && header[0] == 0x42 && header[1] == 0x5A && header[2] == 0x68
-                        && header[3] >= '1' && header[3] <= '9')
-                        return "bz2";
-
-                    if (read >= 6 && header[0] == 0xFD && header[1] == 0x37 && header[2] == 0x7A && header[3] == 0x58 && header[4] == 0x5A && header[5] == 0)
-                        return "xz";
-
-                    if (read >= 4 && header[0] == 0x28 && header[1] == 0xB5 && header[2] == 0x2F && header[3] == 0xFD)
-                        return "zst";
-
-                    if (read >= 4 && header[0] == 0x4D && header[1] == 0x53 && header[2] == 0x43 && header[3] == 0x46)
-                        return "cab";
-
-                    // WIM 的签名是 MSWIM 加三个零字节；仅检查 MSWI 会误解压普通文本。
-                    if (read >= 8 && header[0] == 0x4D && header[1] == 0x53 && header[2] == 0x57 && header[3] == 0x49
-                        && header[4] == 0x4D && header[5] == 0 && header[6] == 0 && header[7] == 0)
-                        return "wim";
-
-                    if (read >= 262 && header[257] == 0x75 && header[258] == 0x73 && header[259] == 0x74 && header[260] == 0x61 && header[261] == 0x72)
-                        return "tar";
-
-                    return null;
-                }
+                using (var fs = File.Open(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    return ReadMagic(fs);
             }
             catch
             {
-                // 文件不存在、没有读权限、或读取途中被删，一律按无法识别处理，
-                // 让调用方退回按扩展名判断，而不是把异常抛到任务流程里中断整个任务。
+                // 兼容解压入口：读不到时仍允许调用方退回扩展名。
                 return null;
             }
+        }
+
+        // 恢复直接传入已核对身份、固定为只读共享的文件。读错向上抛，不能混作无签名。
+        internal static string ReadMagic(FileStream fs)
+        {
+            // tar 的 ustar 位于偏移 257；短读必须续读，不能把提前 EOF 当普通文件头。
+            var header = new byte[262];
+            int length = (int)Math.Min(fs.Length, header.Length);
+            int read = 0;
+            while (read < length)
+            {
+                int count = fs.Read(header, read, length - read);
+                if (count == 0) throw new EndOfStreamException();
+                read += count;
+            }
+
+            if (read >= 6 && header[0] == 0x37 && header[1] == 0x7A && header[2] == 0xBC && header[3] == 0xAF && header[4] == 0x27 && header[5] == 0x1C)
+                return "7z";
+
+            if (read >= 7 && header[0] == 0x52 && header[1] == 0x61 && header[2] == 0x72 && header[3] == 0x21 && header[4] == 0x1A && header[5] == 0x07
+                && (header[6] == 0 || (read >= 8 && header[6] == 1 && header[7] == 0)))
+                return "rar";
+
+            if (read >= 4 && header[0] == 0x50 && header[1] == 0x4B
+                && ((header[2] == 0x03 && header[3] == 0x04) || (header[2] == 0x05 && header[3] == 0x06)
+                    || (header[2] == 0x07 && header[3] == 0x08)))
+                return "zip";
+
+            if (read >= 2 && header[0] == 0x1F && header[1] == 0x8B)
+                return "gz";
+
+            // BZh 后必须是块大小标记 1–9，不能把 BZhello 等普通文本当作归档。
+            if (read >= 4 && header[0] == 0x42 && header[1] == 0x5A && header[2] == 0x68
+                && header[3] >= '1' && header[3] <= '9')
+                return "bz2";
+
+            if (read >= 6 && header[0] == 0xFD && header[1] == 0x37 && header[2] == 0x7A && header[3] == 0x58 && header[4] == 0x5A && header[5] == 0)
+                return "xz";
+
+            if (read >= 4 && header[0] == 0x28 && header[1] == 0xB5 && header[2] == 0x2F && header[3] == 0xFD)
+                return "zst";
+
+            if (read >= 4 && header[0] == 0x4D && header[1] == 0x53 && header[2] == 0x43 && header[3] == 0x46)
+                return "cab";
+
+            // WIM 的签名是 MSWIM 加三个零字节；仅检查 MSWI 会误解压普通文本。
+            if (read >= 8 && header[0] == 0x4D && header[1] == 0x53 && header[2] == 0x57 && header[3] == 0x49
+                && header[4] == 0x4D && header[5] == 0 && header[6] == 0 && header[7] == 0)
+                return "wim";
+
+            if (read >= 262 && header[257] == 0x75 && header[258] == 0x73 && header[259] == 0x74 && header[260] == 0x61 && header[261] == 0x72)
+                return "tar";
+
+            return null;
         }
         #endregion
     }

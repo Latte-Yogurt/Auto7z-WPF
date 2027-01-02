@@ -12,6 +12,27 @@ using Auto7z_WPF.Models;
 
 namespace Auto7z_WPF.Services
 {
+    // 只标记本程序创建的任务异常，保留原对象及其业务日志。显示时重新查当前词典，
+    // 自有模板只有无参数和单路径两类；路径统一缩短，不从异常正文反查原因或提取参数。
+    internal static class TaskErrors
+    {
+        private static readonly object DisplayKey = new object();
+
+        internal static T Mark<T>(T error, string resourceKey) where T : Exception
+        {
+            error.Data[DisplayKey] = resourceKey;
+            return error;
+        }
+
+        internal static string GetDisplayText(Exception error)
+        {
+            if (error is PathTooLongException) return FileSystemHelper.PathTooLongMessage;
+            return error?.Data[DisplayKey] is string key ? EnumText.GetErrorText(key, null, "[path]") : null;
+        }
+
+        internal static string Diagnostic(Exception error) => $"{error.GetType().Name} (0x{error.HResult:X8})";
+    }
+
     /// <summary>
     /// 7z.exe 的唯一调用入口，负责命令行拼装、进程驱动与输出收集。
     /// 组件就绪与恢复校验独立于任务登记；创建任务输出目录必须先通过登记流程。
@@ -645,10 +666,15 @@ namespace Auto7z_WPF.Services
 
         #endregion
         #region 命令行参数转义
+        private static string NullArgumentError =>
+            EnumText.GetErrorText("Err_SevenZipNullArgument", "7-Zip 命令行参数不能包含空字符（U+0000）。");
+
         private static string Quote(string value)
         {
             // 空值也产出 ""，否则命令行里会少一个位置参数，后面的开关全部错位。
             if (string.IsNullOrEmpty(value)) return "\"\"";
+            // Windows 命令行以 NUL 结尾，无法转义。错误中不得带入密码等参数原文。
+            if (value.IndexOf('\0') >= 0) throw TaskErrors.Mark(new ArgumentException(NullArgumentError), "Err_SevenZipNullArgument");
 
             var sb = new StringBuilder(value.Length + 2);
             sb.Append('"');
@@ -723,6 +749,12 @@ namespace Auto7z_WPF.Services
                 result.Error = new ArgumentException(EnumText.GetErrorText("Err_EmptyCommand", "命令行为空"));
                 return result;
             }
+            // 公开调用方也可以直接传入未经过 Quote 的整条命令。
+            if (arguments.IndexOf('\0') >= 0)
+            {
+                result.Error = new ArgumentException(NullArgumentError);
+                return result;
+            }
 
             string exePath = SevenZipExePath;
             if (!File.Exists(exePath))
@@ -752,6 +784,7 @@ namespace Auto7z_WPF.Services
                 };
 
                 process.StartInfo = startInfo;
+                var registerChild = TaskStateService.CaptureChildRegistration(cancellationToken);
                 process.Start();
                 started = true;
                 processId = SafeGetProcessId(process);
@@ -768,7 +801,7 @@ namespace Auto7z_WPF.Services
                 process.BeginErrorReadLine();
 
                 // 先启动双路排空；只为本次 Start 返回的子进程登记身份，不记录命令参数。
-                TaskStateService.RecordSevenZipChild(process);
+                registerChild?.Invoke(process);
 
                 // WaitForProcess 负责轮询、取消与超时；异常捕获及最终退出确认仍在外层。
                 WaitForProcess(process, result, cancellationToken, timeout, output.Drained, receipt);
@@ -996,7 +1029,7 @@ namespace Auto7z_WPF.Services
 
             if (items == null || items.Count == 0 || items[0] == null)
             {
-                error = new ArgumentException(EnumText.GetErrorText("Err_NoCompressInput", "没有可压缩的输入"));
+                error = TaskErrors.Mark(new ArgumentException(EnumText.GetErrorText("Err_NoCompressInput", "没有可压缩的输入")), "Err_NoCompressInput");
                 return false;
             }
 
@@ -1045,7 +1078,7 @@ namespace Auto7z_WPF.Services
                     candidate = FileSystemHelper.GetDirectoryNameLongPathSafe(TrimTrailingSeparators(sourceFull));
                     if (string.IsNullOrWhiteSpace(candidate))
                     {
-                        error = new ArgumentException(EnumText.GetErrorText("Err_UnknownOutputDir", "无法确定输出目录"));
+                        error = TaskErrors.Mark(new ArgumentException(EnumText.GetErrorText("Err_UnknownOutputDir", "无法确定输出目录")), "Err_UnknownOutputDir");
                         return false;
                     }
                     candidateFull = Path.GetFullPath(candidate);
@@ -1059,20 +1092,20 @@ namespace Auto7z_WPF.Services
 
             if (string.IsNullOrWhiteSpace(candidate))
             {
-                error = new ArgumentException(EnumText.GetErrorText("Err_UnknownOutputDir", "无法确定输出目录"));
+                error = TaskErrors.Mark(new ArgumentException(EnumText.GetErrorText("Err_UnknownOutputDir", "无法确定输出目录")), "Err_UnknownOutputDir");
                 return false;
             }
 
             if (!Directory.Exists(candidate))
             {
-                error = new DirectoryNotFoundException(EnumText.GetErrorText("Err_OutputDirNotFound", "输出目录不存在：{0}", candidate));
+                error = TaskErrors.Mark(new DirectoryNotFoundException(EnumText.GetErrorText("Err_OutputDirNotFound", "输出目录不存在：{0}", candidate)), "Err_OutputDirNotFound");
                 return false;
             }
 
             if (!FileSystemHelper.IsWithinFilesystemBoundary(candidate, candidate)
                 || !FileSystemHelper.IsDirectoryWritable(candidate))
             {
-                error = new UnauthorizedAccessException(EnumText.GetErrorText("Err_OutputDirNotWritable", "输出目录不可写：{0}", candidate));
+                error = TaskErrors.Mark(new UnauthorizedAccessException(EnumText.GetErrorText("Err_OutputDirNotWritable", "输出目录不可写：{0}", candidate)), "Err_OutputDirNotWritable");
                 return false;
             }
 
@@ -1084,8 +1117,8 @@ namespace Auto7z_WPF.Services
             string safeFolder = Path.Combine(candidate, FileSystemHelper.GenerateTaskFolderName(context));
             if (!TaskStateService.TryRegisterTask(safeFolder, archiveFormat, "Compress", archiveName))
             {
-                error = new IOException(EnumText.GetErrorText("Err_TaskProtectionUnavailable",
-                    "无法建立任务崩溃保护，处理已停止。请查看问题日志，并先解决未完成任务或数据目录访问问题。"));
+                error = TaskErrors.Mark(new IOException(EnumText.GetErrorText("Err_TaskProtectionUnavailable",
+                    "无法建立任务崩溃保护，处理已停止。请查看问题日志，并先解决未完成任务或数据目录访问问题。")), "Err_TaskProtectionUnavailable");
                 return false;
             }
 
@@ -1130,28 +1163,28 @@ namespace Auto7z_WPF.Services
 
             if (string.IsNullOrWhiteSpace(archivePath))
             {
-                error = new FileNotFoundException(EnumText.GetErrorText("Err_ArchiveNotFound", "压缩文件不存在"), archivePath);
+                error = TaskErrors.Mark(new FileNotFoundException(EnumText.GetErrorText("Err_ArchiveNotFound", "压缩文件不存在"), archivePath), "Err_ArchiveNotFound");
                 return false;
             }
 
             // 逻辑名本身可能没有对应文件，存在性检查还需考虑 .001 首卷。
             if (!File.Exists(archivePath) && !File.Exists(archivePath + ".001"))
             {
-                error = new FileNotFoundException(EnumText.GetErrorText("Err_ArchiveNotFound", "压缩文件不存在"), archivePath);
+                error = TaskErrors.Mark(new FileNotFoundException(EnumText.GetErrorText("Err_ArchiveNotFound", "压缩文件不存在"), archivePath), "Err_ArchiveNotFound");
                 return false;
             }
 
             string parent = FileSystemHelper.GetDirectoryNameLongPathSafe(archivePath);
             if (string.IsNullOrWhiteSpace(parent))
             {
-                error = new ArgumentException(EnumText.GetErrorText("Err_UnknownExtractDir", "无法确定解压目录"));
+                error = TaskErrors.Mark(new ArgumentException(EnumText.GetErrorText("Err_UnknownExtractDir", "无法确定解压目录")), "Err_UnknownExtractDir");
                 return false;
             }
 
             if (!FileSystemHelper.IsWithinFilesystemBoundary(parent, parent)
                 || !FileSystemHelper.IsDirectoryWritable(parent))
             {
-                error = new UnauthorizedAccessException(EnumText.GetErrorText("Err_ExtractDirNotWritable", "压缩文件所在目录不可写：{0}", parent));
+                error = TaskErrors.Mark(new UnauthorizedAccessException(EnumText.GetErrorText("Err_ExtractDirNotWritable", "压缩文件所在目录不可写：{0}", parent)), "Err_ExtractDirNotWritable");
                 return false;
             }
 
@@ -1159,10 +1192,10 @@ namespace Auto7z_WPF.Services
                 ?? TaskFolderContext.ForExtract(TryGetPerItemBaseName(archivePath));
 
             string safeFolder = Path.Combine(parent, FileSystemHelper.GenerateTaskFolderName(context));
-            if (!TaskStateService.TryMarkTaskStartedWithFormat(safeFolder, archiveFormat, "Extract"))
+            if (!TaskStateService.TryRegisterExtraction(safeFolder, archiveFormat))
             {
-                error = new IOException(EnumText.GetErrorText("Err_TaskProtectionUnavailable",
-                    "无法建立任务崩溃保护，处理已停止。请查看问题日志，并先解决未完成任务或数据目录访问问题。"));
+                error = TaskErrors.Mark(new IOException(EnumText.GetErrorText("Err_TaskProtectionUnavailable",
+                    "无法建立任务崩溃保护，处理已停止。请查看问题日志，并先解决未完成任务或数据目录访问问题。")), "Err_TaskProtectionUnavailable");
                 return false;
             }
 
@@ -1287,7 +1320,9 @@ namespace Auto7z_WPF.Services
             internal readonly List<string> Files = new List<string>();
             internal Exception EnumerationError;
             internal int SkippedVolumes;
-            internal bool IsComplete => EnumerationError == null && SkippedVolumes == 0 && Files.Count > 0;
+            internal string VolumeSequenceError;
+            internal bool IsComplete => EnumerationError == null && VolumeSequenceError == null
+                && SkippedVolumes == 0 && Files.Count > 0;
         }
 
         internal ProducedFileSet CollectChecksumFiles(string archivePath, CancellationToken token)
@@ -1339,7 +1374,39 @@ namespace Auto7z_WPF.Services
                 result.EnumerationError = ex; // 保留已见卷；单独报告，不能臆造漏读文件名。
             }
             token.ThrowIfCancellationRequested();
+            if (finalOnly && result.EnumerationError == null && result.Files.Count > 0)
+            {
+                result.VolumeSequenceError = CheckVolumeSequence(result.Files, token);
+            }
             return result;
+        }
+
+        // 只核对本次枚举到的正式卷，不推断末卷是否丢失，也不改变可读条目或交付判定。
+        private static string CheckVolumeSequence(List<string> files, CancellationToken token)
+        {
+            var seen = new HashSet<int>();
+            bool nonCanonical = false;
+            foreach (string file in files)
+            {
+                token.ThrowIfCancellationRequested();
+                string suffix = Path.GetExtension(file).Substring(1);
+                if (!int.TryParse(suffix, NumberStyles.None, CultureInfo.InvariantCulture, out int number))
+                    return EnumText.GetResourceText("Log_ChecksumVolumeOutOfRange", "校验清单不完整：卷号超出可核对范围");
+                if (!seen.Add(number))
+                    return EnumText.GetResourceText("Log_ChecksumDuplicateVolume", "校验清单不完整：卷号重复");
+                if (suffix.Length > 3 && suffix[0] == '0') nonCanonical = true;
+            }
+            if (nonCanonical)
+                return EnumText.GetResourceText("Log_ChecksumVolumeLeadingZeros", "校验清单不完整：卷号有多余的前导零");
+            // 唯一正整数集合只需检查到条目数，不按最大卷号分配或遍历。
+            for (int i = 0; i < files.Count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!seen.Contains(i + 1))
+                    return EnumText.GetErrorText("Log_ChecksumMissingVolume", "校验清单不完整：缺少分卷 .{0}",
+                        (i + 1).ToString("D3", CultureInfo.InvariantCulture));
+            }
+            return null;
         }
 
         #endregion

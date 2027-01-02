@@ -53,6 +53,13 @@ namespace Auto7z_WPF
                         ReportChecksumWarning(EnumText.GetErrorText("Log_ChecksumNoOutputs",
                             "未找到可校验的压缩产物，未生成新清单：{0}", archivePath));
 
+                    if (produced.VolumeSequenceError != null)
+                    {
+                        if (CurrentRunMode == RunMode.Gui && _checksumVolumeWarning == null)
+                            _checksumVolumeWarning = produced.VolumeSequenceError;
+                        ReportChecksumWarning(produced.VolumeSequenceError + " — " + archivePath);
+                    }
+
                     if (produced.SkippedVolumes != 0)
                         ReportChecksumWarning(EnumText.GetErrorText("Log_ChecksumSkippedVolumes",
                             "校验清单不完整：已跳过 {0} 个临时或卷号不规范的文件，原文件未删除：{1}",
@@ -100,15 +107,42 @@ namespace Auto7z_WPF
             }
             catch (Exception ex)
             {
-                _logService.WriteLog(
-                    EnumText.GetErrorText("Log_SHA256Failed", "生成校验文件失败：{0}", ex.Message),
-                    LogService.ErrorLevel.Warning);
+                // 保留已交付的归档，由压缩收尾将清单生成失败报告为部分成功。
+                LastTaskFailed = true;
+                string message = EnumText.GetErrorText("Log_SHA256Failed", "生成校验文件失败：{0}", DescribeChecksumFailure(ex));
+                var reason = ChecksumErrors.GetReason(ex);
+                bool known = reason.HasValue && Enum.IsDefined(typeof(ChecksumFailure), reason.Value);
+                ReportChecksumWarning(message, known ? null : TaskErrors.Diagnostic(ex));
             }
         }
 
-        private void ReportChecksumWarning(string message)
+        private static string DescribeChecksumFailure(Exception error)
         {
-            _logService.WriteLog(message, LogService.ErrorLevel.Warning);
+            string fallback = EnumText.GetErrorText("Err_ChecksumUnexpected", "无法完成校验操作。");
+            switch (ChecksumErrors.GetReason(error))
+            {
+                case ChecksumFailure.ReadOnly:
+                    return EnumText.GetErrorText("Err_ChecksumReadOnly", fallback);
+                case ChecksumFailure.Conflict:
+                    return EnumText.GetErrorText("Err_ChecksumConflict", fallback);
+                case ChecksumFailure.DuplicateNames:
+                    return EnumText.GetErrorText("Err_ChecksumDuplicateNames", fallback);
+                case ChecksumFailure.Identity:
+                    return EnumText.GetErrorText("Err_ChecksumIdentity", fallback);
+                case ChecksumFailure.InvalidPath:
+                    return EnumText.GetErrorText("Err_ChecksumInvalidPath", fallback);
+                case ChecksumFailure.UnsafeManifest:
+                    return EnumText.GetErrorText("Err_ChecksumUnsafeManifest", fallback);
+                case ChecksumFailure.UnsafeInput:
+                    return EnumText.GetErrorText("Err_ChecksumUnsafeInput", fallback);
+                default:
+                    return fallback;
+            }
+        }
+
+        private void ReportChecksumWarning(string message, string diagnostic = null)
+        {
+            _logService.WriteLog(diagnostic == null ? message : message + " " + diagnostic, LogService.ErrorLevel.Warning);
             if (CurrentRunMode == RunMode.Console) WriteConsoleText(message, true);
         }
 

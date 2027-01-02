@@ -4,7 +4,7 @@
 
 ## English guide
 
-**Auto7z 2.6.0 — Official release** (`AssemblyVersion` / `AssemblyFileVersion`: `2.6.0.0`)
+**Auto7z 2.6.1 — current source version** (`AssemblyVersion` / `AssemblyFileVersion`: `2.6.1.0`)
 
 This directory contains the Auto7z WPF application, the command-line entry point and the watchdog. This guide complements the user guide at the repository root. It describes the current source, build and behavior. Outstanding regression and desktop acceptance tests do not count as release approval.
 
@@ -31,7 +31,7 @@ All three projects in the solution compile the same source:
 
 `Any CPU` is the solution platform name. The actual `PlatformTarget` is `x64` in both Debug and Release.
 
-`Auto7z_WPF.csproj` explicitly lists 107 C# files as `Compile` items. Add new source files there, not separately in each wrapper.
+`Auto7z_WPF.csproj` explicitly lists 108 C# files as `Compile` items. Add new source files there, not separately in each wrapper.
 
 The two wrapper projects import `Auto7z_WPF.csproj`. Together with the imported project they set the output type, assembly name, compilation constants, icon and intermediate directory for each entry point. Both wrappers set their icons **after** the import. The watchdog project also builds `App.xaml` as a `Page` rather than an `ApplicationDefinition` so WPF does not generate a second `Main`. Output goes to `Auto7z_WPF\bin\<Configuration>\`. The watchdog does not duplicate the application logic. `Services\WatchdogRunner.cs` provides its entry point only when `WATCHDOG_ENTRY` is defined.
 
@@ -73,6 +73,7 @@ Auto7z_WPF/
     │   ├── FileSystemHelper.ProductNaming.cs  Localized labels and output name recognition
     │   ├── PasswordPromptService.cs  Password prompt results and limits on logging
     │   ├── RequestQueue.cs           Paths and mode stored per request
+    │   ├── HandoffStore.cs           Local inbox for requests from other instances
     │   ├── SevenZipComponents.cs     Writing embedded components to disk and checking usability
     │   ├── ShellCommandService.cs    Command-line parsing and mode mapping
     │   ├── ShellMenuTaskRunner.cs    Context menu and drop tasks without a main window
@@ -112,7 +113,7 @@ Auto7z_WPF/
     ├── Resources/Languages/           en-US, zh-CN and zh-TW dictionaries
     ├── Resources/WindowDirectory/     WPF window resource dictionaries
     ├── Resources/Modules/             Embedded 7z.dll and 7z.exe
-    └── Properties/AssemblyInfo.cs     Version 2.6.0.0
+    └── Properties/AssemblyInfo.cs     Version 2.6.1.0
 ```
 
 `Auto7zViewModel` is a partial class. Its task, compression, extraction, result display, feedback, progress and configuration logic is spread across `ViewModel/Auto7zViewModel.*.cs`. The windows and their code-behind are in `Views/`.
@@ -126,12 +127,17 @@ In `Services/TaskStateService.cs`, the output ownership and cleanup region grew 
 ## Entry points and execution
 
 - Start `Auto7zGUI.exe` without arguments to open the main window. `Auto7z.exe [options] [files or directories...]` is the console entry point. Local command-line tasks report progress and prompt in the console.
+- **Console output:** Auto7z handles `stdout` and `stderr` separately. Each stream redirected to a file or pipe uses UTF-8 without a BOM and flushes automatically, including for help, progress, prompts, unknown or conflicting options and other diagnostics. A stream still connected to the console uses its existing output code page. The code page and font can limit what the console displays. Redirection itself does not change exit codes.
 - In the main window, choose the mode and set any passwords **before** dropping files or directories onto the task area. Dropping submits a request immediately. Dropping a valid directory onto the output path box instead sets the destination; for a file, it uses the parent directory.
 - The context menu extension passes selected paths through named shared memory to avoid the command-line length limit. You can drop items directly onto `Auto7zGUI.exe` without the extension. Local context menu and drop tasks run in `ShellMenu` mode with a `ProcessWindow` and small dialogs, not a main window.
 - The two executables are not interchangeable. With paths, the GUI normally treats the invocation as a drop. A mode switch alongside the shell’s shared-memory argument does not turn it into a console task. For normal invocations, both entry points reject unknown switches and conflicting mode switches before handling explicit help (`-h`); help takes precedence over running or forwarding a task even if paths are present.
-- Both entry points use the same single-instance mechanism. When a running main window can accept a handoff, a named pipe carries the paths and mode. An ACK confirms **queue admission only**, not task success. Not every entry point can receive requests. If both sides support it, the sender can query an acknowledgment by request ID. The listener keeps only the latest 1024 accepted IDs in memory. This does not prevent duplicates across restarts. After a request was not sent or was explicitly rejected, local takeover requires reacquiring the mutex. If the result is still unknown after writing, the sender exits with `1` without replaying the request. Check the output before resubmitting. Older senders may replay. A CLI or progress-window instance can hold the mutex without a listener.
-- The main window queues paths and mode per request. A multi-selection is one batch. Adjacent requests stay separate even if their modes match. The next batch waits while a task is busy, a portable mode switch is in progress or a blocking dialog is open.
-- For a local drop into the main window, the queue stores no explicit mode. Processing uses the UI mode at dispatch time; submitting a request does not freeze all settings. If several items are to be compressed, Auto7z may ask whether to combine them in one archive.
+- **Single-instance handoff (2027-01-01 update to DL-02).** `SingleInstanceService` matches the Windows SID, session, administrator role, effective data directory and program directory before sending paths. Directory names are normalized as strings, not resolved to physical identities. Only the default nonportable data directory retains the old mutex and pipe names; other names derive from the scope. All require a matching scope and `AUTO7Z_ACK_READY`. Old V1 and unscoped V2 clients are rejected; there is no V1 fallback. Update all three executables together.
+- A positive ACK means **the incoming request was saved and verified**, not that the task ran. The sender can query a ticket without resending paths. The listener remembers only the last 1024 accepted IDs in memory; a missing ticket does not prove rejection. Only an unsent or explicitly rejected request can be taken over locally after reacquiring the mutex. An uncertain result after writing means exit `1`, no automatic replay. Check the queue and output before resubmitting.
+- The main window and `ShellMenu` process new batches in FIFO order, one at a time. A multi-selection is one batch. Adjacent requests stay separate even if their modes match. The main window defers the next batch while busy, switching portable mode or showing a blocking dialog. For a right-click task, a drop onto the program icon or a GUI launch with paths, `ShellMenu` queues the first batch before starting its listener. While processing it can accept further requests, including CLI handoffs. Each batch has its own progress and cancellation state. Checking for an empty queue and stopping admissions share one lock.
+- In an interactive Windows session, the first CLI instance can save later requests while running its own valid task. It never executes those requests, borrows the script’s input for them or waits for their results. Its exit code still reflects its own task. A noninteractive CLI does not provide this service.
+- **Pending requests:** Open the main window without arguments in the original scope. Review paths before choosing **Continue** (current settings; reviewed batches precede new arrivals), **Discard** (this request only, not the inputs) or **Keep for later** (default; Esc or closing also keeps this and all unreviewed batches). Only this window reviews old `Pending` records. A claim is saved before dispatch. `Claimed` records without a known result are never automatically replayed, even if an interruption happened before execution. Check the original session and outputs. This limits automatic dispatch to at most once; it does not guarantee execution or survival of power loss.
+- Holding the mutex does not guarantee readiness. The client shares a 25-second wait budget across connection, negotiation, transfer, ACK and ticket lookup. The server starts a separate 25-second budget per connection. These are not hard deadlines for callbacks, synchronous OS I/O, `WaitForPipeDrain` or process exit. If drain completion cannot be confirmed, the listener can stop accepting requests and retain the mutex.
+- A local drop into the main window and a plain `Auto7zGUI.exe` launch with paths but no mode switch both leave the mode unspecified. The main window uses the visible selection **when that batch starts**, not when it arrives. This also applies after keeping and later continuing a pending request. Submitting a request does not freeze all settings. If several items are to be compressed, Auto7z may ask whether to combine them in one archive.
 - `App.xaml.cs` uses `StartupRoute` to classify the invocation before selecting the data root. Recovery-only instances then return early. Both `Auto7z.exe` and `Auto7zGUI.exe` call `WatchdogLauncher.Start()` before dispatching Debug input, console commands or single-instance requests. They no longer wait for `job.lock`. At task registration `TaskStateService` calls only `RetryIfNeeded()`: at most one retry if the first `TryLaunch()` returned `false` (including a nonzero relay exit). Suppression, a missing executable or a timeout waiting for the relay does not trigger a retry.
 - `Auto7zWatchdog.exe` runs the monitor itself; it does not start a monitor for itself or delete outputs. After the watched process exits, only a matching lock triggers `-recover` (DL-10). The recovery instance returns before the launch point, and `WatchdogRunner` also sets `AUTO7Z_NO_WATCHDOG=1` for it. Without a match it exits without requesting recovery. If it confirms that `job.lock` is absent, it may log `WD.NO_LOCK` for `active` or `cleaning`, or `WD.EXIT` otherwise. The absence of a log entry does not prove that monitoring failed to start.
 - `Auto7zWatchdog.exe` runs independently, not as a child of the monitored application. Both main entry points use the system `cmd.exe` as a one-shot launcher (`/d /e:on /v:on /c start "" /b`). It exits immediately after starting the watchdog. Windows retains the exited launcher’s PID as the watchdog’s parent PID (PPID). After a normal shutdown with no matching lock the watchdog exits on its own. If the main process is forcibly terminated and a lock matches, the watchdog asks the original entry point to run `-recover` once, then exits. Without a match it does not request recovery.
@@ -140,7 +146,9 @@ In `Services/TaskStateService.cs`, the output ownership and cleanup region grew 
 
 `OperationMode` is a main window setting that can be saved. `ShellCommandService.ParseOperationMode` maps `-a`, `-z` and `-uz` to `Auto`, `Zip` and `UnZip` respectively. It also accepts enum names, case variants and names in Simplified or Traditional Chinese. Unrecognized mode values fall back to `Auto`.
 
-That fallback does not accept unknown command-line switches. Known switches take precedence. If an otherwise unrecognized switch-like argument names an existing file or directory, it is treated as a path.
+An unspecified GUI mode is not an explicit `-a`. In Compress Mode the main window packs an incoming ZIP file; in Decompress Mode it does not switch to compression for an ordinary folder. An explicit switch fixes the mode for that batch without changing the main window selection. A CLI task defaults to `-a` even on handoff. The small progress window defaults to `Auto` without a switch. Explorer menu commands specify `-z` or `-uz`. Pending requests already stored with `-a` remain automatic.
+
+The fallback for unrecognized mode values does not accept unknown command-line switches. Known switches take precedence. If an otherwise unrecognized switch-like argument names an existing file or directory, it is treated as a path.
 
 Automatic mode checks file signatures first. It extracts archives individually and sends ordinary files and directories to compression, so a mixed batch can produce both kinds of work. Only `7z`, `zip` and `tar` are selectable archive formats. Recognizing or extracting rar, gz, bz2, xz, zst and other formats does not make them independent output choices. Zstd can further compress tar to `.tar.zst`.
 
@@ -151,8 +159,8 @@ In `Auto` mode, a compressed-tar suffix alone does not send an ordinary, non-spl
 ### Missing inputs, missing volumes and batches
 
 - Preflight counts missing or inaccessible paths it rejects in `LastRejectedInputCount`. Processing continues if usable inputs remain, but a local CLI task does not report full success in this case.
-- In `Auto` and `UnZip`, a logical name that does not itself exist can still resolve to an existing `.001` first volume. Explicit `Zip` does not make that substitution.
-- `ArchiveBatchPlan` checks again for `.001` at execution time, so it can pick up a volume added after preflight. It does not wait for downloads. It deduplicates by first-volume path when that volume is found. Explicit compression (`Zip`) keeps the selected volumes.
+- While the mode is unspecified, handoff preflight checks the input but keeps the selected path (for example, `split.zip.002`) or a logical name that resolves to an existing first volume. It does not substitute `.001` before dispatch.
+- In `Auto` and `UnZip`, a logical name that does not itself exist can still resolve to an existing `.001` first volume. `ArchiveBatchPlan` checks again for `.001` at execution time, so it can pick up a volume added after preflight. It does not wait for downloads. It deduplicates by first-volume path when that volume is found. `Zip` keeps the selected volumes, whether chosen in the main window or specified with `-z`.
 - In automatic mode, if a continuation volume lacks its first volume, the expected first volume is added to `Missing` only once and only if the base name identifies a supported archive, including rar, single-stream formats and compressed tar. Names such as photo.002 and `report.2024` do not indicate missing volumes just because of their numeric suffixes. `.001` itself and sets with an existing first volume follow the split-volume rules.
 - A missing archive or first volume triggers a warning and marks the task as failed. Other valid items can still proceed. If all remaining inputs are missing, the task fails.
 
@@ -183,7 +191,7 @@ A nonempty password is passed to `7z.exe` via `-p` only for formats that support
 
 `ErrorLevel` has no UI control. All product entry points, including the relay, watchdog and recovery, use `LogService.WriteLog(message, level)` with the same filtering and single-line format. Each process reads the level from its active data directory; it does not monitor the file for changes. At `Info`, routine messages go to `Logs\Auto7z_yyyy-MM-dd.log` and warnings and errors to `Logs\Auto7z_Issue_yyyy-MM-dd.log`. The default `Warning` records only warnings and errors; `Error` records only errors. Neither setting adds routine messages to either file. Files are created only as needed.
 
-**Paths in logs (2026-12-31).** To help diagnose invalid inputs, the logger keeps paths and the text that follows them. Line breaks are escaped (for example, `\r\n`) so one message cannot start another record. **Review logs before sharing:** file names, user names and network shares may be visible. Short task error prompts are unchanged. Command diagnostics do not copy passwords, command lines, raw 7-Zip output or process exception messages. If the program detects that its own `7z.exe` is missing, the log can include the checked component path.
+**Paths in logs (2026-12-31).** To help diagnose invalid inputs, the single standard logger keeps Windows drive/UNC paths, Unicode and spaces, plus the text that follows a path. `SingleLine` escapes only CR, LF, VT, FF, the C0 separators U+001C/U+001D/U+001E, and U+0085/U+2028/U+2029 (for example, `\r\n`) so one message cannot start another record; it does not replace a real path in the log with a `[path]` summary. **Review logs before sharing:** file names, user names and network shares may be visible. Task error boxes and console results retain short prompts, while ordinary logs retain the original business message. Command diagnostics use fixed summaries and do not copy passwords, command lines, raw 7-Zip output or process exception messages. If the program detects that its own `7z.exe` is missing, the log can include the checked component path. All product entry points, including the relay, watchdog and recovery, use `LogService.WriteLog(message, level)`; no caller-specific watchdog or audit writer remains.
 
 For incomplete output, recovery uses a fresh `recoveryId` to link the grounds for cleanup (`decision`) and the observed result (`outcome`). Both warnings include the output directory and are filtered out at `Error`. Not finding the directory afterwards does not prove that this run deleted it.
 
@@ -197,12 +205,15 @@ Auto7z CLI exit codes are separate from 7-Zip exit codes. A successful handoff d
 | `1` | Failure, cancellation, skipped inputs or entries, failed registration or unregistration, or a failed or uncertain handoff without local takeover |
 | `2` | No task ran: unknown or conflicting switches, missing arguments or no usable input |
 
-If the archive is already complete and only the optional checksum calculation is cancelled, Auto7z keeps the archive and all volumes and reports that no new manifest was generated. On cancellation before commit, `ChecksumWriter` tries to remove only its own unpublished temporary file, not an existing manifest at the final path. It does not roll back a completed replacement. That cancellation alone does not make the completed compression fail (DL-30). Cancelling while 7-Zip is still writing is different (DL-11).
+**Small-window exit code (DL-02, DL-03, DL-18).** `App.xaml.cs` → `RunFromShellMenu` combines the results of all batches in the receiving process, not the sender’s ACK or the DLL’s `InvokeCommand` result. Any failed or cancelled task, batch exception, interrupted wait, batch still queued at shutdown or unconfirmed claim or completion returns `1`. With any usable input, skipping even a whole other batch also returns `1`. Otherwise, all-success returns `0` and no usable input across all batches returns `2`. A later success does not erase an earlier failure.
+
+Auto7z starts optional checksums only after confirming compression and closing the job for that output. Cancelling just the calculation keeps the archive and all volumes. If cancelled before commit, `ChecksumWriter` tries to remove only its own unpublished temporary file, not an existing manifest at the final path. It does not roll back a completed replacement. That cancellation alone does not make the completed compression fail (DL-30). Cancelling while 7-Zip is still writing is different (DL-11).
 
 ### Batch cancellation and duplicate feedback
 
-- Left-click the main window’s close button to exit. Right-click it to request cancellation of the current task without exiting. There is no equivalent keyboard or UI Automation action for the right-click behavior.
+- Left-clicking Close exits immediately when idle. Otherwise the main window stops accepting requests under the same lock used for admission. It requests cancellation only of the batch running on the first close request, waits for any startup, portable mode switch or blocking dialog, then drains accepted batches before closing. Repeated close requests do not cancel later batches. Prompts may still need answers. Right-clicking Close only requests cancellation of the current task without exiting; that action has no keyboard or UI Automation equivalent.
 - The progress window’s Cancel button, title-bar close button and keyboard activation fallback all use `RequestCancel()`. Closing is intercepted while the task runs and allowed only after cleanup. Esc in the password window does not take this batch cancellation path.
+- If the small window’s dispatcher frame exits unexpectedly while its worker is still running, the instance stops accepting requests, requests cancellation and retains the mutex until that worker finishes. It reports batches not started or still being committed. Check the main window for saved, unclaimed requests. The local first batch and drops directly onto the main window are not saved in the inbox.
 - `CancelCurrentTask()` requests that the current child process stop. No further archives in the batch are started. If extraction of the inner tar is cancelled, the cancellation path runs after cleanup. `Auto7zViewModel.Tasks.cs` resets `_cancelFeedbackReported` for each batch. `Auto7zViewModel.Feedback.cs` uses it to suppress repeated feedback only when the batch token is cancelled. It does not guarantee exactly one report for every `Cancelled` result.
 
 ## Themes and configuration
@@ -222,7 +233,13 @@ Configuration locations:
 - Portable mode: a `.config` directory beside the executables enables this mode. The data directory is `.config\Auto7z\` under the program directory.
 - Test tools can set `AUTO7Z_DATA_ROOT` to a valid absolute path to redirect normal-mode data to a controlled root. Relative or invalid values are ignored.
 
-`AppPaths` appends `Auto7z` to the selected root. The portable-mode tip and the warning about an unwritable installation directory mention the default local path; they do not tell you which directory is actually in use.
+`AppPaths` appends `Auto7z` to the selected root. The portable-mode tip refers to the default local path; the unwritable installation directory warning reports the actual data directory.
+
+`HandoffStore` uses `HandoffQueue` under that directory on verified local NTFS, with exclusive access and a user-only access list. Pending paths and mode are **not encrypted**; no passwords or configuration are copied. Protect this folder and any leftover temporary files. Limits include 128 live records, 1024 recent terminal records, 32768 paths per batch, an 8 MiB transport limit and a 16 MiB snapshot. An unavailable or unverified inbox cannot acknowledge incoming work; local work can still run.
+
+Resolve pending requests before switching data directories. Active or unresolved work, a damaged inbox or leftover temporary files can block migration. The mover does not copy or merge inboxes. It can retire a verified source inbox containing only terminal records. Restart after changing roots to accept requests in the new location.
+
+**Receiving during a switch (DL-02, DL-09).** `MainWindowViewModel.TogglePortableAsync` detaches the inbox before migration. If the move returns `false` or throws, `RequestQueue.TryResumeAfterMigration` checks that the in-memory mode agrees with the `.config` directory and that the current scope matches the original listener. Only reopening the original inbox under those conditions restores admissions. If closing the old inbox throws or receiving cannot resume, the main window warns that the queue is unavailable and requests a restart. A successful move leaves the old listener unable to accept requests. Resuming the queue does not guarantee that data was rolled back.
 
 The presence of the `.config` directory, not `IsPortable`, determines portable mode. `ConfigService` writes JSON using a temporary file and replacement, preserving unknown extension keys. If the primary configuration is corrupt, it tries `.bak`. If both are corrupt, it rebuilds defaults without rotating the damaged primary into the old backup.
 
@@ -249,7 +266,11 @@ The 16-character token is derived from a timestamp and a process-local sequence 
 **Keep other files out of extraction directories too.** On an extraction failure or cancellation, `CleanupUnfinished` may attempt to remove the unfinished output directory recursively after path safety checks. This path does not require the matching ownership marker used for ordinary compression failure. Files added to the directory can be lost.
 
 - **Recovery after interruption:** `TaskStateService` assesses top-level archive candidates using `ArchiveVerifier` results where applicable. It keeps outputs classified as `Complete` or `Unknown`. Even an `Incomplete` verdict requires other cleanup conditions to be met. A `files-v1:` file-set receipt may be recorded during writing. It is not a content hash, and legacy cleanup does not require the plan, receipt and current snapshot to agree. This is not an automatic integrity test after every compression. Some files may remain for manual inspection; unrelated files added to the directory may also be deleted (DL-11 through DL-13).
-- **Checksum manifest:** `Services/Hash/HashingService.cs` computes hashes. The algorithm catalog is in `HashAlgorithms.cs`. A split set shares one manifest. Progress resets for each manifest. Unreadable inputs are missing entries. If the length or last-write time changes during reading, the line is kept but flagged separately in `HashBatchResult`. Either makes the manifest incomplete. If collection or hashing fails and leaves no rows, Auto7z tries to remove any stale manifest and reports one of three outcomes: absent, removed or unconfirmed. An empty request to the public API does not trigger that cleanup.
+- **Changed extensions:** Only when recovery of a `Compress` job still finds `Incomplete` does `ProtectRenamedArchive` check other safe top-level files for supported signatures and run a separate `7z t` without a password. One verified single-file archive is enough to preserve the output, not to prove every item succeeded. The extra check allows up to 128 entries and two tests sharing a 12-second budget, not a hard I/O deadline. Unverifiable encryption, suspected missing volumes, temporary files alone or uncertain identity mean keep for review. Ordinary failure, cancellation, ownership and cleanup scope are unchanged.
+- **7-Zip child receipt:** Registration rechecks the current job and process identity, writes and reads back the primary state, and can try up to three times. Cancellation stops retries, not the initial attempt. A missing receipt is not proof that the child exited or permission to terminate it.
+- **Checksum manifest:** `Services/Hash/HashingService.cs` computes hashes. The algorithm catalog is in `HashAlgorithms.cs`. A split set shares one manifest. Progress resets for each manifest. Unreadable inputs are missing entries. If the length or last-write time changes during reading, the line is kept but flagged separately in `HashBatchResult`. Either makes the manifest incomplete. When collection or hashing returns an incomplete result with no rows, Auto7z tries to remove any stale manifest and reports one of three outcomes: absent, removed or unconfirmed. An empty request to the public API does not trigger that cleanup.
+- **Split sets:** `SevenZipService.CollectChecksumFiles` skips temporary and invalid volume names. It checks the observed sequence for gaps, duplicate numbers, excess leading zeros and numbers outside the supported range. It cannot infer a missing last volume. Incomplete collection counts as failure even if the readable entries produce a list.
+- **Manifest errors (DL-14, DL-30):** On a non-cancellation exception during collection, hashing or writing, `ViewModel/Auto7zViewModel.ArchiveOutputs.cs` sets `LastTaskFailed` and calls `ReportChecksumWarning` (`Warning` subject to filtering, plus `stdout` in console mode). The archive and volumes stay in place. `Auto7zViewModel.Compression.cs` reports partial success with a warning; the local CLI returns `1`. Do not assume an older list was removed. This differs from skipped checksums after unconfirmed job closure and from checksum-only cancellation.
 - **Embedded components:** `SevenZipComponents` checks the target for reparse points, creates a new temporary file exclusively, then moves it into place or replaces the target. Usability checks look for a nonempty file and compare its length with the expected length when available. They do not compare bytes or verify signatures.
 
 `GenerateSHA256` is the switch for writing a manifest. `Auto7zViewModel.ArchiveOutputs.cs` calls `HashingService.WriteChecksumManifest` with the selected algorithm; the default is `sha256`. If probing an existing component throws an exception, the usability check may still accept the file. This does not establish its integrity.
@@ -261,11 +282,14 @@ The 16-character token is derived from a timestamp and a process-local sequence 
 - **Delivery.** For every step, `AcceptCompressionOutput()` requires a successful command, the expected file or first volume and `ArchiveVerifier.CheckCompressionOutput()` returning `ArchiveIntegrity.Intact`. A warning (`Partial`), truncated command output, pending cancellation or an abnormal `.7z` start header, including an unfilled placeholder, calls for `7z t` on that output when safe. The check supplies no password. A suspect header alone never authorizes deletion.
 - **Diagnostics.** For `7z t` exit code 2 the verifier checks diagnostic line prefixes, not arbitrary substrings of echoed paths. Directories named `password` or `Password123` no longer mask explicit damage. Genuine password or access errors take precedence; a file in use, timeout, missing component or unrecognized language without a known damage diagnostic still means `Unknown`.
 - **Failure or cancellation.** `Unknown` fails delivery, keeps the output for manual review and cannot authorize cleanup. `Incomplete` can lead to cleanup, not unconditional deletion. `CleanupFailedCompression` now evaluates the set even if an archive exists. It retains `ProductSetVerdict.Complete` and `Unknown`; only `Incomplete` with rechecked task, state, lock, path, generated name and owner marker permits broad directory cleanup. The marker does not prove individual file ownership. A job can end and release its lock despite leftovers; do not rely on another automatic attempt.
-- **Checksum cancellation.** `_compressionStageSucceeded` resets for each compression batch and is set only after all steps pass. Even if the manifest path is entered in error, failure or `Unknown` stays a failure, writes no manifest and cannot claim that the archive was kept intact. After successful compression, cancelling only the checksum keeps all volumes and reports that no new manifest was generated via `Warning` (subject to log filtering and write availability) and, in console mode, on the console (DL-30). Existing language keys are reused.
+- **Before checksums (2027-01-01).** `_compressionStageSucceeded` resets for each compression batch and is set only after all steps pass. Failure or `Unknown` still fails delivery and cannot produce a manifest. After releasing the input list, `Auto7zViewModel.Compression.cs` calls `TryFinishBeforeChecksum()` if checksums are enabled. Before enumerating outputs, `TaskStateService` must close that specific job, write and recheck `done` in the primary state file and confirm removal of the original lock and owner marker. An old backup or `done` alone is insufficient.
+- **Unconfirmed closure or cancellation.** If closure cannot be confirmed, Auto7z skips checksums and writes no new manifest. It reports a `Warning` (subject to log filtering and availability) and, in console mode, a console message. That alone neither deletes the archive nor marks compression as failed; partial results remain partial. A crash before closure or an exit with the job still active after failed commits can still trigger the existing recovery and cleanup rules. Cancelling only an unfinished checksum reports that no new manifest was generated and keeps all volumes (DL-30).
 
 ## Testing and verification limits
 
-**Auto7z 2.6.0 — Official release.** The isolated checks below covered only part of the product. The following record does not establish that full regression, desktop acceptance or release checks passed.
+**Auto7z 2.6.1 — current source version.** Independent isolated checks covered handoff and closing with a real WPF dispatcher, hidden windows and substitute workers. Separate checks used real 7-Zip on synthetic inputs for job closure, checksum cancellation and selected recovery cases. Neither these checks nor the earlier results below establish full regression, desktop or Explorer acceptance, or release approval.
+
+The integrated sources built in Debug and Release. Additional isolated probes covered scoped pipes, durable requests and selected changed-extension cases. They do not establish live multi-session, UAC, legacy-client interoperability or physical power-loss behavior.
 
 **The original test entry points remain blocked for safety (VB-02). Do not run them on an everyday host.** The `run_regress.py` and `run_system_test.py` suites under `testtools/` have not been run in full. They may terminate other processes by image name or trigger registration, UAC and other system actions. A dedicated copy, private TEMP and isolated `AUTO7Z_DATA_ROOT` alone are insufficient. Control system side effects and verify the PID, actual image path and creation time before terminating a process. See the [test lifecycle requirements](../testtools/md/TEST_LIFECYCLE.md).
 
@@ -276,6 +300,8 @@ The main window’s DragOver handling can still access the disk synchronously an
 **Additional isolated evidence, 2026-12-30.** The dedicated temporary-file regression passed 68 checks in each of Debug and Release (136 total, separate from the earlier 136 above). Nonportable Release recovery was checked by file state, not exit code alone. Five watchdog comparison groups covered startup, interruption of a monitored task, entry points, suppression and normal exit. An isolated interruption did trigger recovery; it does not establish why an earlier incident left no log. These results do not establish full desktop, portable crash or forced-termination coverage. See the [test guide](../testtools/md/README.md) for limits.
 
 **Isolated checks, 2026-12-31.** Standard Debug and Release builds of all three entry points completed without warnings or errors. Separate builds with XML documentation enabled still reported missing documentation (`CS1591`, `CS1573`). Library checks with synthetic directory names exposed a limit in legacy name recognition (see the WH-05 clarification below). These checks did not exercise the live UI or crash cleanup.
+
+**Isolated checks, 2027-01-01.** File and pipe captures checked raw bytes and exit codes; private consoles covered CP936 and CP65001, including mixed redirection. Tests using the application assemblies without visible windows verified queued mode changes, explicit switches, restart and review, split-volume contents and small-window processing. These checks did not validate the fixes in live windows, real drag and drop or Explorer.
 
 ## Historical decisions
 
@@ -367,9 +393,15 @@ DL records design trade-offs. KI tracks known issues and VB tracks verification 
 
 - **DL-43 One standard entry point per operation across the project (decision adopted, 2026-12-31).** All project code, including the application, native extension, build tools and tests, must use the standard interface for each operation. Remove caller-specific allowlist interfaces. No service, module or test may skip shared checks, alter the result or perform the operation directly through a special flag, private helper or fallback. If an operation needs more context, extend the shared interface and validate that context there. Adapters may translate inputs, not waive the rules. Limits on valid inputs, default-deny rules and safeguards against unsafe deletion still apply. **Why:** with `Warning` selected, the relay and watchdog produced `WD.RELAY`, `WD.START` and `WD.EXIT` as `INFO` in the normal log. Separate filtering made the setting unreliable and obscured the cause. This decision supersedes that exception. Only `Info` admits routine messages; at `Warning` or `Error`, only qualifying issues may be logged. This is a project-wide rule, not a claim that every path has been tested.
 
+**Handoff correction (DL-02, 2027-01-01, implemented).** The earlier memory-only limitation describes ticket lookup, not current admission. `SingleInstanceService`, `HandoffStore` and `RequestQueue` require a scoped handshake and verified storage for external requests. Active and recent terminal tickets prevent duplicate admission of the same ID, not a fresh submission of the same paths. Older unscoped senders are not compatible. Scope matching routes requests; it is not peer authentication or encryption.
+
+**Console output correction (DL-16, 2027-01-01, implemented).** Help, task output and argument errors used to mix encodings when redirected. `ConsoleAttach.BindOutputStreams` now selects the encoding per stream before diagnostics; `WriteConsoleText` uses the same writer. Redirected streams use UTF-8 without a BOM, not the interactive console code page. Isolated captures verified both streams, including a nonempty error stream.
+
+**Queued mode correction (DL-02, DL-17, 2027-01-01, implemented; live windows pending).** `App.TakeOverOrExit` no longer inserts `-a` for ordinary GUI paths without a mode. `ArchiveBatchPlan` preserves the selected volume until dispatch; `StartTaskForFiles` uses the main window selection at that point. Isolated queue and archive checks distinguished an unspecified mode from explicit `-a`, including after restart. The shared mode parser and the CLI and small-window defaults are unchanged.
+
 ## zh-CN
 
-**Auto7z 2.6.0 正式版**（`AssemblyVersion` / `AssemblyFileVersion`：`2.6.0.0`）
+**Auto7z 2.6.1 当前源码版本**（`AssemblyVersion` / `AssemblyFileVersion`：`2.6.1.0`）
 
 这是 Auto7z 的 WPF 程序、命令行入口和看门狗入口所在目录。它与仓库根目录的用户说明配套；本文件只记录当前源码、构建和行为契约，不把未完成的回归或桌面验收写成发布结论。
 
@@ -398,7 +430,7 @@ DL records design trade-offs. KI tracks known issues and VB tracks verification 
 
 `Any CPU` 是解决方案平台名，Debug 和 Release 的实际 `PlatformTarget` 均为 `x64`。
 
-`Auto7z_WPF.csproj` 通过 `Compile` 显式列出 107 个 C# 文件。新增源文件时在这个主工程登记，不要在两个 wrapper 中分别添加。
+`Auto7z_WPF.csproj` 通过 `Compile` 显式列出 108 个 C# 文件。新增源文件时在这个主工程登记，不要在两个 wrapper 中分别添加。
 
 两个 wrapper 工程导入 `Auto7z_WPF.csproj`，配合主工程为各入口设置输出类型、程序集名、编译常量、图标和中间目录。两者都在导入**之后**设置图标；看门狗工程还将 `App.xaml` 从 `ApplicationDefinition` 改作 `Page`，避免 WPF 再生成一个 `Main`。输出目录是 `Auto7z_WPF\bin\<Configuration>\`。看门狗不是第二份业务实现；`Services\WatchdogRunner.cs` 仅在 `WATCHDOG_ENTRY` 下提供它的入口。
 
@@ -442,6 +474,7 @@ Auto7z_WPF/
     │   ├── FileSystemHelper.ProductNaming.cs  本地化标签与产物目录名识别
     │   ├── PasswordPromptService.cs  密码交互结果与日志边界
     │   ├── RequestQueue.cs           按请求保存路径与模式
+    │   ├── HandoffStore.cs           保存其他实例转交请求的本地收件箱
     │   ├── SevenZipComponents.cs     内置组件落地与可用性检查
     │   ├── ShellCommandService.cs    命令行解析和模式映射
     │   ├── ShellMenuTaskRunner.cs    右键/拖拽无主窗口任务
@@ -481,7 +514,7 @@ Auto7z_WPF/
     ├── Resources/Languages/           en-US、zh-CN、zh-TW 词典
     ├── Resources/WindowDirectory/     WPF 窗口资源字典
     ├── Resources/Modules/             内置 7z.dll、7z.exe
-    └── Properties/AssemblyInfo.cs     版本 2.6.0.0
+    └── Properties/AssemblyInfo.cs     版本 2.6.1.0
 ```
 
 `Auto7zViewModel` 是一个 partial 类型。任务、压缩、解压、结果展示、反馈、进度、配置等逻辑分布在 `ViewModel/Auto7zViewModel.*.cs`。窗口及其后台代码位于 `Views/`。
@@ -495,12 +528,17 @@ Auto7z_WPF/
 ## 入口与运行方式
 
 - 无参数启动 `Auto7zGUI.exe` 打开主窗口；`Auto7z.exe [选项] [文件或目录...]` 是控制台入口，本地执行时进度和提问走控制台。
+- **控制台输出：** 程序分别判断 `stdout` 和 `stderr` 的去向。重定向到文件或管道的流使用不带 BOM 的 UTF-8 并自动刷新，涵盖帮助、进度、提问、未知或冲突选项提示及其他诊断。仍连接控制台的流沿用其输出代码页，可显示的字符受代码页和字体限制。重定向本身不改变退出码。
 - 在主窗口中，先选择模式、按需填写密码，再把文件或目录拖入任务区域；松手即提交请求。拖到输出路径框则不同：可用目录会设为输出路径，文件则取其所在目录。
 - 右键菜单扩展用命名共享内存传递选中路径，避免命令行长度限制。直接拖到 `Auto7zGUI.exe` 不需要扩展。右键/拖拽任务在本地以 `ShellMenu` 方式运行时使用 `ProcessWindow` 和小对话框，不打开主窗口。
 - 两个程序不能互换使用。GUI 带路径启动通常按拖放处理，右键共享内存参数后带模式开关也不会因此改走控制台。常规调用中，两入口先拒绝未知开关或冲突的模式开关；显式帮助（`-h`）优先于运行或转交任务，即使同时给了路径。
-- 两个入口共用单实例机制。能向已有主窗交接时，通过命名管道发送路径和模式。收到 ACK 只表示已入队，不能据此判断任务成功；并非所有入口都能接收请求。 新版双方支持用请求 ID 查回执，监听端只在内存中保留最近 1024 个已接收 ID，不是跨重启的去重记录。未发送或明确拒绝后，只有重新取得互斥权才可本地接管任务。若写入后结果仍不明，退出 `1`，不重放，先核对输出；旧发送端仍可能重放。CLI 或小窗持锁不等于有监听端。
-- 主窗队列按请求保存路径和模式。一次多选是一批，相邻请求即使模式相同也不合包。任务忙、切换便携模式或有阻塞对话框时，不启动下一批。
-- 主窗本地拖入的请求不带显式模式，出队启动时才取当前界面模式；提交不表示所有设置都会冻结。需要压缩多项时，程序可能询问是否合并成一个归档。
+- **单实例交接（2027-01-01 对 DL-02 的更新）。** `SingleInstanceService` 在发送路径前核对 Windows SID、会话、管理员角色、实际数据目录和程序目录。目录只规范化路径字符串，不解析物理身份。只有非便携默认数据目录沿用旧互斥体和管道名，其他名称按作用域派生。所有交接都须匹配作用域并收到 `AUTO7Z_ACK_READY`。拒绝旧 V1 和无作用域的旧 V2 客户端，不回退到 V1。请一并更新三个可执行文件。
+- 成功 ACK **只表示外来请求已落盘并复核**，不代表任务已执行。发送端可只查票，不重发路径。监听端只在内存中保留最近 1024 个已接收 ID，查不到不证明未提交。仅未发送或明确拒绝的请求可在重获互斥权后本地接管。写入后结果仍不明则退出 `1`，不自动重放。重新提交前请先核对队列和输出。
+- 主窗和 `ShellMenu` 都按入队顺序逐批串行处理新请求。一次多选是一批，相邻请求即使模式相同也不合包。主窗在任务忙、切换便携模式或有阻塞对话框时不启动下一批。右键菜单、拖到程序图标或 GUI 带路径启动进入 `ShellMenu` 时，先将首批入队再启动监听。处理期间可以接收后续请求，包括命令行转交；各批进度和取消状态互相独立。判空和停止接收共用一把锁。
+- 在交互式 Windows 会话中，命令行首实例执行自身有效任务时可代收后续请求，不执行这些请求，不借用脚本输入处理它们，也不等待其结果。退出码仍只反映自身任务。非交互式命令行不提供代收。
+- **待处理队列：** 在原作用域不带参数打开主窗口，核对路径后选择**继续**（按当前设置执行，优先于核对期间的新请求）、**丢弃**（仅此请求，不删输入）或**保留**（默认；Esc 或关闭也保留本批及其后未询问的批次）。仅主窗口核对旧 `Pending` 记录。派发前先落盘记录领取；结果不明的 `Claimed` 不自动重放，即使在实际执行前中断也一样。请核对原会话和输出。自动分派至多一次，不保证实际执行或断电不丢失。
+- 持有互斥权不等于接收端已就绪。客户端连接、握手、传输、ACK 和查票共用 25 秒等待预算，服务端每次连接另计 25 秒。这不是回调、同步系统 I/O、`WaitForPipeDrain` 或进程退出的硬时限。若无法确认管道排空，监听端可能停收并保留互斥权。
+- 直接拖入主窗，或普通启动 `Auto7zGUI.exe` 传入路径但不带模式开关，队列都会保留“未指定模式”。主窗采用**该批出队启动时**界面上选中的模式，而不是接收时的模式。待办先保留、以后再继续也适用。提交不表示所有设置都会冻结。需要压缩多项时，程序可能询问是否合并成一个归档。
 - `App.xaml.cs` 先通过 `StartupRoute` 判断启动方式，再确定数据根；仅恢复实例随后提前返回。`Auto7z.exe` 和 `Auto7zGUI.exe` 都在处理 Debug 注入、命令行或单实例请求前调用 `WatchdogLauncher.Start()`，不再等 `job.lock`。任务登记时 `TaskStateService` 只调用 `RetryIfNeeded()`：首次 `TryLaunch()` 返回 `false`（包括中继非零退出）时最多补试一次；主动抑制、缺少程序或等待中继超时均不补试。
 - `Auto7zWatchdog.exe` 本身执行监视，不为自己再起看门狗，也不直接删除产物。受监视进程退出后，只有匹配的锁才触发 `-recover`（DL-10）。恢复实例在启动点之前返回，`WatchdogRunner` 还为它设置 `AUTO7Z_NO_WATCHDOG=1`。未命中锁时退出，不请求恢复。若确认 `job.lock` 不存在，状态为 `active` 或 `cleaning` 时可能记录 `WD.NO_LOCK`，其他情况可能记录 `WD.EXIT`。不能仅凭缺少日志断定看门狗未启动。
 - `Auto7zWatchdog.exe` 独立运行，不再是受监视主进程的子进程。两个主入口均用系统 `cmd.exe` 作一次性中继（`/d /e:on /v:on /c start "" /b`）。中继创建看门狗后随即退出，Windows 记录的看门狗父 PID（PPID）仍指向已退出的中继。主进程正常退出且无匹配锁时，看门狗自行退出。若主进程被强制结束且有匹配锁，看门狗请求原入口执行一次 `-recover`，随后退出；无匹配锁则不请求恢复。
@@ -509,7 +547,9 @@ Auto7z_WPF/
 
 `OperationMode` 是主窗口可选、可持久化的操作模式。`ShellCommandService.ParseOperationMode` 将 `-a`、`-z`、`-uz` 映射为 `Auto`、`Zip`、`UnZip`，也接受枚举名、大小写变体和简繁中文名称，未识别的模式值回到 `Auto`。
 
-这种回退不放行未知命令行开关。已知开关优先；未命中的疑似开关若是实际存在的文件或目录，则按路径处理。
+图形入口未指定模式不等于显式 `-a`。主窗选中压缩模式时会打包传来的 ZIP；选中解压模式时，不会因为传来普通目录而改做压缩。显式开关固定该批的模式，不改变主窗选择。命令行任务默认 `-a`，转交时也一样；小进度窗无开关时默认 `Auto`。资源管理器菜单明确指定 `-z` 或 `-uz`。已经按 `-a` 保存的待办仍用自动模式。
+
+未识别的模式值回到自动模式，不代表放行未知命令行开关。已知开关优先；未命中的疑似开关若是实际存在的文件或目录，则按路径处理。
 
 自动模式优先探测文件头；归档逐个解压，普通文件和目录交给压缩，混合批次可拆成两类任务。可选归档格式只有 `7z`、`zip`、`tar`；能识别或解压 rar、gz、bz2、xz、zst 等不代表能独立选择这些输出格式。tar 可再用 Zstd 压成 `.tar.zst`。
 
@@ -520,8 +560,8 @@ Auto7z_WPF/
 ### 缺失输入、缺卷和批次
 
 - 预检拒绝不存在或不可访问的路径并计入 `LastRejectedInputCount`。仍有可用项时继续处理；在本地运行的命令行任务不会因此报告全部成功。
-- `Auto` 和 `UnZip` 下，即使逻辑名本身未落地，也可能解析到已有的 `.001` 首卷；显式 `Zip` 不这样替换。
-- `ArchiveBatchPlan` 在执行时再找一次首卷 `.001`，可接纳预检后补齐的卷，但不等待下载。找到首卷时按首卷路径归并去重；显式压缩（`Zip`）保留选中的卷。
+- 模式尚未指定时，交接预检仍核对输入，但保留选中的路径（如 `split.zip.002`）或可解析到已有首卷的逻辑名，不提前替换为 `.001`。
+- `Auto` 和 `UnZip` 下，即使逻辑名本身未落地，也可能解析到已有的 `.001` 首卷。`ArchiveBatchPlan` 在执行时再找一次 `.001`，可接纳预检后补齐的卷，但不等待下载。找到首卷时按首卷路径归并去重。无论从主窗选择压缩还是指定 `-z`，`Zip` 都保留选中的卷。
 - 自动模式遇到缺首卷的续卷，只有主名可识别为受支持的归档（包括 rar、单流或压缩 tar 等）才把预期首卷去重记入 `Missing`。`photo.002`、`report.2024` 不会仅因数字后缀报缺卷；`.001` 自身或已有首卷的情况另按分卷规则处理。
 - 缺失的归档或首卷会触发警告并标记失败，不影响其余有效项继续处理；若只剩缺失项，任务失败。
 
@@ -552,7 +592,7 @@ Auto7z_WPF/
 
 `ErrorLevel` 是配置项，界面没有对应控件。所有产品入口（含中继、看门狗和恢复）都通过 `LogService.WriteLog(message, level)` 写日志，采用相同的过滤规则和单行格式。各进程从当前数据目录读取等级，不实时跟踪配置改动。设为 `Info` 时，常规信息写入 `Logs\Auto7z_yyyy-MM-dd.log`，警告和错误写入 `Logs\Auto7z_Issue_yyyy-MM-dd.log`。默认 `Warning` 只记录警告和错误，`Error` 只记录错误；这两档均不向任一文件追加常规信息。文件按需创建。
 
-**日志中的路径（2026-12-31）。** 为便于排查无效输入，日志保留路径和后续文字。换行符转义为可见文本（如 `\r\n`），避免一条消息伪造下一行。**分享日志前请检查**：其中可能包含文件名、用户名和网络共享路径。任务错误短提示不变。命令诊断不照抄密码、命令行、7-Zip 原始输出或进程异常正文。程序检查到自身的 `7z.exe` 缺失时，日志可显示所检查的组件路径。
+**日志中的路径（2026-12-31）。** 为便于排查无效输入，统一日志入口保留 Windows 盘符/UNC 路径、中文和空格，以及路径后的原业务文字。`SingleLine` 只将 CR、LF、VT、FF、C0 分隔符 U+001C/U+001D/U+001E 及 U+0085/U+2028/U+2029 转义为可见文本（如 `\r\n`），避免一条消息伪造下一行；日志中的真实路径不会被替换成 `[path]` 摘要。**分享日志前请检查**：其中可能包含文件名、用户名和网络共享路径。任务错误框和控制台结果保留短提示，普通日志保留原业务消息。命令诊断使用固定摘要，不照抄密码、命令行、7-Zip 原始输出或进程异常正文。程序检查到自身的 `7z.exe` 缺失时，日志可显示所检查的组件路径。应用、中继、看门狗和恢复均调用 `LogService.WriteLog(message, level)`，不再保留调用方专用的看门狗或审计写入器。
 
 恢复时若判定产物残缺，程序用本次新生成的 `recoveryId` 关联清理依据（`decision`）和观察到的处置结果（`outcome`）。两条警告均包含产物目录，`Error` 档会滤掉它们。事后未检出目录不证明是本次删除。
 
@@ -568,12 +608,15 @@ Auto7z_WPF/
 | `1` | 失败、取消、跳过输入/条目、注册/注销失败，或交接失败/结果不明且未接管 |
 | `2` | 没有运行任务：未知/冲突开关、参数缺失，或没有可用输入 |
 
-若归档已完成，只取消后续可选的校验值计算，会保留归档及全部卷并说明未生成新清单。提交前取消时，`ChecksumWriter` 只尝试移除自己尚未发布的临时文件，不删除最终路径上的既有清单；已完成的替换不回滚。不单凭这一步取消判压缩失败（DL-30）。这不同于在 7-Zip 仍写盘时取消（DL-11）。
+**小窗退出码（DL-02、DL-03、DL-18）。** `App.xaml.cs` 的 `RunFromShellMenu` 汇总接收进程内的所有批次，不是发送方的入队回执，也不是 DLL 的 `InvokeCommand` 返回值。任一任务失败或取消、批次异常、等待中断、关闭队列时仍有批次未处理，或请求领取、结案无法确认，均返回 `1`。只要存在有效输入，其他输入被跳过（包括整批跳过）也返回 `1`。排除这些情况后，全部成功返回 `0`，所有批次均无可用输入返回 `2`。后续成功不会抹去先前失败。
+
+确认压缩完成且本项输出的任务正常收尾后，才开始可选的校验值计算。只取消这一步，会保留归档及全部卷。提交前取消时，`ChecksumWriter` 只尝试移除自己尚未发布的临时文件，不删除最终路径上的既有清单；已完成的替换不回滚。不单凭这一步取消判压缩失败（DL-30）。这不同于在 7-Zip 仍写盘时取消（DL-11）。
 
 ### 整批取消与幂等性
 
-- 主窗口关闭按钮：左键关窗退出，右键只请求取消当前任务，不退出程序。后者目前没有等价的键盘或 UI 自动化入口。
+- 左键单击主窗关闭按钮，空闲时立即退出。否则先在与入队相同的锁内停止接收新请求，只对首次关窗时正在运行的批次请求取消。等待批次启动、便携模式切换或阻塞对话框结束后，处理完已接收的后续批次再关窗。重复关窗不会取消后续批次，仍可能需要回答提示。右键只请求取消当前任务，不退出程序；目前没有等价的键盘或 UI 自动化入口。
 - 进度窗的取消按钮、标题栏关闭按钮及其键盘激活回退都走 `RequestCancel()`；运行时拦截关窗，任务收尾后才放行。密码窗 Esc 不走这条整批取消路径。
+- 若小窗的消息循环意外提前退出而工作线程仍在运行，实例会停止接收新请求、请求取消当前批次，并保留单实例互斥权直到该线程结束。程序会报告尚未启动或正在提交的批次。已保存但未领取的请求请到主窗口核对。本地首批和直接拖进主窗口的批次不写入收件箱。
 - 整批取消经 `CancelCurrentTask()` 请求停止当前子进程，不再启动后续归档。内层 tar 解压收到取消时也在清理后进入取消分支。`Auto7zViewModel.Tasks.cs` 每批复位 `_cancelFeedbackReported`。`Auto7zViewModel.Feedback.cs` 仅在批令牌已取消时用它抑制同批重复反馈，并不保证所有 `Cancelled` 结果都只报告一次。
 
 ## 主题与配置
@@ -593,7 +636,13 @@ Auto7z_WPF/
 - 便携模式：程序所在目录内存在 `.config` 目录时启用，数据目录为程序目录下 `.config\Auto7z\`
 - 测试工具可将 `AUTO7Z_DATA_ROOT` 设为绝对路径，把普通模式数据重定向到受控根目录；相对或非法值忽略。
 
-`AppPaths` 在所选根目录下再加一层 `Auto7z`。便携模式提示和安装目录不可写警告中提到的是默认本地路径，不能用来判断实际正在使用的目录。
+`AppPaths` 在所选根目录下再加一层 `Auto7z`。便携模式提示提到的是默认本地路径；安装目录不可写警告列出实际使用的数据目录。
+
+`HandoffStore` 使用该目录下的 `HandoffQueue`，要求可核验的本地 NTFS、独占访问和仅当前用户可访问的权限表。待处理的路径和模式**不加密**，不复制密码或配置。请保护好此目录及残留临时文件。上限包括 128 条活动记录、1024 条近期终态记录、每批 32768 个路径、传输 8 MiB 和快照 16 MiB。收件箱不可用或无法核实时，不会确认接收外来任务；本地任务仍可运行。
+
+切换数据目录前请先处理待办。活动或未决任务、收件箱损坏或残留临时文件都可能阻止迁移。搬迁器不复制或合并收件箱，可清退已核验且只含终态记录的源收件箱。更换数据根后须重启，才能在新位置接收请求。
+
+**切换期间的收件（DL-02、DL-09）。** `MainWindowViewModel.TogglePortableAsync` 在迁移前分离收件箱。若迁移返回 `false` 或抛出异常，`RequestQueue.TryResumeAfterMigration` 会核对内存中的模式与磁盘上的 `.config` 目录是否一致、当前作用域是否仍匹配原监听端。两项均通过且原收件箱重新打开成功才恢复接收。关闭原收件箱抛出异常或无法恢复收件时，主窗会提示队列不可用并要求重启。迁移成功后旧监听端保持停收。恢复收件不等于数据已回滚。
 
 `IsPortable` 不决定便携状态，以 `.config` 目录是否存在为准。`ConfigService` 通过临时文件和替换保存 JSON，保留未知扩展键；主文件损坏时尝试 `.bak`，两者都坏时重建默认配置，不用坏主文件轮替旧备份。`DataDirectoryMover` 在需要清理源目录的搬迁中遇到源链接或无法安全判断时中止；冲突旧件进入回滚区，清源前先落盘待核记录。切换失败仅按清单补回本次删除项，不整树反向复制。无法确认时保留目标、旧件与记录，并阻止相关迁移。先备份两侧及同级的 `.Auto7z.auto7z-pending`、`.Auto7z.auto7z-rollback`（如有）；计划不等于已完成清单，不保证断电回滚或自动修复。
 
@@ -620,7 +669,11 @@ Auto7z_WPF/
 **解压目录也不要混放其他文件。** 解压失败或取消时，`CleanupUnfinished` 可能在路径安全检查后尝试递归删除未完成的输出目录；这条路径不以普通压缩失败时的所有权标记匹配为前提，混入的文件也可能丢失。
 
 - **中断恢复**：`TaskStateService` 根据顶层归档候选和适用的 `ArchiveVerifier` 检查结果判定产物。完整或无法判定时保留；判为残缺也要满足清理条件。写入期间可能记录 `files-v1:` 文件集凭据，它不是内容哈希；旧式清理不要求计划、凭据和当前快照一致。这不是每次压缩后的自动完整性测试。可能留下需人工核查的文件，也可能误删混入内容（DL-11 至 DL-13）。
-- **校验清单**：`Services/Hash/HashingService.cs` 负责哈希计算，算法目录在 `HashAlgorithms.cs`。分卷套件共用一份清单，每份清单重置进度；读不到的输入记为缺项。读取前后若长度或最后写入时间变化，保留该行，在 `HashBatchResult` 中另记。两种情况都算清单不完整。收集或计算失败导致零行时，程序尝试清理旧清单，区分原本不存在、已删除和无法确认。公开接口收到空请求时不触发这项清理。
+- **扩展名变化**：仅在恢复 `Compress` 任务且原判据最终仍为 `Incomplete` 时，`ProtectRenamedArchive` 才按内容签名补查其他安全的顶层文件，并单独执行不带口令的 `7z t`。确认一个完整单包即可保留输出，不证明全部交付成功。补查最多 128 个条目、两次测试，共用 12 秒预算，不是 I/O 硬时限。加密无法验证、疑似缺卷、只剩临时文件或身份不明时保留供核查。普通失败、取消、归属和清理范围均不变。
+- **7-Zip 子进程回执**：登记时复核当前任务和进程身份，写入并回读状态主文件，最多尝试三次。取消只阻止补写，不跳过首次尝试。缺少回执不能证明子进程已经退出，也不授权终止进程。
+- **校验清单**：`Services/Hash/HashingService.cs` 负责哈希计算，算法目录在 `HashAlgorithms.cs`。分卷套件共用一份清单，每份清单重置进度；读不到的输入记为缺项。读取前后若长度或最后写入时间变化，保留该行，在 `HashBatchResult` 中另记。两种情况都算清单不完整。收集或计算返回不完整结果且清单为零行时，程序尝试清理旧清单，区分原本不存在、已删除和无法确认。公开接口收到空请求时不触发这项清理。
+- **分卷收集**：`SevenZipService.CollectChecksumFiles` 跳过临时卷和卷号无效的文件，核对已枚举的卷号是否有缺口、重复、多余前导零或超出范围，无法推断末卷是否缺失。即使可读项写出了清单，收集不完整也计入失败。
+- **清单异常（DL-14、DL-30）**：收集、计算或写入时发生非取消异常，`ViewModel/Auto7zViewModel.ArchiveOutputs.cs` 会设置 `LastTaskFailed` 并调用 `ReportChecksumWarning`（`Warning` 受日志过滤约束，控制台模式另写 `stdout`）。保留归档和各卷，`Auto7zViewModel.Compression.cs` 按部分成功显示警告，本地命令行返回 `1`。不能假定旧清单已删除。这与收尾未确认而跳过校验、仅取消校验是不同情形。
 - **内置组件**：`SevenZipComponents` 落地前检查目标重解析点，独占新建临时文件后移动或替换。可用性检查依据文件非空和可取得的预期长度，不是逐字节比对或签名验证。
 
 `GenerateSHA256` 是生成清单的开关。`Auto7zViewModel.ArchiveOutputs.cs` 调用 `HashingService.WriteChecksumManifest`，使用所选算法，默认为 `sha256`。探测已有内置组件时若出现异常，可用性检查仍可能放行，不代表已确认文件完好。
@@ -632,11 +685,14 @@ Auto7z_WPF/
 - **交付。** 每一步 `AcceptCompressionOutput()` 都要求命令成功、指定文件或首卷存在，且 `ArchiveVerifier.CheckCompressionOutput()` 返回 `ArchiveIntegrity.Intact`。警告（`Partial`）、命令输出截断、已请求取消或 `.7z` 起始头异常（包括未回填的占位头）时，在安全条件允许下对本步产物执行 `7z t`，不传口令。头部可疑本身不是删除依据。
 - **诊断。** `7z t` 返回 2 时，只按诊断行前缀分类，不在回显路径中搜索任意子串。普通目录名 `password`、`Password123` 不再掩盖明确的损坏诊断。真正的密码或访问错误优先；文件被占用、超时、组件缺失或语种不明且无已知损坏诊断时仍为 `Unknown`。
 - **失败或取消。** `Unknown` 不通过交付，保留产物供人工检查，不授权清理。`Incomplete` 只允许进入清理判定，不等于必删。`CleanupFailedCompression` 不再因为有归档就跳过整组判定。`ProductSetVerdict.Complete` 和 `Unknown` 均保留；只有 `Incomplete` 且复核任务、状态、锁、路径、生成目录名和所有权标记后，才可能整目录清理。标记不能证明逐文件归属。即使仍有残留，任务也可能结束并解锁，不保证下次自动重试。
-- **取消摘要。** 每批压缩先复位 `_compressionStageSucceeded`，所有步骤通过才置为成功。失败或 `Unknown` 即使误入清单路径也仍算失败，不写清单，不宣称「压缩产物已完整保留」。压缩成功后仅取消摘要，仍保留全部卷，按 `Warning` 报告未生成新清单（能否落盘取决于日志过滤与写入条件）；控制台模式下也会输出这条说明（DL-30）。复用现有语言键。
+- **校验前收尾（2027-01-01）。** 每批压缩先复位 `_compressionStageSucceeded`，所有步骤通过才置为成功。失败或 `Unknown` 仍不通过交付，不写清单。启用校验时，`Auto7zViewModel.Compression.cs` 在释放输入清单后调用 `TryFinishBeforeChecksum()`。枚举产物前，`TaskStateService` 必须按本次登记正常收尾，在状态主文件写入并复核本轮 `done`，确认原锁和所有权标记已移除。旧备份或单独一个 `done` 不足以放行。
+- **收尾未确认或取消校验。** 若无法确认收尾，跳过校验，不生成新清单，按 `Warning` 报告（能否落盘取决于日志过滤与写入条件），控制台模式下也会输出说明。不会仅因此删除归档或判压缩失败，原有部分成功状态不变。收尾前崩溃，或提交持续失败、退出时任务仍处于活动状态，仍可能触发原恢复和清理规则。只取消尚未完成的摘要计算，会保留全部卷并说明未生成新清单（DL-30）。
 
 ## 测试与验证边界
 
-**Auto7z 2.6.0 正式版。** 既往隔离检查仅覆盖部分场景。以下说明不代表全量回归、桌面验收或发布通过。
+**Auto7z 2.6.1 当前源码版本。** 独立隔离检查使用真实 WPF 调度器、不显示的窗口和模拟工作任务验证交接与关窗；另用真实 7-Zip 和合成输入验证任务收尾、取消校验及部分恢复场景。这些检查及下述早期成绩均不代表全量回归、桌面或资源管理器验收，也不代表发布通过。
+
+集成源码已通过 Debug 和 Release 构建。补充隔离探针覆盖带作用域的管道、持久收件及部分扩展名变化场景，不能证明真实多会话、UAC、旧客户端互操作或实际断电下的行为。
 
 **原始测试入口仍受限（BLOCKED_SAFE）。** `testtools/` 下的 `run_regress.py` 和 `run_system_test.py` 未做全量运行。不要在日常主机直接运行：套件可能按映像名结束其它进程，或触发注册、UAC 等操作。仅有独立副本、独占 TEMP 和隔离的 `AUTO7Z_DATA_ROOT` 仍不够；还须控制系统副作用，并在结束进程前核对 PID、实际映像路径和创建时间。详见[测试生命周期](../testtools/md/TEST_LIFECYCLE.md)。
 
@@ -647,6 +703,8 @@ Auto7z_WPF/
 **补充隔离证据（2026-12-30）。** 暂存文件独立回归在 Debug 和 Release 各通过 68 项（合计 136，与上文历史 136 项分账）。非便携 Release 恢复按文件状态核对，不只看退出码。五组看门狗对照覆盖启动、受监视任务中断、入口、抑制和正常退出。隔离中断确实触发恢复，不能据此推断早先一次现场没有日志的原因。这不代表完整桌面、便携崩溃或强杀联动已验收。边界见[测试说明](../testtools/md/README.md)。
 
 **隔离检查（2026-12-31）。** 三个入口的常规 Debug、Release 构建均为零警告、零错误。另行启用 XML 文档输出构建时，仍有文档缺项警告（`CS1591`、`CS1573`）。库级检查用合成目录名复现了旧名识别的局限（见下文 WH-05 补充说明）。这些检查未实测真实界面或崩溃清理。
+
+**隔离检查（2027-01-01）。** 文件与管道捕获核对了原始字节和退出码，独占控制台覆盖 CP936 和 CP65001，含混合重定向。未显示窗口的应用程序集测试核对了排队期间切换模式、显式开关、重启后核对待办、分卷内容及小窗处理逻辑。这些修复仍待在真实窗口、拖放和资源管理器中验收。
 
 ## 历史决策
 
@@ -737,3 +795,9 @@ DL 记录设计取舍；KI 记录已知问题，VB 记录验证边界。后两�
 **旧目录名（WH-05、DL-32，2026-12-31，合成输入已复现旧名识别局限，尚未解决）。** 新生成的 16 位尾记不含 `_`。旧尾记允许含 `_`，但 `FileSystemHelper.TryGetGeneratedFolderTag` 先找最后一个匹配标签，再核对尾记长度，可能拒识 `s_compressed_A_extracted_1234` 这样的目录名。拒识时 `TaskStateService.DeleteOutputDirectoryCore` 保留目录。真实旧数据中的发生频率不明；通过名称检查时，DL-11 至 DL-13 的风险并未降低。
 
 - **DL-43 全项目同一操作使用统一标准入口（2026-12-31，已决定）。** 项目全部代码，包括应用、原生扩展、构建工具和测试，都必须通过各自操作的标准接口。删除针对特定调用者的白名单接口。不得为某个服务、模块或测试设置专用开关、私有方法或备用通道，跳过共同检查、改变结果或直接执行该操作。需要更多上下文时，扩展统一接口并在其中验证；适配器可转换输入，不能豁免规则。合法输入范围、默认拒绝规则和防误删等安全限制仍然有效。**依据：** 设置为 `Warning` 时，中继和看门狗仍在常规日志中留下 `WD.RELAY`、`WD.START` 和 `WD.EXIT` 三条 `INFO`。另行过滤使设置失效，也让故障难以定位。本决策取代这一例外。只有 `Info` 档允许常规信息；`Warning`、`Error` 档只允许符合门槛的问题记录。这是全项目规则，不代表所有路径均已通过测试。
+
+**交接更正（DL-02，2027-01-01，已实现）。** 旧记录中的内存限制适用于查票，不代表当前收件只存内存。`SingleInstanceService`、`HandoffStore` 和 `RequestQueue` 对外来请求要求作用域握手及落盘复核。活动记录和近期终态票可避免同一 ID 重复入队，不能阻止用户以新请求再次提交相同路径。不兼容无作用域的旧发送端。作用域匹配用于分流，不是对端身份认证或加密。
+
+**控制台输出更正（DL-16，2027-01-01，已实现）。** 以往帮助、任务输出和参数错误在重定向时可能混用编码。现在 `ConsoleAttach.BindOutputStreams` 在诊断前逐流选择编码，`WriteConsoleText` 也使用同一写入器。重定向流采用不带 BOM 的 UTF-8，不跟随交互控制台代码页。隔离捕获已核对两路输出，包括非空错误流。
+
+**排队模式补充（DL-02、DL-17，2027-01-01，已实现，实窗待验）。** 普通图形入口传入路径但未指定模式时，`App.TakeOverOrExit` 不再补 `-a`。`ArchiveBatchPlan` 保留所选卷直到派发，`StartTaskForFiles` 此时才取主窗选择。隔离队列和归档检查区分了未指定与显式 `-a`，包括重启后的情况。共享模式解析器及命令行、小窗的默认模式不变。

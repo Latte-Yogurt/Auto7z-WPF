@@ -41,7 +41,8 @@ namespace Auto7z_WPF.Services
         internal List<string> Missing { get; } = new List<string>();
 
         // 入口只检查存在性。压缩保留选中的原卷；解压允许用未落地的逻辑名指代首卷。
-        internal static PendingFile Classify(string path, OperationMode mode)
+        // null 仅用于尚未选定模式的交接：检查可用性，但保留用户选择的原路径供出队时再分类。
+        internal static PendingFile Classify(string path, OperationMode? mode)
         {
             string full;
             try { full = Path.GetFullPath(path); }
@@ -49,17 +50,17 @@ namespace Auto7z_WPF.Services
 
             if (File.Exists(full))
             {
-                if (mode != OperationMode.Zip && SevenZipService.GetLogicalArchiveName(full) != full)
+                if (mode.HasValue && mode != OperationMode.Zip && SevenZipService.GetLogicalArchiveName(full) != full)
                     full = SevenZipService.ResolveFirstVolumePath(full);
                 return PendingFile.CreateLazy(full, false);
             }
             if (Directory.Exists(full)) return PendingFile.CreateLazy(full, true);
             if (mode == OperationMode.Zip) return null;
             string first = SevenZipService.ResolveFirstVolumePath(full);
-            return first == full ? null : PendingFile.CreateLazy(first, false);
+            return first == full ? null : PendingFile.CreateLazy(mode.HasValue ? first : full, false);
         }
 
-        internal static string[] PrepareHandoff(string[] paths, OperationMode mode)
+        internal static string[] PrepareHandoff(string[] paths, OperationMode? mode)
         {
             var prepared = new List<string>(paths.Length);
             foreach (string path in paths)
@@ -79,9 +80,11 @@ namespace Auto7z_WPF.Services
             {
                 token.ThrowIfCancellationRequested();
                 string path = file.Path;
-                if (automatic && file.IsDirectory)
+                // 目录名即使以 .002 结尾，也不能改解旁边未选中的 .001 文件。
+                if (file.IsDirectory)
                 {
-                    plan.Others.Add(file);
+                    if (automatic) plan.Others.Add(file);
+                    else plan.Missing.Add(path);
                     continue;
                 }
 
@@ -117,6 +120,8 @@ namespace Auto7z_WPF.Services
             string extension = Path.GetExtension(path);
             return ArchiveFormatMap.Parse(extension.TrimStart('.')).HasValue
                 || extension.Equals(".rar", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".cab", StringComparison.OrdinalIgnoreCase)
+                || extension.Equals(".wim", StringComparison.OrdinalIgnoreCase)
                 // 单流续卷通常没有文件头；缺首卷时按主名识别，不把续卷当普通文件重新压缩。
                 || extension.Equals(".gz", StringComparison.OrdinalIgnoreCase)
                 || extension.Equals(".bz2", StringComparison.OrdinalIgnoreCase)
