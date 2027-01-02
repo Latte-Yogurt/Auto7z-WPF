@@ -18,7 +18,7 @@ r"""编译构建工具本身：BuildTool.cpp -> buildtool.exe。
 决定成败的是 **CRLF**，编码两种都能跑。原因是 cmd.exe 处理 LF-only 的批处理时，
 多行 `^` 续行会断，于是 cl 命令被拆成一堆孤立词逐个当命令执行。
 
-而仓库的 `.gitattributes` 里没有 `*.bat text eol=crlf`，
+当时仓库的 `.gitattributes` 里没有 `*.bat text eol=crlf`，
 所以 git 不会替它保住 CRLF —— 那个文件被 LF 化之后就静默损坏了（退出码 1、不产出 exe），
 而且**看不出是换行的问题**，只会看到一堆莫名其妙的「不是内部或外部命令」。
 
@@ -46,20 +46,32 @@ HERE = Path(__file__).resolve().parent
 
 DOWNLOAD = "https://visualstudio.microsoft.com/downloads/"
 
-# 候选按常见度排，命中第一个就用，省掉后面那些多余的存在性检查。
-# x86 目录那条放最后：64 位系统上工具链通常装在 Program Files 下。
+# 保留原有前五项的优先级，再补齐 BuildTool.cpp 支持的其他安装位置。
+VS_ROOT = r"C:\Program Files\Microsoft Visual Studio"
+VS_ROOT_X86 = r"C:\Program Files (x86)\Microsoft Visual Studio"
 VCVARS_CANDIDATES = [
-    r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
-    r"C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat",
-    r"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat",
-    r"C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
-    r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+    os.path.join(root, edition, r"VC\Auxiliary\Build\vcvars64.bat")
+    for root, edition in (
+        (VS_ROOT, r"2022\Community"),
+        (VS_ROOT, r"2022\Professional"),
+        (VS_ROOT, r"2022\Enterprise"),
+        (VS_ROOT, r"2022\BuildTools"),
+        (VS_ROOT_X86, r"2022\BuildTools"),
+        (VS_ROOT_X86, r"18\BuildTools"),
+        (VS_ROOT, r"18\BuildTools"),
+        (VS_ROOT_X86, r"2022\Community"),
+        (VS_ROOT_X86, r"2022\Professional"),
+        (VS_ROOT_X86, r"2022\Enterprise"),
+    )
 ]
 
 
 def quote(path):
-    """cmd 里带空格的路径必须加引号，统一在这里处理，免得拼接时漏掉某一条。"""
-    return '"%s"' % path
+    """与 BuildTool.cpp 一样，拒绝即使加引号也无法原样传给 cmd 的路径。"""
+    text = os.fspath(path)
+    if not text or any(char in text for char in '"%!\r\n\0'):
+        raise ValueError("命令行路径为空或含不安全字符（双引号、%、!、回车、换行或 NUL）")
+    return '"%s"' % text
 
 
 def find_vcvars():
@@ -88,6 +100,9 @@ def print_missing_toolchain():
 
 def build_command(vcvars):
     """拼出「call vcvars && cl ...」这一整条命令行。"""
+    # 生成的工具还要通过 Workspace::Locate 的项目目录检查。
+    if any(char in str(HERE) for char in "&|<>^"):
+        raise ValueError("构建目录含不支持的命令行字符（&、|、<、> 或 ^）")
     source = HERE / "BuildTool.cpp"
     exe = HERE / "buildtool.exe"
     # 中间产物 .obj 扔到临时目录：源码目录里只留 .cpp / .py / .exe 三样，
@@ -131,10 +146,14 @@ def main():
         print_missing_toolchain()
         return 1
 
+    # 必须在同一个 cmd 会话中先调 vcvars 再调 cl，才能沿用设置好的工具链环境。
+    try:
+        command = 'cmd.exe /d /v:off /c "%s"' % build_command(vcvars)
+    except ValueError as exc:
+        print("拒绝构建：%s" % exc, file=sys.stderr)
+        return 1
+
     print("正在编译 buildtool.exe ...")
-    # 必须让 vcvars 与 cl 跑在**同一个 cmd 会话**里。分两次调用的话，vcvars 设好的
-    # 环境变量只活在它自己的会话里，第二次调 cl 还是找不到工具链。
-    command = 'cmd.exe /c "%s"' % build_command(vcvars)
     result = subprocess.run(command, cwd=str(HERE))
     if result.returncode != 0:
         print("构建失败（退出码 %d）" % result.returncode, file=sys.stderr)

@@ -4,7 +4,7 @@
 
 ## English
 
-**Auto7zShell — Explorer context menu extension**
+**Auto7zShell 2.6.1 — Explorer context menu extension**
 
 > **Do not run the existing legacy `buildtool.exe`, even with `--clean`. Do not run the historical probes directly on this host.**
 
@@ -31,7 +31,7 @@ Auto7zShell/
 │   ├── ShellExtension.cpp Component implementation
 │   ├── ShellExtension.def Export table
 │   ├── ShellProtocol.h    Argument protocol between the component and the application
-│   └── ShellResource.rc   Menu strings in three languages
+│   └── ShellResource.rc   Menu strings in three languages and DLL version information
 └── build/                 Build outputs
     ├── Auto7zShell.dll
     └── ShellResource.res
@@ -164,8 +164,8 @@ Exported functions (original ordinals 1–7 unchanged; `DllInstall` added at 8):
 | `DllCanUnloadNow` | COM entry point for checking whether the DLL can be unloaded. |
 | `DllRegisterServer` | Registration without arguments: revalidate the existing entry for the same DLL or look for `Auto7z.exe` in this directory. Do not inherit an entry from another directory; reject ambiguity. |
 | `DllUnregisterServer` | Explicit product-wide unregistration. Check the machine registration and reject mixed installations or unverifiable data. |
-| `DllSetMainExePath` | Validate and set a product entry in the same directory for a matching DLL. |
-| `DllRemoveMainExePath` | Clear the path after checking DLL and entry ownership. |
+| `DllSetMainExePath` | Legacy ABI: validate and set a same-directory product entry for the registered DLL. This does not perform full registration. |
+| `DllRemoveMainExePath` | Legacy ABI: remove only the entry subkey after checking the DLL path and the directory of any recorded entry. An absent subkey needs no removal. |
 | `DllSetLanguage` | Save the application's current language under `HKCU\Software\Auto7z`. |
 | `DllInstall` | Accept an explicit entry directly or through an elevated helper for registration or removal of this copy only; also support explicit product-wide removal. |
 
@@ -250,7 +250,7 @@ Inspection rejects unexpected values or subkeys in private keys. Each machine re
 
 If the registry value is missing, empty, unreadable or not `REG_SZ`, the component checks the configuration files. A `REG_SZ` larger than 1 MiB, with an odd byte count or with an embedded NUL selects English without consulting those files.
 
-The local directory comes from `SHGetKnownFolderPath`. The component uses a simple scan for a `Language` string in UTF-8 configuration data with a read size of at most 1 MiB, not a full JSON parser. Language codes are compared case-insensitively. Even an unsupported first nonempty value stops the search.
+The DLL gets the local directory from `SHGetKnownFolderPath`. Its legacy fallback, `ReadLanguageFromConfig`, does not use the application's `AUTO7Z_DATA_ROOT` override or read `.bak` files. It reads at most 1 MiB as UTF-8 and scans for the first literal `"Language"` rather than parsing the whole JSON document. An unsupported escape such as `\uXXXX` in the value makes the scan return no value for that file. Language codes are compared case-insensitively. Even an unsupported first nonempty value stops the search.
 
 The icon comes from the resolved main entry, which need not be the GUI executable ultimately launched. `ExtractIconExW` tries the small icon first and the large one if necessary. The icon is scaled and drawn into a menu bitmap. Menu text can still be inserted without an icon.
 
@@ -282,9 +282,15 @@ The example shows the command line for the GUI entry. The mapping and event are 
 
 The brackets show the choice of mode; an actual menu invocation supplies exactly one of the two switches. `ShellProtocol.h` defines the component's prefixes and marker; the managed application parses the protocol independently. The mapping is limited to 64 MiB including the marker and each path's terminating `\0`. If naming or creation fails, or an object already exists, the component stops rather than reusing an existing object.
 
-Normally `StartChildHandoff` starts a background thread that retains the handles and waits up to 30 seconds for the read event. `DllCanUnloadNow` includes pending handoffs in the unload check. If the child process has been created but the handoff thread cannot be started, the component attempts to terminate the child and waits synchronously for up to 30 seconds. The event is only for releasing handoff resources, not an acknowledgment that compression or extraction succeeded.
+Normally `StartChildHandoff` starts a background thread that retains the handles and waits up to 30 seconds for the read event. `DllCanUnloadNow` includes pending handoffs in the unload check. If the child process has been created but the handoff thread cannot be started, the component attempts to terminate the child and waits synchronously for up to 30 seconds. `S_OK` from `InvokeCommand` confirms only that the child and handoff thread started. The event is only for releasing handoff resources, not an acknowledgment that compression or extraction succeeded.
 
-The application recognizes the protocol by three fields after `#`, a nonempty mapping name and a positive byte count within the limit. It accepts an empty event field, though the component supplies a name. A matching argument is not reinterpreted as a path even if the mapping cannot be opened. Only a non-null list from `ReadPathMap` sets `fromShell`. The reader skips the first 2 bytes without validating the marker. If the last path is truncated, it may retain complete paths already read. Failure to signal the event does not invalidate data already read. The event, the single-instance queue acknowledgment (ACK) and the task result are distinct. Valid menu input handled locally follows the small progress window flow, but it may instead be handed to an existing instance. The 30-second limit is neither a task timeout nor a guarantee of termination.
+The application recognizes the protocol by three fields after `#`, a nonempty mapping name and a positive byte count within the limit. It accepts an empty event field, though the component supplies a name. A matching argument is not reinterpreted as a path even if the mapping cannot be opened. Only a non-null list from `ReadPathMap` sets `fromShell`. The reader skips the first 2 bytes without validating the marker. If the last path is truncated, it may retain complete paths already read. Failure to signal the event does not invalidate data already read. The event, the single-instance queue acknowledgment (ACK) and the task result are distinct. The 30-second limit is neither a task timeout nor a guarantee of termination.
+
+The managed handoff is separate from the DLL’s mapping protocol. It requires a matching Windows user, session, administrator role, data directory and program directory, then a READY reply before any paths are sent. Old V1 and unscoped V2 clients cannot hand off requests. Upgrade all three executables together. A positive ACK confirms a verified local queue write, not execution. The main window and small progress window process new batches serially. An interactive CLI task started first only saves incoming requests. After it exits or work is interrupted, open the main window without arguments in the same environment to review pending requests. Already claimed work is not replayed automatically. If the result is unknown, check the queue and output before retrying.
+
+The process running the small progress window reports one exit code for all its batches. This is separate from a sender’s handoff result. The DLL does not wait for the task result or return it through `InvokeCommand`. See the [WPF exit-code rules](../Auto7z_WPF/README.md#results-and-log-levels).
+
+The menu’s explicit `-z` or `-uz` stays with the batch on handoff. Starting `Auto7zGUI.exe` with paths but no mode switch is not a menu command. For how the main window chooses the mode in that case, see the [WPF guide](../Auto7z_WPF/README.md#operation-modes).
 
 ## Identifying command slots (`FindCommandSlot`)
 
@@ -293,7 +299,7 @@ The application recognizes the protocol by three fields after `#`, a nonempty ma
 
 **`CMIC_MASK_UNICODE` in `fMask` does not guarantee that `lpVerbW` is populated**
 
-When `lpVerbW` is null, fall back to `lpVerb` rather than treating the null wide pointer as slot 0. An unrecognized verb or unavailable slot makes the call fail. When returning an ANSI verb, `GetCommandString` also rejects a null buffer, zero length or a length greater than `INT_MAX`.
+When `lpVerbW` is null, fall back to `lpVerb` rather than treating the null wide pointer as slot 0. `InvokeCommand` returns `E_FAIL` for an unrecognized verb or unavailable slot. `GetCommandString` returns `E_INVALIDARG` for an unavailable slot. For a valid slot, it supports only verb retrieval and validation (ANSI or Unicode); other requests return `E_NOTIMPL`. When returning an ANSI verb, it also rejects a null buffer, zero length or a length greater than `INT_MAX`.
 
 The wide verb is checked only when `cbSize` equals `sizeof(CMINVOKECOMMANDINFOEX)` and the flag is set. A non-null but unrecognized wide string does not trigger an ANSI retry. Two null pointers still encode ANSI `MAKEINTRESOURCE(0)`. `Initialize` and `QueryContextMenu` each invalidate previous slots on entry. Both `InvokeCommand` and `GetCommandString` must pass `ResolveCommandSlot`: the latest query for the current selection must have successfully inserted that slot.
 
@@ -378,7 +384,7 @@ Use these criteria only to review evidence from authorized isolated checks. They
 
 ## Current verification limits
 
-This historical record is limited to the following isolated checks. It does not report live testing on this host.
+The historical checks below were limited to an isolated environment. They do not verify Auto7zShell 2.6.1 or report live testing on this host.
 
 **Auto7z 2.6.0 — Official release.** An x64 DLL was compiled and linked in isolation, and 8 exports were checked offline. Warnings C4090, C4702, LNK4104 and LNK4222 remained. The new build tool source was compiled and linked separately; the old tool was neither run nor replaced. In-memory substitutes and ordinary directory fixtures cannot replace testing with real links, registry transactions, registration/unregistration, UAC, Explorer or multiple installations. The DLL was not loaded. The original probes remain subject to `BLOCKED_SAFE`.
 
@@ -416,7 +422,7 @@ These records describe choices that have changed or applied only at the time. Th
 
 ## zh-CN
 
-**Auto7zShell —— 右键菜单外壳扩展**
+**Auto7zShell 2.6.1 —— 右键菜单外壳扩展**
 
 > **禁止运行现存旧 `buildtool.exe`，包括 `--clean`。历史探针不可在当前宿主直接执行。**
 
@@ -443,7 +449,7 @@ Auto7zShell/
 │   ├── ShellExtension.cpp 组件实现
 │   ├── ShellExtension.def 导出表
 │   ├── ShellProtocol.h    与主程序之间的传参约定
-│   └── ShellResource.rc   菜单文字，三种语言各一套
+│   └── ShellResource.rc   三种语言的菜单文字和 DLL 版本信息
 └── build/                 构建产物
     ├── Auto7zShell.dll
     └── ShellResource.res
@@ -576,8 +582,8 @@ IShellExtInit  接收资源管理器传来的选中项
 | `DllCanUnloadNow` | COM 入口 |
 | `DllRegisterServer` | 无参登记：重新验证同 DLL 的既有入口，或查找本目录的 `Auto7z.exe`；不继承其他目录的入口，歧义时拒绝 |
 | `DllUnregisterServer` | 显式产品级注销；检查机器级登记，拒绝混装或无法确认的数据 |
-| `DllSetMainExePath` | 为已匹配的 DLL 校验并设置同目录的产品入口 |
-| `DllRemoveMainExePath` | 检查 DLL 与入口归属后清除路径 |
+| `DllSetMainExePath` | 兼容旧版 ABI：为登记路径匹配的 DLL 校验并设置同目录的产品入口，不执行完整注册 |
+| `DllRemoveMainExePath` | 兼容旧版 ABI：核对 DLL 路径及已有入口的所在目录后，仅删除入口子键；子键不存在时无需删除 |
 | `DllSetLanguage` | 记下主程序当前用的语言，写在 `HKCU\Software\Auto7z` |
 | `DllInstall` | 直接或经提权辅助程序接收明确入口，执行注册、仅撤本副本或显式产品级注销 |
 
@@ -662,7 +668,7 @@ HKCU\Software\Auto7z
 
 注册表值缺失、为空、读取失败或类型不是 `REG_SZ` 时，组件继续查配置文件。若 `REG_SZ` 超过 1 MiB、字节数为奇数或内嵌 NUL，则直接选英文，不再查配置文件。
 
-这里的本机目录由 `SHGetKnownFolderPath` 获取。组件只对读取大小不超过 1 MiB 的 UTF-8 配置做简化的 `Language` 字符串扫描，不是完整 JSON 解析；语言代码比较不区分大小写。首个非空值即使不受支持，也不会继续查下一份配置。
+DLL 通过 `SHGetKnownFolderPath` 获取本机目录。沿用的后备读取函数 `ReadLanguageFromConfig` 不使用主程序的 `AUTO7Z_DATA_ROOT` 改道设置，也不读 `.bak` 备份。它按 UTF-8 最多读取 1 MiB，只扫描首次出现的字面串 `"Language"`，不解析整份 JSON。值中若有 `\uXXXX` 等不支持的转义，该文件按未读到值处理。语言代码比较不区分大小写。首个非空值即使不受支持，也不会继续查下一份配置。
 
 图标来自解析出的主入口，不要求与最终启动的 GUI 文件相同。`ExtractIconExW` 先取小图标，取不到再尝试大图标，缩放后画成菜单位图；取不到图标仍可插入菜单文字。
 
@@ -694,9 +700,15 @@ Auto7zGUI.exe #<映射名>:<字节数>:<事件名> [-z|-uz]
 
 方括号表示模式选择；每次菜单调用实际带其中一个开关。`ShellProtocol.h` 定义组件使用的前缀和标记，托管主程序独立解析协议。映射最多 64 MiB，含标记和每条路径的结尾 `\0`。命名失败、创建失败或对象已存在时停止，不复用旧对象。
 
-正常交接由 `StartChildHandoff` 启动后台线程保留句柄，等待读取事件，最多 30 秒。`DllCanUnloadNow` 将待交接任务计入卸载条件。若子进程已创建但无法启动交接线程，组件会尝试终止该子进程并同步等待最多 30 秒。事件仅用于释放交接资源，不是压缩或解压成功的回执。
+正常交接由 `StartChildHandoff` 启动后台线程保留句柄，等待读取事件，最多 30 秒。`DllCanUnloadNow` 将待交接任务计入卸载条件。若子进程已创建但无法启动交接线程，组件会尝试终止该子进程并同步等待最多 30 秒。`InvokeCommand` 返回 `S_OK` 只表示子进程和交接线程已启动。事件仅用于释放交接资源，不是压缩或解压成功的回执。
 
-主程序按 `#` 后三段、非空映射名和范围内的正字节数识别协议形态。事件名字段可为空，但组件实际会提供名称。匹配后即使映射打不开也不把该参数改当路径；仅当 `ReadPathMap` 返回的列表不是 `null` 时才置 `fromShell`。读取时跳过前 2 字节，不核验标记值。末条截断时可能保留已读出的完整路径。置位事件失败不撤销已读数据；事件、单实例入队回执（ACK）和任务结果是三件事。有效菜单输入由本实例处理时走小进度窗，也可能转交已有实例。30 秒既不是任务时限，也不保证终止成功。
+主程序按 `#` 后三段、非空映射名和范围内的正字节数识别协议形态。事件名字段可为空，但组件实际会提供名称。匹配后即使映射打不开也不把该参数改当路径；仅当 `ReadPathMap` 返回的列表不是 `null` 时才置 `fromShell`。读取时跳过前 2 字节，不核验标记值。末条截断时可能保留已读出的完整路径。置位事件失败不撤销已读数据；事件、单实例入队回执（ACK）和任务结果是三件事。30 秒既不是任务时限，也不保证终止成功。
+
+托管程序之间的交接不同于 DLL 的映射协议。Windows 用户、会话、管理员角色、数据目录和程序目录都匹配并收到 READY 后，才发送路径。旧 V1 和不带作用域的旧 V2 客户端不能交接，请一并升级三个可执行文件。成功 ACK 只确认请求已在本机写入队列并复核，不代表执行。主窗和小进度窗串行处理新批次；交互式命令行任务作为首实例时只代收。它退出或运行中断后，请在同一环境中不带参数打开主窗口核对待办。已领取的任务不会自动重放。结果不明时请先核对队列和输出，再决定是否重试。
+
+小进度窗所在进程汇总本次所有批次的结果后给出一个退出码，与发送方的交接结果分开判断。DLL 不等待任务结果，也不通过 `InvokeCommand` 返回这一结果。详见 [WPF 退出码说明](../Auto7z_WPF/README.md#结果与日志级别)。
+
+菜单明确指定的 `-z` 或 `-uz` 在交接后仍对该批生效。给 `Auto7zGUI.exe` 传入路径但不带模式开关，不属于菜单命令。这种情况下主窗如何选择模式，见 [WPF 应用说明](../Auto7z_WPF/README.md#操作模式)。
 
 ## 命令槽位怎么认（`FindCommandSlot`）
 
@@ -705,7 +717,7 @@ Auto7zGUI.exe #<映射名>:<字节数>:<事件名> [-z|-uz]
 
 **`fMask` 带 `CMIC_MASK_UNICODE` 不代表 `lpVerbW` 一定有值**
 
-`lpVerbW` 为空时要回退到 `lpVerb`，避免把空的宽字符指针误当作槽位 0；无法解析的谓词或不可用的槽位会使调用失败。`GetCommandString` 返回 ANSI 谓词时还会拒绝空缓冲区、零长度和超过 `INT_MAX` 的长度。
+`lpVerbW` 为空时要回退到 `lpVerb`，避免把空的宽字符指针误当作槽位 0。`InvokeCommand` 遇到无法解析的谓词或不可用的槽位时返回 `E_FAIL`。`GetCommandString` 对不可用的槽位返回 `E_INVALIDARG`；对有效槽位只支持获取谓词和验证（ANSI 或 Unicode），其他请求返回 `E_NOTIMPL`。返回 ANSI 谓词时还会拒绝空缓冲区、零长度和超过 `INT_MAX` 的长度。
 
 仅当 `cbSize` 等于 `sizeof(CMINVOKECOMMANDINFOEX)` 且有该标志时才查宽谓词；非空但不匹配的宽字符串不会改试 ANSI。两个指针都空时仍按 ANSI 的 `MAKEINTRESOURCE(0)` 解释。`Initialize` 和 `QueryContextMenu` 一开始都会作废旧槽位。`InvokeCommand` 和 `GetCommandString` 都要通过 `ResolveCommandSlot`，要求当前选区的最近一次菜单查询已成功插入相应槽位。
 
@@ -790,7 +802,7 @@ Auto7zGUI.exe #<映射名>:<字节数>:<事件名> [-z|-uz]
 
 ## 当前验证边界
 
-既有验证记录仅限以下隔离检查，不是对当前宿主的实测结论。
+以下既有记录仅限隔离检查，不代表 Auto7zShell 2.6.1 已通过验证，也不是对当前宿主的实测结论。
 
 **Auto7z 2.6.0 正式版。** 已在隔离环境编译链接 x64 DLL，离线核对 8 个导出项；仍有 C4090、C4702、LNK4104、LNK4222 警告。新版构建工具源码已单独编译链接，未执行或替换旧工具。内存替身及普通目录夹具不能代替真实链接、注册表事务、注册/注销、UAC、Explorer 或多安装实测。未加载 DLL；原始探针仍受 `BLOCKED_SAFE` 限制。
 

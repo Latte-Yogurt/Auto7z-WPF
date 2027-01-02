@@ -99,9 +99,15 @@ namespace
                (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
     }
 
+    constexpr auto kUnsafeCommandChars = L"\"%!\r\n";
+    constexpr auto kBuildDir = L"build";
+    constexpr auto kSource = L"ShellExtension.cpp";
+    constexpr auto kResource = L"ShellResource.rc";
+    constexpr auto kDef = L"ShellExtension.def";
     // 只接受本工具实际生成的五个平面产物，不按扩展名删除，不递归，也不改属性。
-    const wchar_t *const kProducts[] = {
-        L"ShellExtension.obj", L"ShellResource.res", L"Auto7zShell.lib", L"Auto7zShell.exp", L"Auto7zShell.dll"};
+    constexpr auto kObject = L"ShellExtension.obj", kRes = L"ShellResource.res";
+    constexpr auto kImportLib = L"Auto7zShell.lib", kDll = L"Auto7zShell.dll";
+    const wchar_t *const kProducts[] = {kObject, kRes, kImportLib, L"Auto7zShell.exp", kDll};
     using Inventory = std::array<ULONGLONG, _countof(kProducts)>;
 
     bool SamePath(const std::wstring &a, const std::wstring &b)
@@ -312,7 +318,8 @@ namespace
         bool Locate(std::wstring exe, BuildContext &context)
         {
             if (exe.compare(0, 4, L"\\\\?\\") == 0) exe.erase(0, 4);
-            if (exe.size() < 4 || exe.substr(1, 2) != L":\\" || exe.find_first_of(L"/\"%!&|<>^:", 2) != std::wstring::npos ||
+            if (exe.size() < 4 || exe.substr(1, 2) != L":\\" || exe.find_first_of(L"/&|<>^:", 2) != std::wstring::npos ||
+                exe.find_first_of(kUnsafeCommandChars) != std::wstring::npos ||
                 !SamePath(exe, JoinPath(DirectoryOf(exe), L"buildtool.exe"))) return false;
             std::wstring drive = exe.substr(0, 3);
             if (GetDriveTypeW(drive.c_str()) != DRIVE_FIXED) return false;
@@ -338,16 +345,16 @@ namespace
             if (!SamePath(project->path, context.projectDir) || (nested && !Pin(*project, L"buildtool", true)) ||
                 !Pin(pins.back(), L"buildtool.exe", false) || !Pin(*project, L"src", true)) return false;
             Node &src = pins.back();
-            for (auto name : {L"ShellExtension.cpp", L"ShellResource.rc", L"ShellExtension.def", L"ShellProtocol.h"})
+            for (auto name : {kSource, kResource, kDef, L"ShellProtocol.h"})
                 if (!Pin(src, name, false)) return false;
             context.srcDir = src.path;
-            context.outDir = JoinPath(project->path, L"build");
+            context.outDir = JoinPath(project->path, kBuildDir);
             return Check();
         }
 
         bool Prepare(bool clean)
         {
-            if (!Check() || !output.dir.Open(*project, L"build", true, FILE_LIST_DIRECTORY, FILE_OPEN_IF) ||
+            if (!Check() || !output.dir.Open(*project, kBuildDir, true, FILE_LIST_DIRECTORY, FILE_OPEN_IF) ||
                 !output.Capture(clean ? DELETE : GENERIC_WRITE) || !Check()) return false;
             if (clean && !output.Clear()) return false;
 
@@ -423,43 +430,36 @@ namespace
             return absolute;
         }
 
-        static const wchar_t *kCandidates[] = {
-            L"C:\\Program Files (x86)\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            L"C:\\Program Files\\Microsoft Visual Studio\\18\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            L"C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            L"C:\\Program Files\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            L"C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            L"C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            L"C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\Professional\\VC\\Auxiliary\\Build\\vcvars64.bat",
-            L"C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Auxiliary\\Build\\vcvars64.bat",
+        // 保留原有前八项的优先级，再补齐普通 Program Files 下的专业版及企业版。
+        constexpr auto x86 = LR"(C:\Program Files (x86)\Microsoft Visual Studio)";
+        constexpr auto x64 = LR"(C:\Program Files\Microsoft Visual Studio)";
+        const struct { const wchar_t *root, *edition; } installs[] = {
+            {x86, L"18\\BuildTools"}, {x64, L"18\\BuildTools"},
+            {x86, L"2022\\BuildTools"}, {x64, L"2022\\BuildTools"},
+            {x86, L"2022\\Community"}, {x64, L"2022\\Community"},
+            {x86, L"2022\\Professional"}, {x86, L"2022\\Enterprise"},
+            {x64, L"2022\\Professional"}, {x64, L"2022\\Enterprise"},
         };
-
-        for (const wchar_t *candidate : kCandidates)
+        for (const auto &install : installs)
         {
-            if (FileExists(candidate))
-                return candidate;
+            auto candidate = JoinPath(JoinPath(install.root, install.edition), L"VC\\Auxiliary\\Build\\vcvars64.bat");
+            if (FileExists(candidate)) return candidate;
         }
         return L"";
     }
 
-    void OpenDownloadPage()
-    {
-        ShellExecuteW(nullptr, L"open",
-                      L"https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022",
-                      nullptr, nullptr, SW_SHOWNORMAL);
-    }
-
     void PrintMissingToolchain()
     {
+        constexpr auto download = L"https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022";
         PrintErrorLine(L"需要 Visual Studio Build Tools 的 x64 工具链才能编译。");
         PrintErrorLine(L"下载地址:");
-        PrintErrorLine(L"  https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022");
+        PrintErrorLine(std::wstring(L"  ") + download);
         PrintErrorLine(L"装的时候勾选「使用 C++ 的桌面开发」, 右边的工作负载选「MSVC 生成工具」,");
         PrintErrorLine(L"组件里保留「适用于 Windows 的 C++ MSVC 生成工具」与「Windows 11 SDK」。");
         PrintErrorLine(L"装完重开命令行再跑一次就行。");
         PrintErrorLine(L"已经装在别的位置的话, 用 --vcvars 指定 vcvars64.bat。");
         PrintErrorLine(L"正在打开下载页...");
-        OpenDownloadPage();
+        ShellExecuteW(nullptr, L"open", download, nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     void PrintUsage()
@@ -471,7 +471,7 @@ namespace
         PrintLine(L"  buildtool.exe --vcvars <路径>   指定 vcvars64.bat 的位置");
         PrintLine(L"  buildtool.exe --help           显示本说明");
         PrintLine();
-        PrintLine(L"产物在 build\\Auto7zShell.dll。");
+        PrintLine(L"产物在 " + JoinPath(kBuildDir, kDll) + L"。");
         PrintLine(L"构建完要把它拷到主程序旁边, 再跑一次 Auto7z.exe -r 注册。");
     }
 }
@@ -542,8 +542,8 @@ int wmain(int argc, wchar_t **argv)
         return 1;
     }
 
-    if (context.vcvars.find_first_of(L"\"%!\r\n") != std::wstring::npos ||
-        vcvars.find_first_of(L"\"%!\r\n") != std::wstring::npos)
+    if (context.vcvars.find_first_of(kUnsafeCommandChars) != std::wstring::npos ||
+        vcvars.find_first_of(kUnsafeCommandChars) != std::wstring::npos)
     {
         PrintErrorLine(L"拒绝构建：工具链路径含不安全的命令行字符");
         return 1;
@@ -555,14 +555,14 @@ int wmain(int argc, wchar_t **argv)
         return 1;
     }
 
-    std::wstring source = JoinPath(context.srcDir, L"ShellExtension.cpp");
-    std::wstring resource = JoinPath(context.srcDir, L"ShellResource.rc");
-    std::wstring defFile = JoinPath(context.srcDir, L"ShellExtension.def");
+    std::wstring source = JoinPath(context.srcDir, kSource);
+    std::wstring resource = JoinPath(context.srcDir, kResource);
+    std::wstring defFile = JoinPath(context.srcDir, kDef);
     const std::wstring &stage = workspace.stage.dir.path;
-    std::wstring object = JoinPath(stage, L"ShellExtension.obj");
-    std::wstring resFile = JoinPath(stage, L"ShellResource.res");
-    std::wstring importLib = JoinPath(stage, L"Auto7zShell.lib");
-    std::wstring dll = JoinPath(stage, L"Auto7zShell.dll");
+    std::wstring object = JoinPath(stage, kObject);
+    std::wstring resFile = JoinPath(stage, kRes);
+    std::wstring importLib = JoinPath(stage, kImportLib);
+    std::wstring dll = JoinPath(stage, kDll);
 
     std::wstring script =
         L"call \"" + vcvars + L"\" >nul && "
@@ -588,6 +588,6 @@ int wmain(int argc, wchar_t **argv)
     }
 
     PrintLine();
-    PrintLine(L"构建完成: " + JoinPath(context.outDir, L"Auto7zShell.dll"));
+    PrintLine(L"构建完成: " + JoinPath(context.outDir, kDll));
     return g_outputFailed ? 1 : 0;
 }
