@@ -47,6 +47,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+from cs_scan import code as source_code
 
 from safe_ops import safe_rmtree
 
@@ -296,8 +297,7 @@ def main():
     print("\n【E】搬迁流程确实持有目录锁")
     mover = Path(P) / "Auto7z_WPF" / "Auto7z_WPF" / "Services" / "DataDirectoryMover.cs"
     if mover.is_file():
-        text = mover.read_text(encoding="utf-8", errors="replace")
-        body = "\n".join(l for l in text.splitlines() if not l.strip().startswith("//"))
+        body = source_code(mover.read_text(encoding="utf-8-sig"))
         check("E1 有源正向事务使用目标发布锁",
               "MigrationDirectoryLock.AcquireForPublish(targetDirectory, true, out _)" in body)
 
@@ -318,19 +318,29 @@ def main():
         # 只审查正向搬迁函数；失败后的反向复制持有另一目标锁。
         move_body = body[body.index("public static bool MoveDataDirectory("):]
         move_body = move_body[:move_body.index("private static bool ValidateMigrationPaths(")]
-        forward = move_body.partition("using (MigrationGate.SuspendWrites())")[2]
+        # 第一段闸处理收件箱；两闸之间仅缺源分支可取得空目标锁。
+        # 第二段才是正向复制。不能把缺源锁误算进去，也不能漏过提前加的源锁。
+        gate = "using (MigrationGate.SuspendWrites())"
+        earlier, _, forward = move_body.rpartition(gate)
+        empty_lock = "MigrationDirectoryLock.AcquireOrCreate(targetDirectory, out _)"
         lock_call = "MigrationDirectoryLock.AcquireForPublish(targetDirectory, true, out _)"
         lock_count = forward.count("MigrationDirectoryLock.Acquire") + forward.count("MigrationDirectoryLock.TryAcquire")
         check("E2 正向持闸时只锁目标目录（锁源目录会造成删除自锁）",
-              lock_count == 1 and lock_call in forward, "出现次数=%d" % lock_count)
+              move_body.count(gate) == 2 and earlier.count(empty_lock) == 1
+              and earlier.count("MigrationDirectoryLock.Acquire") == 1
+              and "MigrationDirectoryLock.TryAcquire" not in earlier
+              and lock_count == 1 and lock_call in forward, "正向锁出现次数=%d" % lock_count)
         copy_pos = forward.find("CopyThenDeleteSourceCore(sourceDirectory, targetDirectory, journal, dirLock);")
         lock_pos = forward.find(lock_call)
-        check("E3 锁定发生在传入清单及发布锁复制之前", 0 <= lock_pos < copy_pos,
+        check("E3 锁定发生在传入清单及发布锁复制之前",
+              0 <= lock_pos < copy_pos and ''.join(move_body.split()).count('CopyThenDeleteSourceCore(') == 1,
               "锁位置=%d，复制位置=%d" % (lock_pos, copy_pos))
         refuse = ''.join(forward.split())
-        check("E4 无锁或发现待恢复事务时拒绝搬迁",
-              "if(dirLock==null||HasPendingRecovery(sourceDirectory)||HasPendingRecovery(targetDirectory))returnfalse;"
-              "CopyThenDeleteSourceCore(" in refuse)
+        check("E4 无锁、待恢复事务、目标收件箱存在或状态不明时拒绝搬迁",
+              "if(dirLock==null||HasPendingRecovery(sourceDirectory)||HasPendingRecovery(targetDirectory)"
+              "||HasReparsePointAncestor(Path.Combine(targetDirectory,HandoffStore.DirectoryName))"
+              "||ProbeDirectory(Path.Combine(targetDirectory,HandoffStore.DirectoryName))!=DirectoryProbe.Missing)"
+              "returnfalse;CopyThenDeleteSourceCore(sourceDirectory,targetDirectory,journal,dirLock);" in refuse)
 
         # RequireCopiedDirectory 同时核对两侧清单与目录身份；身份读取拒绝链接。
         check("E5 删除空源前要求两侧目录仍与清单相符且身份核验拒绝重解析点",
@@ -350,8 +360,10 @@ def main():
         # BUG-05：目标不存在时也必须有锁 —— 判据是「先建再锁」，
         # 而不是「先查存在性、拿不到锁就继续」。
         check("E8 缺源分支也必须取得并复核目标锁",
-              "MigrationDirectoryLock.AcquireOrCreate(targetDirectory, out _)" in move_body
-              and "return emptyTarget != null && emptyTarget.VerifyUnchanged(out _);" in move_body)
+              "if(sourceState==DirectoryProbe.Missing){"
+              "using(varemptyTarget=MigrationDirectoryLock.AcquireOrCreate(targetDirectory,out_))"
+              "returnemptyTarget!=null&&emptyTarget.VerifyUnchanged(out_);}"
+              in ''.join(earlier.split()))
     else:
         check("E1 DataDirectoryMover.cs 存在", False, str(mover))
 

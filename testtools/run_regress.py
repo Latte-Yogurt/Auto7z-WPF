@@ -39,6 +39,7 @@ from run_lock import guard_test_run  # noqa: E402
 guard_test_run(Path(__file__).name)
 
 from safe_ops import SafeTemp
+from regression_evidence import REGRESS_EXPECTED, REGRESS_SPECIAL_COUNT, accepted, legacy_ok
 
 # 数据目录改道必须在导入 config_guard **之前**：配置路径是在那一刻按环境变量算出来的。
 from test_env import isolate_data_root
@@ -74,9 +75,9 @@ class Result:
     #
     # 新增/删除检查项时必须同步改这个数；忘了改会立刻在汇总里报出来。
     #
-    # 注意 t_mover_safety 里的 22 个专项检查器**合并成 1 项**计入
-    # （它按「整组是否全绿」给一个结论），所以不是 +22。
-    EXPECTED = 59
+    # main 调用 30 个 t_*。除 t_mover_safety 外各 1 项；该函数逐个登记
+    # 32 个专项结果，不再另算汇总项。与双构建共用固定预期 29 + 32。
+    EXPECTED = REGRESS_EXPECTED
 
     def __init__(self):
         self.items = []
@@ -101,6 +102,9 @@ class Result:
             self.items.append(("检查项数量", False,
                                "预期 %d 项，实际 %d 项 —— 多了 %d 项，请同步更新 EXPECTED"
                                % (self.EXPECTED, len(self.items), -missing)))
+        elif len({name for name, _, _ in self.items}) != self.EXPECTED:
+            self.failed += 1
+            self.items.append(("检查项重复", False, "同名结果不能补足缺项"))
 
         print("")
         print("=" * 70)
@@ -142,7 +146,7 @@ def t_main_regress(res, app):
     out = (r.stdout or "") + (r.stderr or "")
     m = re.search(r"TOTAL ISSUES:\s*(\d+)", out)
     n = int(m.group(1)) if m else -1
-    res.add("主回归 T01–T22", n == 0, "TOTAL ISSUES=%s" % n)
+    res.add("主回归 T01–T22", accepted('regress', r), "TOTAL ISSUES=%s，退出码=%s" % (n, r.returncode))
     return out
 
 
@@ -169,7 +173,7 @@ def t_static(res, app):
         for line in out.splitlines():
             if line.strip().startswith("!!"):
                 detail += " | " + line.strip()[3:70]
-    res.add("静态检查（空 catch 必须写明原因）", n == 0, detail)
+    res.add("静态检查（空 catch 必须写明原因）", accepted('cs_check', r), detail)
     return out
 
 
@@ -252,7 +256,7 @@ def t_config_keys(res, app):
         detail += "，持久化属性 %s 个" % n.group(1)
     if bad:
         detail += " | " + bad[0][:60]
-    res.add("配置键表一致", not bad and r.returncode == 0, detail)
+    res.add("配置键表一致", not bad and accepted('configkeycheck', r), detail)
 
 
 def t_legacy_suites(res, app):
@@ -295,13 +299,13 @@ def t_legacy_suites(res, app):
         return
     out = (r.stdout or "") + (r.stderr or "")
     m = re.search(r"共 (\d+) 项，通过 (\d+)，失败 (\d+)", out)
-    if m and r.returncode == 0:
+    if m and legacy_ok(r.returncode, r.stdout, r.stderr):
         res.add("历史脚本接入", True, "%s/%s 个通过" % (m.group(2), m.group(1)))
     else:
         bad = re.findall(r"^  !!\s+(\S+)", out, re.M)
         res.add("历史脚本接入", False,
-                ("%s 个失败: %s" % (m.group(3), ",".join(bad[:3]))) if m
-                else "退出码=%s" % r.returncode)
+                ("%s 个失败: %s" % (m.group(3), ",".join(bad[:3]))) if m and bad
+                else "历史脚本证据不完整或退出异常，退出码=%s" % r.returncode)
 
 
 def ensure_shell_dll(app):
@@ -377,8 +381,7 @@ def t_mover_safety(res, app):
     elif how != "已有":
         print("  Auto7zShell.dll: %s" % how)
 
-    ok_all = True
-    for script, label, want in (
+    plan = (
         ("mover_atomicity_check.py", "迁移原子性", "共 2 项"),
         ("reparse_guard_check.py", "重解析点防护", "共 4 项"),
         ("outcome_check.py", "三态退出码契约", "共 5 项"),
@@ -415,16 +418,26 @@ def t_mover_safety(res, app):
         ("reparse_real_guard_check.py", "重解析点真实守卫分支", "共 2 项"),
         ("toctou_check.py", "TOCTOU 目录独占缓解", "共 16 项"),
         ("longpath_check.py", "外壳扩展长路径", "共 20 项"),
-    ):
+    )
+    if not (len(plan) == len({s for s, _, _ in plan}) == len({label for _, label, _ in plan})
+            == REGRESS_SPECIAL_COUNT):
+        res.add("专项检查计划", False, "专项脚本或标签重复、缺项或数量异常")
+        return False
+    ok_all = True
+    for script, label, want in plan:
         tool = HERE / script
         if not tool.is_file():
             res.add(label, False, "%s 缺失" % script)
             ok_all = False
             continue
         r = run([sys.executable, str(tool), str(WORKSPACE)], timeout=900, encoding="utf-8")
-        out = (r.stdout or "") + (r.stderr or "")
-        m = re.search(r"共 (\d+) 项，通过 (\d+)，失败 (\d+)", out)
-        if r.returncode == 0 and m and m.group(3) == "0":
+        out = (r.stdout or "") + "\n" + (r.stderr or "")
+        # 只认 stdout 的完整计数行；生命周期竞态另有未覆盖列，必须为零。
+        suffix = "，未覆盖 0" if script == "lifecycle_race_check.py" else ""
+        m = re.search(r"^共 ([1-9]\d*) 项，通过 (\d+)，失败 (\d+)" + suffix + r"$", r.stdout or "", re.M)
+        if (r.returncode == 0 and m and m.group(3) == "0" and m.group(1) == m.group(2)
+                and len(re.findall(r'(?m)^\s*共 \d+ 项，通过 ', out)) == 1
+                and not re.search(r'(?m)^\s*(?:!!|FAIL(?:ED)?\b|ERROR\b|BLOCKED_SAFE\b|UNVERIFIED\b|Traceback \(|\[(?:失败|未执行|BLOCKED_SAFE)\])', out)):
             # **项数必须与声明的期望一致。**
             #
             # 早先这里只打印实际项数、从不与 want 比对：某个检查器若因为
@@ -474,7 +487,7 @@ def t_langkeys(res, app):
     out = (r.stdout or "") + (r.stderr or "")
     m = re.search(r"代码取用 (\d+) 个键", out)
     miss = re.findall(r"^\s*!! 缺失 (\S+)", out, re.M)
-    if r.returncode == 0 and "TOTAL PROBLEMS: 0" in out:
+    if not miss and accepted('langkeycheck', r):
         res.add("资源键完整性", True,
                 "代码取用 %s 个键全部存在（独立实现交叉验证）" % (m.group(1) if m else "?"))
     else:
@@ -506,7 +519,7 @@ def t_cleanliness(res, app):
             encoding="utf-8")
     out = (r.stdout or "") + (r.stderr or "")
     bad = re.findall(r"^\s*\[(K\d)\]\s*(.+)$", out, re.M)
-    if r.returncode == 0 and "PASS" in out:
+    if not bad and accepted('cleanlinesscheck', r):
         res.add("代码清洁度", True, "空行/空白/Tab/大括号风格全部合规")
     else:
         res.add("代码清洁度", False,
@@ -536,7 +549,7 @@ def t_appearance(res, app):
             encoding="utf-8")
     out = (r.stdout or "") + (r.stderr or "")
     bad = re.findall(r"^\s*\[([ABC])\]\s*(.+)$", out, re.M)
-    if r.returncode == 0 and "PASS" in out:
+    if not bad and accepted('appearancecheck', r):
         res.add("外观约束", True, "颜色集中、布局未漂移、窗口结构完整")
     else:
         res.add("外观约束", False,
@@ -571,9 +584,8 @@ def t_release_audit(res, app):
     r = run([str(tool), str(release_exe)], encoding="gbk")
     out = (r.stdout or "") + (r.stderr or "")
     leaked = re.findall(r"!! (.+)$", out, re.M)
-    m = re.search(r"类型总数: (\d+)", out)
-    if r.returncode == 0 and "PASS" in out:
-        res.add("Release 交付物干净", True, "6 项测试钩子全部移除")
+    if not leaked and accepted('releaseaudit', r):
+        res.add("Release 交付物干净", True, "2 项接口约束成立，5 项 Debug 类型/成员全部移除")
     else:
         res.add("Release 交付物干净", False,
                 ("%d 项泄漏: %s" % (len(leaked), leaked[0][:50])) if leaked
@@ -603,7 +615,7 @@ def t_arch(res, app):
             encoding="utf-8")
     out = (r.stdout or "") + (r.stderr or "")
     bad = re.findall(r"^\s*\[(A\d)\]\s*(.+)$", out, re.M)
-    if r.returncode == 0 and "PASS" in out:
+    if not bad and accepted('archcheck', r):
         res.add("架构约束", True, "路径/分派/映射各只有一处，解耦未被误伤")
     else:
         res.add("架构约束", False,
@@ -627,7 +639,7 @@ def t_hash_cores(res, app):
             encoding="utf-8")
     out = (r.stdout or "") + (r.stderr or "")
     bad = re.findall(r"^\s*\[(H\d)\]\s*(.+)$", out, re.M)
-    if r.returncode == 0 and "PASS" in out:
+    if not bad and accepted('hashcore_check', r):
         m = re.search(r"提取到\s*(\d+)\s*个标识", out) or re.search(r"(\d+) 个标识", out)
         res.add("Hash 核心族一致", True,
                 "%s" % (("标识 %s 个" % m.group(1)) if m else "H1–H4 全部符合"))
@@ -658,7 +670,7 @@ def t_cmd_contract(res, app):
     out = (r.stdout or "") + (r.stderr or "")
     bad = re.findall(r"^\s*!!\s+(.+)$", out, re.M)
     okn = len(re.findall(r"^\s*OK\s+", out, re.M))
-    if r.returncode == 0 and "PASS" in out:
+    if not bad and accepted('cmdcontract_check', r):
         res.add("命令行参数契约", True, "%d 项全部符合" % okn)
     else:
         res.add("命令行参数契约", False,
@@ -686,7 +698,7 @@ def t_shell_const(res, app):
             encoding="utf-8")
     out = (r.stdout or "") + (r.stderr or "")
     bad = re.findall(r"^\s*-\s*(.+)$", out, re.M)
-    if r.returncode == 0 and "PASS" in out:
+    if accepted('shellconst_check', r):
         res.add("跨语言常量一致", True, "CLSID / Handler 名 / 四条残留路径均一致")
     else:
         res.add("跨语言常量一致", False,
@@ -714,7 +726,7 @@ def t_lifecycle(res, app):
     if problems:
         res.add("测试生命周期规范", False,
                 "违规 %d 项 | [%s] %s" % (len(problems), problems[0][0], problems[0][1][:60]))
-    elif "PASS" in out:
+    elif accepted('lifecyclecheck', r):
         res.add("测试生命周期规范", True, "L1–L7 全部符合")
     else:
         res.add("测试生命周期规范", False, "检查未给出结论（退出码=%s）" % r.returncode)
@@ -734,8 +746,9 @@ def t_naming(res, app):
     m = re.search(r"统计:(.*)", out)
     stats = m.group(1).strip() if m else "未知"
     bad = re.findall(r"^\s+\S+\.cs\s+.*应\s+\S+", out, re.M)
-    res.add("命名风格一致", not bad,
-            "%s%s" % (stats, (" | 不一致 %d 处" % len(bad)) if bad else " | 全部一致"))
+    ok = not bad and accepted('namecheck', r)
+    detail = "全部一致" if ok else ("不一致 %d 处" % len(bad) if bad else "统计或结论缺失、冲突或退出异常")
+    res.add("命名风格一致", ok, "%s | %s（退出码=%s）" % (stats, detail, r.returncode))
 
 
 def t_guard(res, app):
@@ -753,7 +766,7 @@ def t_guard(res, app):
     blocked = len(re.findall(r"✓ 已拦住", out))
     allowed = len(re.findall(r"✓ 已放行", out))
     bad = re.findall(r"^\s*!!\s*(.+)$", out, re.M)
-    res.add("破坏性操作防护完好", not bad,
+    res.add("破坏性操作防护完好", not bad and accepted('guardcheck', r),
             "拦住 %d 项，放行 %d 项%s" % (blocked, allowed,
                                         (" | " + bad[0][:50]) if bad else ""))
 
@@ -782,7 +795,7 @@ def t_behavior(res, app):
             if line.strip().startswith("!!"):
                 detail += " | " + line.strip()[3:60]
                 break
-    res.add("行为约束成立", bad_n in ("0", "?"), detail)
+    res.add("行为约束成立", accepted('behaviorcheck', r), detail)
 
 
 def t_region(res, app):
@@ -804,7 +817,7 @@ def t_region(res, app):
     if nlong:
         longs = re.findall(r"^\s+--\s+(\S+\.cs\s+region.+)$", out, re.M)
         detail += " | 超长 region=%d（%s）" % (nlong, longs[0][:70] if longs else "见报告")
-    res.add("region 结构一致", npair == 0, detail)
+    res.add("region 结构一致", npair == 0 and accepted('regioncheck', r), detail)
 
 
 def t_dead_keys(res, app):
@@ -815,10 +828,10 @@ def t_dead_keys(res, app):
     out = (r.stdout or "") + (r.stderr or "")
     # 一致性：各语言键数相同，且没有"多出"的键
     counts = re.findall(r"(\w+-\w+\.xaml)=(\d+)", out)
-    ok = True
-    if counts:
-        values = {int(v) for _, v in counts}
-        ok = len(values) == 1
+    ok = (r.returncode == 0 and len(counts) == 3
+          and {k for k, _ in counts} == {'zh-CN.xaml', 'zh-TW.xaml', 'en-US.xaml'}
+          and len({int(v) for _, v in counts}) == 1 and int(counts[0][1]) > 0
+          and out.count('各语言键数:') == 1 and 'Traceback (' not in out)
     extra = re.findall(r"!!\s*\S+\.xaml 多出:", out)
     if extra:
         ok = False
@@ -850,7 +863,7 @@ def t_tip_text(res, app):
     else:
         longest = re.search(r"^\s+(\d+)\s+(\S+)", out, re.M)
         detail = "问题=0" + ("，最长=%s/%s" % (longest.group(1), longest.group(2)) if longest else "")
-    res.add("提示文案质量", n == 0, detail)
+    res.add("提示文案质量", accepted('tipcheck', r), detail)
 
 
 def t_dead_code(res, app):
@@ -890,7 +903,11 @@ def t_dead_code(res, app):
     detail = "死代码候选 %d 条" % (len(hard) + len(soft))
     if soft:
         detail += "（另有 %d 个工具无人调用，不判失败）" % len(soft)
-    res.add("无死代码（零引用成员/只写不读状态/废词典键）", not hard, detail)
+    totals = re.findall(r'^候选合计: (\d+) 条', out, re.M)
+    ok = (not hard and r.returncode == 0 and totals == [str(len(soft))]
+          and re.findall(r'^([一二三四五六七])、', out, re.M) == list('一二三四五六七')
+          and 'Traceback (' not in out)
+    res.add("无死代码（零引用成员/只写不读状态/废词典键）", ok, detail)
     for item in hard[:6]:
         print("      - " + item)
     return out

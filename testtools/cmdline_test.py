@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from safe_ops import SafeTemp, safe_rmtree
+from probe_output import combined_output, decode_streams
 from test_env import DATA_ROOT_ENV, child_env, isolate_data_root
 
 # 数据目录隔离：产品启动后会往数据目录写配置、日志、TaskState.json，
@@ -111,28 +112,6 @@ def bad(s):
     print("  !! " + s)
 
 
-def decode_console(raw):
-    """解控制台输出的字节。
-
-    不能写死编码：产品写出的编码**跟着控制台代码页走**——
-    cmd 默认 936(GBK)，换成 `chcp 65001` 就是 UTF-8。
-    写死 gbk 之后，在 UTF-8 控制台上跑测试会把所有中文断言变成假失败
-    （T7 的"无法识别"提示就是这样丢掉的）。
-
-    做法与 run_system_test.py / regress.py 一致：两种都试，取没有替换字符的那一份。
-    """
-    if not raw:
-        return ""
-    for enc in ("utf-8", "gbk"):
-        try:
-            text = raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-        if "\ufffd" not in text:
-            return text
-    return raw.decode("gbk", "replace")
-
-
 def run(args, timeout=25, stdin=None, exe=None):
     """跑一次程序, 返回 (退出码, 输出)
 
@@ -141,17 +120,14 @@ def run(args, timeout=25, stdin=None, exe=None):
     target = exe or APP
     try:
         r = subprocess.run([target] + list(args), stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT,
+                           stderr=subprocess.PIPE,
                            stdin=subprocess.DEVNULL if stdin is None else stdin,
                            timeout=timeout, env=PRODUCT_ENV)
-        return r.returncode, decode_console(r.stdout)
     except subprocess.TimeoutExpired as e:
-        raw = e.stdout or b""
-        if isinstance(raw, bytes):
-            raw = decode_console(raw)
-        return None, raw
+        return None, "".join(decode_streams(e.stdout or b"", e.stderr or b""))
     except Exception as e:
         return -1, str(e)
+    return r.returncode, combined_output(r)
 
 
 def main():

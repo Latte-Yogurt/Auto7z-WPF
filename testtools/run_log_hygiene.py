@@ -21,13 +21,15 @@ import run_taskstatetmp as g
 import test_env
 
 REF = Path(r'C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.7.2')
+LANGUAGES = ('en-US', 'zh-CN', 'zh-TW')
 CHECKS = (['isolation', 'stdout_noise', 'stderr_noise'] + ['reason_' + str(i) for i in range(11)] + [
     'system_heading', 'encrypted', 'header_password', 'exception', 'missing_detail', 'standard_api', 'default_filter', 'important_warning',
     'invalid_no_files', 'routing', 'important_info', 'important_error', 'error_filter', 'error_issue', 'ordinary_cancel', 'warning_issues',
     'business_error', 'missing_exe_log', 'unknown_missing_log', 'password_boundary',
     'truncated_cancel', 'exception_cancel', 'input_warning', 'retention_warning', 'retention_retry',
     'lock_warning', 'lock_retry', 'components', 'real_compression_exit1', 'real_raw_files', 'real_warning', 'vm_compression',
-    'archive_test', 'real_rejection', 'dialog_body', 'vm_extraction', 'selected_archive', 'audit_boundary'])
+    'archive_test', 'real_rejection', 'dialog_body', 'vm_extraction', 'selected_archive', 'audit_boundary']
+    + ['display_' + lang for lang in LANGUAGES])
 
 
 def main():
@@ -41,8 +43,9 @@ def main():
               and re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]+', work.name), 'require private copy and fresh sibling')
     product = copy / 'Auto7z_WPF/Auto7z_WPF/bin' / args.config / 'Auto7z.exe'
     source = HERE / 'log_hygiene_probe.cs'
+    dictionaries = [copy / 'Auto7z_WPF/Auto7z_WPF/Resources/Languages' / (lang + '.xaml') for lang in LANGUAGES]
     g.require(g.absent(product.parent / '.config'), 'portable marker')
-    files = [product, source, g.CSC, Path(__file__), Path(g.__file__), Path(test_env.__file__), Path(sys.executable)]
+    files = [product, source, *dictionaries, g.CSC, Path(__file__), Path(g.__file__), Path(test_env.__file__), Path(sys.executable)]
     hashes = {p.name: g.digest(p) for p in files}
     plan = dict(config=args.config, copy=copy.name, identity=g.plain(copy), work=work.name,
                 images=hashes, checks=len(CHECKS), cases='standard-api,config-levels,locked,7z-warning,corrupt,paths,single-line,safe-diagnostics')
@@ -65,7 +68,7 @@ def main():
         g.require(root == gate.temp / 'Auto7zTest_data/log_hygiene' and env['AUTO7Z_DATA_ROOT'] == str(root)
                   and not list((root / 'Auto7z').iterdir()), 'data root mismatch')
         folder = gate.fresh(work / 'images')
-        for f in (source, product):
+        for f in (source, product, *dictionaries):
             g.copy_checked(f, folder / f.name, hashes[f.name])
         exe = folder / 'probe.exe'
         refs = ['/r:' + str(REF / (lib + '.dll')) for lib in
@@ -73,7 +76,8 @@ def main():
         build = gate.run('build', [g.CSC, '/nologo', '/codepage:65001', '/out:' + str(exe), *refs,
                                    '/r:' + str(folder / product.name), folder / source.name], folder, env)
         g.require(build['rc'] == 0, 'compile failed; see private build log')
-        g.require(g.absent(folder / '.config') and g.digest(folder / product.name) == hashes[product.name], 'image drift')
+        g.require(g.absent(folder / '.config') and all(g.digest(folder / f.name) == hashes[f.name]
+                  for f in (product, *dictionaries)), 'image or language drift')
         run = gate.run('probe', [exe], folder, env, seconds=110)
         lines = Path(run['stdout']).read_text(encoding='utf-8-sig').splitlines()
         checks = [line for line in lines if line.startswith('CHECK|')]

@@ -57,6 +57,7 @@ import uuid
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+from probe_output import decode_streams
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from product_naming import (  # noqa: E402  契约词真值来自产品源码
@@ -271,6 +272,7 @@ def recover_stale_task(output_dir, job_id, data_root):
     env = dict(os.environ)
     env["AUTO7Z_DATA_ROOT"] = str(data_root)
     result = subprocess.run([EXE, "-h"], capture_output=True, env=env, timeout=120)
+    decode_streams(result.stdout, result.stderr)
     try:
         state = json.loads((auto7z_data / "TaskState.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -498,8 +500,8 @@ def run_checks():
     }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     p = subprocess.run([EXE, "-z", str(src / "hello.txt")],
-                       capture_output=True, text=True, encoding="gbk",
-                       errors="replace", env=env, timeout=300)
+                       capture_output=True, env=env, timeout=300)
+    decode_streams(p.stdout, p.stderr)
 
     # 找出产物目录（outdir 下符合产品格式的目录）
     produced = [x for x in outdir.iterdir()

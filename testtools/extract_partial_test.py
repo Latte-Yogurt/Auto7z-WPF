@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from safe_ops import SafeTemp, safe_rmtree
+from probe_output import combined_output
 from test_env import isolate_data_root
 
 DATA_ROOT = isolate_data_root("extractpartial")
@@ -59,9 +60,9 @@ def run(exe, args, cwd):
     env["AUTO7Z_DATA_ROOT"] = str(DATA_ROOT)
     env["PYTHONIOENCODING"] = "utf-8"
     p = subprocess.run([str(exe)] + args, cwd=str(cwd), env=env,
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        stdin=subprocess.DEVNULL, timeout=180)
-    out = p.stdout.decode("utf-8", errors="replace")
+    out = combined_output(p)
     return p.returncode, out
 
 

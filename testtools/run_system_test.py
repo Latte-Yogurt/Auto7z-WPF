@@ -34,6 +34,7 @@ from run_lock import guard_test_run  # noqa: E402
 guard_test_run(Path(__file__).name)
 
 from safe_ops import SafeTemp
+from probe_output import decode_streams
 
 # 数据目录改道必须在导入 config_guard **之前**：配置路径是在那一刻按环境变量算出来的。
 # 不先改道的话，本套件改的是 %LOCALAPPDATA%\Auto7z 里用户自己那份配置，
@@ -134,17 +135,9 @@ def tool(name):
 
 
 def decode_console(raw):
-    """解控制台输出的字节。
+    """仅试解码外部工具和子测试脚本的输出，不用于产品重定向。
 
-    不能写死编码：程序写出来的编码**跟着控制台代码页走**，
-    而控制台代码页取决于启动它的那个 cmd：
-      - cmd 默认代码页是 936(GBK)     -> 输出是 GBK
-      - 用了 chcp 65001 的 cmd        -> 输出是 UTF-8
-    （程序启动时会借父 cmd 的控制台，编码也跟着父 cmd 的代码页走。）
-
-    办法：两种都试一遍，取"解码后中文正常"的那一份。
-    UTF-8 优先试，因为 UTF-8 解 GBK 几乎不会乱成合法中文，
-    反过来则不然。
+    先试 UTF-8，再试 GBK；真实控制台流的编码仍取决于代码页。
     """
     if not raw:
         return ""
@@ -179,7 +172,7 @@ class RunResult(object):
 def run(cmd, **kw):
     """跑一个命令并收回输出。
 
-    返回 RunResult，输出已按控制台实际编码解好。
+    返回 RunResult；仅用于外部命令，按候选编码试解码。
     """
     # 统一带上数据目录改道变量：被测程序与子测试脚本都在这一层启动，
     # 漏传一次产品就会写进用户真实的数据目录。
@@ -191,13 +184,12 @@ def run(cmd, **kw):
 
 
 def run_to_file(cmd, stdin_file, out_file):
-    """跑一个命令，输入从文件读，输出写文件（原始字节）。
-
-    落盘再自己解码最稳，也避免管道把子进程卡住。
-    """
-    with open(str(stdin_file), "rb") as fin, open(str(out_file), "wb") as fout:
-        return subprocess.run(cmd, stdin=fin, stdout=fout,
-                              stderr=subprocess.STDOUT, env=PRODUCT_ENV)
+    """产品重定向：分别保留两路原始文件，退出码与文案分开判断。"""
+    err_file = out_file.with_suffix(".stderr.bin")
+    with open(stdin_file, "rb") as fin, open(out_file, "xb") as fout, open(err_file, "xb") as ferr:
+        result = subprocess.run(cmd, stdin=fin, stdout=fout, stderr=ferr, env=PRODUCT_ENV)
+    stdout, stderr = decode_streams(out_file.read_bytes(), err_file.read_bytes())
+    return RunResult(result.returncode, stdout, stderr)
 
 
 # ---------------------------------------------------------------- 各测试项
@@ -243,8 +235,7 @@ def t_cmdline_password(res, app):
     pwfile.write_bytes("测试密码123".encode("gbk"))
     outfile = work / "out.txt"
 
-    run_to_file([str(app), "-uz", str(enc)], pwfile, outfile)
-    text = decode_console(outfile.read_bytes())
+    text = run_to_file([str(app), "-uz", str(enc)], pwfile, outfile).output
 
     ok_prompt = "请输入密码" in text
     ok_done = "解压完成" in text
@@ -275,8 +266,7 @@ def t_cmdline_merge(res, app):
     ynfile.write_bytes("N".encode("gbk"))
     outfile = work / "out.txt"
 
-    run_to_file([str(app), "-z", str(a), str(b)], ynfile, outfile)
-    text = decode_console(outfile.read_bytes())
+    text = run_to_file([str(app), "-z", str(a), str(b)], ynfile, outfile).output
 
     ok_q = "Y/N" in text or "是否合并" in text
     res.add("多文件: 控制台问 Y/N", ok_q,

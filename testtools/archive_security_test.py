@@ -49,6 +49,7 @@ from pathlib import Path
 
 from projectpaths import project_root
 from safe_ops import safe_rmtree
+from probe_output import combined_output
 
 ROOT = project_root()
 
@@ -167,9 +168,8 @@ def run_extract(archive, data_root, cwd, timeout=180):
     env["AUTO7Z_DATA_ROOT"] = str(data_root)
     r = subprocess.run([str(EXE), "-uz", str(archive)],
                        cwd=str(cwd), env=env, capture_output=True,
-                       text=True, encoding="utf-8", errors="replace",
                        timeout=timeout)
-    return r.returncode, (r.stdout or "") + (r.stderr or "")
+    return r.returncode, combined_output(r)
 
 
 def make_junction(link, target):

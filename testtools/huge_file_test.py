@@ -67,6 +67,7 @@ from run_lock import guard_test_run  # noqa: E402
 guard_test_run(Path(__file__).name)
 
 from safe_ops import SafeTemp, safe_rmtree  # noqa: E402
+from probe_output import combined_output, decode_streams
 import log_evidence as logs  # noqa: E402
 
 # 数据目录改道必须在导入 config_guard 之前（配置路径按环境变量在导入时算出）。
@@ -167,7 +168,7 @@ def kill_products():
 
 
 def decode_console(raw):
-    """控制台按代码页输出：先 UTF-8 再 GBK，取不含替换字符的那份。"""
+    """只供 PowerShell 探针试解码，不判定产品重定向。"""
     if not raw:
         return ""
     for enc in ("utf-8", "gbk"):
@@ -396,12 +397,12 @@ class Product(object):
         effective = None if not timeout or timeout <= 0 else timeout
         try:
             r = subprocess.run([str(self.exe)] + [str(a) for a in args],
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                stdin=subprocess.DEVNULL, timeout=effective,
                                env=self.env())
-            return r.returncode, decode_console(r.stdout)
+            return r.returncode, combined_output(r)
         except subprocess.TimeoutExpired as e:
-            return None, decode_console(e.stdout or b"")
+            return None, "".join(decode_streams(e.stdout or b"", e.stderr or b""))
 
     def spawn(self, args):
         kill_products()

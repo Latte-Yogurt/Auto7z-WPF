@@ -25,47 +25,44 @@ r"""覆盖行为与资源保护测试（2.5.1 二次审查 §三-3、§五 核�
       用 Windows 的目录配额难以自动化，退而验证「输出目录不可写时给出明确错误
       而不是静默成功」—— 通过把输出目录设为只读实现。
 
-退出码：0 = 全部符合预期；1 = 不符；2 = 环境问题。
+退出码：0 = 全部符合预期；1 = 不符；2 = 环境问题或未验证。
+本入口仍为 BLOCKED_SAFE；真实进程、权限变更和收尾需要另行审查、授权及隔离。
 """
 import argparse
 import os
-import shutil
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cmdcontract_check import BUILDS, LANGUAGES, checked_image, language_text
 from projectpaths import project_root
 from safe_ops import safe_rmtree
+from probe_output import decoded_result
+from run_taskstatetmp import plain
 
 ROOT = project_root()
-
-
-def find_exe():
-    for cfg in ("Release", "Debug"):
-        p = ROOT / "Auto7z_WPF" / "Auto7z_WPF" / "bin" / cfg / "Auto7z.exe"
-        if p.is_file():
-            return p
-    sys.stderr.write("错误: 找不到 Auto7z.exe，请先构建\n")
-    raise SystemExit(2)
-
-
-EXE = find_exe()
+# legacy_suites.bound_case 在 main 前指定映像；独立入口同样不能暗中回落另一构建。
+EXE = None
 results = []
+READONLY_CASE = "只读目录：无产物且明确报告不可写"
 
 
 def record(name, ok, detail=""):
     results.append((name, ok, detail))
-    print("  %s %-48s %s" % ("[通过]" if ok else "[失败]", name, detail))
+    status = "[NOT_VERIFIED]" if ok is None else "[通过]" if ok else "[失败]"
+    print("  %s %-48s %s" % (status, name, detail))
 
 
 def run(cmd, cwd, data_root, timeout=180):
     env = dict(os.environ)
     env["AUTO7Z_DATA_ROOT"] = str(data_root)
-    return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True,
-                          text=True, encoding="utf-8", errors="replace",
-                          timeout=timeout)
+    result = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, timeout=timeout)
+    return decoded_result(result)
 
 
 def test_repeat_no_overwrite():
@@ -218,6 +215,63 @@ def test_zip_bomb():
             safe_rmtree(base)
 
 
+def denied_output_verdict(result, src, languages, unchanged):
+    """只有确实拒写、无新产物且明确报告该失败的任务符合契约。"""
+    if (unchanged is not True or not isinstance(result, subprocess.CompletedProcess)
+            or type(result.returncode) is not int or result.returncode != 1
+            or result.stderr != "" or not isinstance(result.stdout, str)
+            or getattr(result, "timed_out", False) or getattr(result, "timeout", False) is True):
+        return False
+    lines = result.stdout.replace("\r\n", "\n").split("\n")
+    if any(text["Result_CompressDone"] in line for text in languages for line in lines[1:]):
+        return False
+    # TaskErrorForDisplay 将本例绝对路径收成 [path]；不能用其他失败、部分成功或取消冒充。
+    for text in languages:
+        expected = text["Err_OutputDirNotWritable"].format("[path]")
+        if lines == [text["Console_CompressStart"].format(src), text["ProcessWaiting"],
+                     text["Console_TaskFailed"].format(expected), ""]:
+            return True
+    return False
+
+
+def output_residue(src, data, languages):
+    """核实本例实际输出父目录、输入和 cwd；拒绝任何残留，不依赖后缀白名单判空。"""
+    ro = src.parent
+    plain(ro)
+    plain(src)
+    plain(data)
+    plain(src / "a.txt", False)
+    if (set(ro.parent.iterdir()) != {ro, data} or list(src.iterdir()) != [src / "a.txt"]
+            or (src / "a.txt").read_bytes() != b"readonly probe"):
+        return "工作根或输入已改变"
+    for folder in ro.iterdir():
+        if folder == src:
+            continue
+        if not any(re.fullmatch(re.escape(src.name + "_" + text["FolderTag_Compress"] + "_")
+                                + r"[A-Za-z0-9-]{16}", folder.name) for text in languages):
+            return "只读目录有意外条目"
+        plain(folder)
+        # .tar.gz/.bz2/.xz 仅可作输入；与错名、空目录、非首卷一样，均不能放行。
+        for item in folder.iterdir():
+            match = re.fullmatch(re.escape(src.name) + r"(\.7z|\.zip|\.tar(?:\.zst)?)(\.[0-9]{3,})?",
+                                 item.name, re.IGNORECASE)
+            if match:
+                plain(item, False)
+                return "发现归档或分卷: " + match[0]
+        return "只读目录残留任务目录或异常产物"
+    return ""
+
+
+def write_denied(ro):
+    # 仅独占新建失败且 Win32 明确拒绝访问才算触发。能创建时由原有整例收尾处理。
+    try:
+        probe = (ro / "probe_write.txt").open("xb")
+    except PermissionError as error:
+        return getattr(error, "winerror", None) == 5
+    probe.close()
+    return False
+
+
 def test_unwritable_output():
     """输出目录不可写时必须给出明确失败，不能静默成功。
 
@@ -233,6 +287,7 @@ def test_unwritable_output():
        要验证只读，必须把**输入目录本身**放进只读位置，
        让产品不得不在那里建随机子目录 —— 那时写入才会真被拒绝。
     """
+    languages = [language_text(ROOT, lang) for lang in LANGUAGES]
     base = Path(tempfile.mkdtemp(prefix="Auto7zTest_ro_"))
     ro = None
     try:
@@ -251,50 +306,46 @@ def test_unwritable_output():
         r = subprocess.run(["icacls", str(ro), "/deny", rule],
                            capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
-            record("只读目录测试", True,
-                   "icacls 未能设置拒绝规则，跳过（未计入失败）: %s"
-                   % (r.stdout + r.stderr).strip()[:120])
+            record("只读目录测试", None, "拒绝规则设置失败，退出码 %d" % r.returncode)
             return
 
-        # 先证明确实不可写，否则后面全是假的
-        probe = ro / "probe_write.txt"
-        try:
-            probe.write_text("probe", encoding="utf-8")
-            probe.unlink(missing_ok=True)
-            record("只读目录测试", True,
-                   "环境仍允许写入（可能是管理员会话），跳过（未计入失败）")
+        if not write_denied(ro):
+            record("只读目录测试", None, "未能证实创建文件被拒绝")
             return
-        except OSError:
-            pass   # 预期：写不进去
 
         r = run([str(EXE), "-z", str(src)], base, data, timeout=120)
-        out = (r.stdout or "") + (r.stderr or "")
-
-        # 只读容器下列表里不应出现新归档
-        arcs = [p for p in ro.rglob("*") if p.is_file()
-                and p.name.lower().endswith((".7z", ".zip", ".tar", ".001"))]
-        claims_success = ("压缩完成" in out) and r.returncode == 0
-
-        if arcs:
-            record("只读目录：有产物时任务确实成功", claims_success,
-                   "产物 %d 个，退出码 %d" % (len(arcs), r.returncode))
-        else:
-            record("只读目录：无产物时不谎报成功", not claims_success,
-                   "退出码 %d，%s" % (r.returncode,
-                                    "未谎报成功" if not claims_success
-                                    else "声称「压缩完成」但无产物"))
+        residue = output_residue(src, data, languages)
+        ok = denied_output_verdict(r, src, languages, residue == "")
+        record(READONLY_CASE, ok, residue or "退出码 %s" % r.returncode)
+    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as error:
+        record("只读目录测试", False, "调用或取证失败: " + type(error).__name__)
     finally:
         if ro is not None and ro.exists():
             rule = "%s:(W)" % os.environ.get("USERNAME", "")
-            subprocess.run(["icacls", str(ro), "/remove:d", rule],
-                           capture_output=True, text=True, timeout=60)
+            restored = subprocess.run(["icacls", str(ro), "/remove:d", rule],
+                                      capture_output=True, text=True, timeout=60)
+            if restored.returncode != 0:
+                record("只读目录收尾", None, "拒绝规则撤销未确认")
         if base.exists() and base.name.startswith("Auto7zTest_ro_"):
             safe_rmtree(base)
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    global EXE
+    ap = argparse.ArgumentParser(allow_abbrev=False)
+    ap.add_argument("--config", choices=BUILDS)
+    ap.add_argument("--app", type=Path)
     a = ap.parse_args()
+    try:
+        if EXE is not None and a.app is not None and EXE != a.app:
+            raise ValueError("映像冲突")
+        EXE, _, temp = checked_image(ROOT, a.config, a.app or EXE)
+        if Path(tempfile.gettempdir()) != temp:
+            raise RuntimeError("临时根不匹配")
+    except (OSError, RuntimeError, ValueError) as error:
+        print("NOT_VERIFIED: 映像或隔离检查失败", type(error).__name__)
+        return 2
+    results.clear()
 
     print("=" * 80)
     print("覆盖行为与资源保护测试")
@@ -313,18 +364,26 @@ def main():
     print("\n=== 四、输出目录不可写时明确失败 ===")
     test_unwritable_output()
 
-    passed = sum(1 for _, ok, _ in results if ok)
-    failed = len(results) - passed
+    return summary(results)
+
+
+def summary(results):
+    passed = sum(ok is True for _, ok, _ in results)
+    unverified = sum(ok is None for _, ok, _ in results)
+    failed = len(results) - passed - unverified
     print()
     print("=" * 80)
-    print("覆盖/资源保护测试汇总: %d 项, 通过 %d, 失败 %d"
-          % (len(results), passed, failed))
+    print("覆盖/资源保护测试汇总: %d 项, 通过 %d, 失败 %d, NOT_VERIFIED %d"
+          % (len(results), passed, failed, unverified))
     print("=" * 80)
-    if failed:
+    if failed or unverified:
         for name, ok, detail in results:
             if not ok:
                 print("  - %s  %s" % (name, detail))
-        return 1
+        return 1 if failed else 2
+    if sum(name == READONLY_CASE for name, _, _ in results) != 1:
+        print("NOT_VERIFIED: 只读目录实测记录缺失或重复")
+        return 2
     print("全部通过 ✓")
     return 0
 

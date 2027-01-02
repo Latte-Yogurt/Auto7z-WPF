@@ -42,6 +42,7 @@ from pathlib import Path
 
 from projectpaths import project_root
 from safe_ops import safe_rmtree
+from probe_output import decoded_result
 
 ROOT = project_root()
 PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
@@ -133,10 +134,11 @@ def decrypt_config(data_root):
 def run(cmd, cwd, data_root, stdin_text=None, timeout=240):
     env = dict(os.environ)
     env["AUTO7Z_DATA_ROOT"] = str(data_root)
-    return subprocess.run(cmd, cwd=str(cwd), env=env,
-                          input=stdin_text,
-                          capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=timeout)
+    # 保留原来 text=True 的 Windows 换行转换和 UTF-8 输入，不让它解码输出。
+    data = None if stdin_text is None else stdin_text.replace("\n", os.linesep).encode("utf-8", "replace")
+    result = subprocess.run(cmd, cwd=str(cwd), env=env, input=data,
+                            capture_output=True, timeout=timeout)
+    return decoded_result(result)
 
 
 def find_archive(root, exclude=()):

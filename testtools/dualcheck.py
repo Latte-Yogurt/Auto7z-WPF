@@ -29,7 +29,6 @@ Debug 全绿不代表 Release 能用。
 任何一项失败即整体失败。
 """
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -46,6 +45,7 @@ BUILDS = ("Debug", "Release")
 sys.path.insert(0, str(HERE))
 from run_lock import guard_test_run  # noqa: E402
 from conout import decode_product_output
+from regression_evidence import DUAL_BUILDS, DUAL_PLAN, dual_complete, missing_builds, suite_evidence
 guard_test_run(Path(__file__).name)
 
 
@@ -128,28 +128,14 @@ def run_suite(script, build, timeout):
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               timeout=timeout)
     except subprocess.TimeoutExpired:
-        return False, "超时（%d 秒）" % timeout, ""
+        return None, "超时（%d 秒）" % timeout
     out = decode_product_output(proc.stdout)[0]
-    return proc.returncode == 0, out, out
-
-
-def parse_summary(script, out):
-    if script == "run_regress.py":
-        m = re.search(r"回归测试汇总: (\d+) 项, 失败 (\d+) 项", out)
-    elif script == "run_system_test.py":
-        m = re.search(r"系统测试汇总: (\d+) 项, 失败 (\d+) 项", out)
-    else:
-        m = re.search(r"合计 (\d+) 项：通过/完成 (\d+)，失败 (\d+)", out)
-        if m:
-            return "%s/%s 通过" % (m.group(2), m.group(1)), int(m.group(3))
-    if not m:
-        return None, None
-    return "%s/%s 通过" % (int(m.group(1)) - int(m.group(2)), m.group(1)), int(m.group(2))
+    return proc.returncode, out
 
 
 def main():
     print("=" * 78)
-    print("双构建总验证：Debug 与 Release 全套通过")
+    print("双构建总验证：Debug 与 Release")
     print("=" * 78)
 
     suites = [
@@ -158,14 +144,32 @@ def main():
         ("run_cs_probes.py", "C# 探针", 1200),
     ]
 
-    total = passed = failed = 0
+    ledger = []
     problems = []
+
+    def record(build, script, label, rc, out):
+        result = suite_evidence(build, script, rc, out)
+        ledger.append(((build, script), result))
+        if result is not None:
+            print("  OK   %-12s 通过/完成 %d，跳过 %d" % (label, *result))
+        else:
+            reason = "超时" if rc is None else "退出码=%s，失败或证据不完整" % rc
+            first = next((s for s in out.splitlines() if '[失败]' in s or '[未执行]' in s or '[BLOCKED_SAFE]' in s), '')
+            msg = reason + (" | " + first.strip()[:100] if first else "")
+            print("  !!   %-12s %s" % (label, msg))
+            problems.append((build, label, msg))
+
+    # Refuse before any cleanup or child scheduling, even for an empty build list.
+    missing = missing_builds(PROJECT)
+    if missing or BUILDS != DUAL_BUILDS:
+        print("NO EVIDENCE: 构建缺失或计划异常：%s" % ', '.join(missing))
+        return 1
 
     for build in BUILDS:
         exe = PROJECT / "bin" / build / "Auto7z.exe"
         if not exe.is_file():
-            print("\n--- %s：跳过（未构建：%s 不存在）---" % (build, exe.name))
-            continue
+            print("NO EVIDENCE: %s 构建已不可用" % build)
+            return 1
 
         print("\n" + "=" * 78)
         print("【%s】%s" % (build, exe))
@@ -175,22 +179,7 @@ def main():
             kill_strays()
             clear_portable_leftover(build)
 
-            ok, *rest = run_suite(script, build, timeout)
-            out = rest[-1]
-            detail, fail_count = parse_summary(script, out)
-
-            total += 1
-            if ok and fail_count == 0:
-                passed += 1
-                print("  OK   %-12s %s" % (label, detail or "完成"))
-            else:
-                failed += 1
-                fails = re.findall(r"^\s*\[失败\]\s+(.+)$", out, re.M)
-                msg = detail or "退出码非 0"
-                if fails:
-                    msg += " | 首项失败: " + fails[0].strip()[:50]
-                print("  !!   %-12s %s" % (label, msg))
-                problems.append((build, label, msg))
+            record(build, script, label, *run_suite(script, build, timeout))
 
     # 历史脚本聚合（内部已含两个构建）
     print("\n" + "=" * 78)
@@ -208,31 +197,26 @@ def main():
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               timeout=3600)
         out = decode_product_output(proc.stdout)[0]
-        m = re.search(r"共 (\d+) 项，通过 (\d+)，失败 (\d+)", out)
-        total += 1
-        if proc.returncode == 0 and m and m.group(3) == "0":
-            passed += 1
-            print("  OK   历史脚本     %s/%s 通过（Debug+Release）" % (m.group(2), m.group(1)))
-        else:
-            failed += 1
-            msg = ("%s/%s 通过" % (m.group(2), m.group(1))) if m else "退出码非 0"
-            print("  !!   历史脚本     %s" % msg)
-            problems.append(("both", "历史脚本", msg))
+        record('both', 'legacy_suites.py', '历史脚本', proc.returncode, out)
     except subprocess.TimeoutExpired:
-        failed += 1
-        print("  !!   历史脚本     超时")
-        problems.append(("both", "历史脚本", "超时"))
+        record('both', 'legacy_suites.py', '历史脚本', None, '')
 
     print("\n" + "=" * 78)
-    print("共 %d 项，通过 %d，失败 %d" % (total, passed, failed))
-    if failed:
+    print("计划 %d 项，记录 %d 项，失败 %d" % (len(DUAL_PLAN), len(ledger), len(problems)))
+    if not dual_complete(ledger):
+        if tuple(key for key, _ in ledger) != DUAL_PLAN:
+            print("NO EVIDENCE: 套件记录缺失、重复或顺序错误")
         print("\n失败明细：")
         for build, label, msg in problems:
             print("  [%s] %s: %s" % (build, label, msg))
         print("FAIL")
         return 1
-    print("Debug 与 Release 两个构建全部通过")
-    print("PASS")
+    skipped = sum(result[1] for _, result in ledger)
+    if skipped:
+        print("双构建调度完成，跳过 %d 项（不计通过）" % skipped)
+    else:
+        print("Debug 与 Release 两个构建全部通过")
+        print("PASS")
     return 0
 
 

@@ -94,7 +94,78 @@ def path_probe_ok(returncode, stdout, path):
         'LOADED', 'PATH_OK=True', f'GOT_LEN={size} EXPECT_LEN={size}']
 
 
-def _managed(state, mover):
+def _registration_source(code):
+    # _code has removed comments. A string example cannot supply a missing guard.
+    literals = r'''@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' '''
+    return re.sub(literals, lambda m: m[0] if m[0] == '"Extract"' else '""', code, flags=re.S | re.X)
+
+
+def registration_delegates(state):
+    # Check complete forwarding bodies, not just the presence of a protected but unused Core.
+    state = _registration_source(_code(state))
+    return (_method(state, 'TryMarkTaskStartedWithFormat') ==
+            'publicstaticboolTryMarkTaskStartedWithFormat(stringoutputDirectory,stringarchiveFormat,stringoperation)'
+            '{returnTryRegisterTask(outputDirectory,archiveFormat,operation,null);}' and
+            _method(state, 'TryRegisterTask') ==
+            'internalstaticboolTryRegisterTask(stringoutputDirectory,stringarchiveFormat,stringoperation,stringarchiveName)'
+            '{returnTryRegisterTaskCore(outputDirectory,archiveFormat,operation,archiveName,false);}' and
+            _method(state, 'TryRegisterExtraction') ==
+            'internalstaticboolTryRegisterExtraction(stringoutputDirectory,stringarchiveFormat)'
+            '{returnTryRegisterTaskCore(outputDirectory,archiveFormat,"Extract",null,true);}')
+
+
+def _registration_lock(state):
+    lock = _method(state, 'TryCreateLock')
+    # Leave the exclusive stream open for rollback on the same handle, never reopen by path.
+    lock = re.sub(r',[1-9]\d*,(?=FileOptions\.None\)|true\))', ',size,', lock)
+    write = ('stringpath=LockFilePath;if(!FileSystemHelper.IsWithinFilesystemBoundary(path,AppPaths.DataDirectory))returnfalse;'
+             'using(varfs=newFileStream(path,FileMode.CreateNew,FileSystemRights.Write|FileSystemRights.Delete,'
+             'FileShare.None,size,FileOptions.None)){SafeFileHandlehandle=fs.SafeFileHandle;try{'
+             'using(varwriter=newStreamWriter(fs,_utf8NoBom,size,true)){foreach(stringlineinlines)writer.WriteLine(line);'
+             'writer.Flush();}fs.Flush(true);}')
+    rollback = ('catch{byteremove=1;if(!SetFileInformationByHandle(handle,FileSystemHelper.FileDispositionInfo,refremove,1))'
+                'LogService_Write("",LogService.ErrorLevel.Warning);throw;}}')
+    return (lock.count('newFileStream(') == lock.count('SetFileInformationByHandle(') == lock.count('returntrue;') == 1
+            and 'File.Delete(' not in lock and '#if' not in lock
+            and write + rollback + 'owner=newJobLockSnapshot(lines);returntrue;' in lock)
+
+
+def _registration_order(state, seven):
+    if not registration_delegates(state):
+        return False
+    state = _registration_source(state)
+    task = _method(state, 'TryRegisterTaskCore')
+    extract = _method(_registration_source(seven), 'TryPrepareExtractOutputForTask')
+    # A path precheck alone cannot reserve the directory. Require exclusive leaf creation,
+    # pinning and the empty-directory check before the only active publication.
+    exclusive = ('if(newExtraction){using(DataFileGuard.PinExistingDirectory('
+                 'FileSystemHelper.GetDirectoryNameLongPathSafe(outputDirectory))){'
+                 'if(!CreateDirectoryW(outputDirectory,IntPtr.Zero))thrownewIOException("");'
+                 'extractionPin=DataFileGuard.PinExistingDirectory(outputDirectory);}'
+                 'if(Directory.GetFileSystemEntries(outputDirectory).Length!=0)thrownewIOException("");}')
+    # Normalize only the warning call, so a later unrelated return cannot satisfy a failure branch.
+    task = re.sub(r'LogService_Write\([^;{}]*,LogService\.ErrorLevel\.Warning\);', '', task)
+    return (_ordered(extract, 'if(!TaskStateService.TryRegisterExtraction(safeFolder,archiveFormat)){',
+                     'returnfalse;}destinationDirectory=safeFolder;returntrue;}')
+            and all(task.count(call) == 1 for call in ('MigrationGate.TryEnterWrite(', 'TryCreateLock(', 'CreateDirectoryW(', 'WriteState(',
+                                                       'WriteOwnerMarker(', 'MigrationGate.ExitWrite(', 'returntrue;'))
+            and '#if' not in task and task.count('newExtraction') == 5 and _registration_lock(state) and _ordered(task,
+        'if(!MigrationGate.TryEnterWrite()){returnfalse;}', 'try{using(varmutex=AcquireMutex()){if(mutex==null){returnfalse;}',
+        'if(!StatePathsSafe(root)||!FileSystemHelper.IsWithinFilesystemBoundary(LockFilePath,root)'
+        '||!FileSystemHelper.IsWithinFilesystemBoundary(OwnerMarkerPath(outputDirectory),outputDirectory)){'
+        'returnfalse;}if(newExtraction&&!ConfirmedMissing(outputDirectory))returnfalse;',
+        'RecoverUnderLock();if(!TryCreateLock(outJobLockSnapshotowner)){returnfalse;}',
+        exclusive + 'registering.ActivePublished=WriteState(StateActive,jobId,outputDirectory,owner.JobStartedAt,'
+        'archiveFormat,operation);if(!registering.ActivePublished||!MatchesActiveState(registering)){',
+        'returnfalse;}if(!WriteOwnerMarker(outputDirectory,jobId,archiveName)){',
+        'if(TryCommitPendingFinish(registering)&&!newExtraction)TryDeleteEmptyGeneratedDirectory(outputDirectory);',
+        'returnfalse;}if(!HasOwnerMarker(outputDirectory,jobId)){', 'returnfalse;}}', 'returntrue;}',
+        'if(TryCommitPendingFinish(registering)&&registering.ActivePublished&&!newExtraction)'
+        'TryDeleteEmptyGeneratedDirectory(outputDirectory);',
+        'finally{extractionPin?.Dispose();MigrationGate.ExitWrite();}}'))
+
+
+def _managed(state, mover, seven):
     scope = _method(state, 'SelectCleanupScope')
     ordinary = _method(state, 'CleanupFailedCompression')
     crash = _method(state, 'CleanupConfirmedResidue')
@@ -115,11 +186,13 @@ def _managed(state, mover):
         'if(verdict==ProductSetVerdict.Complete)', 'return;}',
         'if(verdict==ProductSetVerdict.Unknown)', 'return;}', 'DeleteOutputDirectory(outputDir,jobId)') and (
         'DeleteOutputDirectoryCore(outputDirectory,jobId,CleanupOrigin.Crash)' in _method(state, 'DeleteOutputDirectory'))
-    orphan = _method(state, 'CleanupOrphanFilesOnly')
-    yield 'DL-13 top-level only', _ordered(orphan, 'Directory.GetFiles(directory);',
-        'if(!IsIncompleteWriteArtifact(name)&&!IsSplitArchiveVolumeArtifact(name))continue;',
-        '!FileSystemHelper.IsWithinFilesystemBoundary(file,directory)',
-        'FileSystemHelper.ExistsAsReparsePoint(file))continue;', 'File.Delete(file);') and _ordered(
+    orphan = _method(_registration_source(state), 'CleanupOrphanFilesOnly')
+    yield 'DL-13 top-level only', orphan.count('File.Delete(') == 1 and _ordered(orphan,
+        'files=Directory.GetFiles(directory);',
+        'foreach(stringfileinfiles){stringname=Path.GetFileName(file);'
+        'if(!IsIncompleteWriteArtifact(name)&&!IsSplitArchiveVolumeArtifact(name))continue;matched++;'
+        'if(!FileSystemHelper.IsWithinFilesystemBoundary(file,directory)'
+        '||FileSystemHelper.ExistsAsReparsePoint(file)){skipped++;continue;}try{File.Delete(file);') and _ordered(
         _method(state, 'HasVolumeSuffix'), 'if(number.Length!=3)returnfalse;', "if(c<'0'||c>'9')returnfalse;")
     yield 'C09-02 temp identity', _ordered(_method(state, 'CheckStateTemp'),
         'info.Links!=1||info.Volume==0||(info.IndexHigh|info.IndexLow)==0',
@@ -129,11 +202,7 @@ def _managed(state, mover):
         'CheckStateTemp(identity,tmp,allowedRoot)', 'CreateFileW(tmp,genericWrite,0,',
         'CheckStateTemp(handle,tmp,allowedRoot,original);', 'newFileStream(handle,FileAccess.Write)',
         'fs.SetLength(0);', 'fs.Write(', 'CheckStateTemp(current,tmp,allowedRoot,original);', 'File.Replace(')
-    yield 'C09-03 registration order', _ordered(_method(state, 'TryRegisterTask'),
-        'if(!StatePathsSafe(root)||!FileSystemHelper.IsWithinFilesystemBoundary(LockFilePath,root)',
-        '||!FileSystemHelper.IsWithinFilesystemBoundary(OwnerMarkerPath(outputDirectory),outputDirectory))',
-        'returnfalse;}', 'RecoverUnderLock();', 'TryCreateLock(', 'WriteState(StateActive,',
-        '!MatchesActiveState(registering)', 'WriteOwnerMarker(outputDirectory,jobId,archiveName)')
+    yield 'C09-03 registration order', _registration_order(state, seven)
     delete = _method(mover, 'DeleteSourceTree')
     yield 'C10-01 fail fast', _ordered(delete,
         'if(!copied.Files.TryGetValue(file,outreceipt)||!IsSafeToRemoveSourceFile(file,targetFile)',
@@ -154,7 +223,7 @@ def checks():
     services = root / 'Auto7z_WPF' / 'Auto7z_WPF' / 'Services'
     native = root / 'Auto7zShell' / 'src' / 'ShellExtension.cpp'
     yield from _managed(*(_code((services / name).read_text(encoding='utf-8'))
-                          for name in ('TaskStateService.cs', 'DataDirectoryMover.cs')))
+                          for name in ('TaskStateService.cs', 'DataDirectoryMover.cs', 'SevenZipService.cs')))
     for name, ok in native_capacity_checks(_code(native.read_text(encoding='utf-8'))):
         yield 'B6 ' + name, ok
     path = 'A\U0001f4e6'

@@ -48,6 +48,7 @@ def decode_console_output(data):
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from safe_ops import SafeTemp, safe_rmtree, UnsafeDeleteError
+from probe_output import combined_output, decode_streams
 
 # 数据目录改道必须在导入 config_guard **之前**：配置路径是在那一刻按环境变量算出来的。
 # 不先改道的话，本套件改的是 %LOCALAPPDATA%\Auto7z 里用户自己那份配置，
@@ -406,22 +407,18 @@ def run_capture(args, wait=6.0):
     stdin 要断开: 程序等"是否合并"的回答时读的是控制台,
     不给输入它就一直等着, 整个测试就卡住了。
 
-    编码不能写死: 产品输出跟着控制台代码页走（936 -> GBK, chcp 65001 -> UTF-8），
-    固定按 gbk 解会把 UTF-8 控制台上的中文断言全变成假失败。
+    产品两路管道独立验证；tasklist 的本地代码页只用于外部命令。
     """
     kill_running()
     try:
         out = subprocess.run([APP] + list(args), stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
                              timeout=wait, env=PRODUCT_ENV)
-        return decode_console_output(out.stdout)
     except subprocess.TimeoutExpired as e:
-        raw = e.stdout or b""
-        if isinstance(raw, bytes):
-            raw = decode_console_output(raw)
-        return raw
+        return "".join(decode_streams(e.stdout or b"", e.stderr or b""))
     except Exception:
         return ""
+    return combined_output(out)
 
 
 def sha256_of(p):

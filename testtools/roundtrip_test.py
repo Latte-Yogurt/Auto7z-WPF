@@ -41,6 +41,7 @@ from pathlib import Path
 
 from projectpaths import project_root
 from safe_ops import safe_rmtree
+from probe_output import decoded_result
 
 ROOT = project_root()
 
@@ -135,9 +136,8 @@ def build_corpus(target, rng):
 def run(cmd, cwd, data_root, timeout=300):
     env = dict(os.environ)
     env["AUTO7Z_DATA_ROOT"] = str(data_root)
-    return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True,
-                          text=True, encoding="utf-8", errors="replace",
-                          timeout=timeout)
+    result = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, timeout=timeout)
+    return decoded_result(result)
 
 
 def one_round(idx, rng):

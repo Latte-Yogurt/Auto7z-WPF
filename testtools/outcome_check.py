@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
 from safe_ops import safe_rmtree
-from conout import decode_product_output
+from probe_output import combined_output
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
@@ -75,7 +75,7 @@ def prep(tag, **over):
 def run(args, env, cwd, timeout=180):
     try:
         p = subprocess.run([EXE] + args, capture_output=True, env=env, cwd=cwd, timeout=timeout)
-        return p.returncode, decode_product_output((p.stdout or b"") + (p.stderr or b""))[0]
+        return p.returncode, combined_output(p)
     except subprocess.TimeoutExpired:
         return None, "(超时)"
 
@@ -121,7 +121,7 @@ def main():
     #
     # 现在：ps1 只打开独占句柄并保持到我们放行为止；
     # 产品由 Python 直接调（T-02 已给它补上 stdin=DEVNULL），
-    # 拿到的是原始字节 → 交给 conout 自适应解码；退出码直接用 returncode。
+    # 两路产品输出在合并文案前分别校验，退出码仍直接用 returncode。
     lock_ps = os.path.join(w2, "_lock.ps1")
     release_flag = os.path.join(w2, "_release.flag")
     open(lock_ps, "w", encoding="utf-8").write(
@@ -176,7 +176,7 @@ def main():
             locker.wait(timeout=10)
         except Exception:
             locker.kill()
-    out2 = decode_product_output((proc.stdout or b"") + (proc.stderr or b""))[0]
+    out2 = combined_output(proc)
     rc2 = proc.returncode
 
     has_partial_line = "未完全成功" in out2 or "部分文件被跳过" in out2

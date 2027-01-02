@@ -40,26 +40,115 @@ ACCESSORS = (
 )
 
 
-def load_language_keys(project):
+def load_language_keys(project, values=None):
     lang_dir = project / "Resources" / "Languages"
     if not lang_dir.is_dir():
         return {}
-    return {
-        f.stem: set(re.findall(r'x:Key="([^"]+)"', f.read_text(encoding="utf-8-sig", errors="replace")))
-        for f in sorted(lang_dir.glob("*.xaml"))
-    }
+    result = {}
+    attr = '{http://schemas.microsoft.com/winfx/2006/xaml}Key'
+    for path in sorted(lang_dir.glob('*.xaml')):
+        entries = [(node.get(attr), node.text or '') for node in ET.parse(path).getroot() if attr in node.attrib]
+        table = dict(entries)
+        if not table or len(table) != len(entries):
+            raise ValueError(path.name + '：语言词典为空或顶层键重复')
+        result[path.stem] = set(table)
+        if values is not None:
+            values[path.stem] = table
+    return result
 
 
-def load_used_keys(project):
-    used = {}
-    pattern = re.compile(r'\b(?:' + "|".join(ACCESSORS) + r')\s*\(\s*"([^"]+)"')
-    for cs in project.rglob("*.cs"):
-        if any(part in ("obj", "objgui", "bin") for part in cs.parts):
+# DataDirectoryMover 把键、兜底和参数保存到 MigrationWarning，闸外才经委托取词。
+# 只认此源文件里的两个助手，不能把分隔符、兜底、注释或其他方法中的普通字符串当成键。
+_WARNING_SLOTS = {'SetWarning': 0, 'PrependWarning': 1}
+_CS_TOKEN = re.compile(r'''//[^\r\n\x85\u2028\u2029]*|/\*[\s\S]*?\*/|(?:\$@|@\$|@)"(?:""|[^"])*"|'''
+                       r'''\$?"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\w+|\S''')
+
+
+def _arguments(tokens, start):
+    # 分离最外层逗号。括号、索引、初始化器与字符串中的逗号仍属于原参数。
+    pairs = {'(': ')', '[': ']', '{': '}'}
+    stack, args = [], [[]]
+    for i in range(start, len(tokens)):
+        token = tokens[i][0]
+        if token == ')' and not stack:
+            return args
+        if token == ',' and not stack:
+            args.append([])
             continue
-        for lineno, line in enumerate(
-                cs.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1):
-            for match in pattern.finditer(line):
-                used.setdefault(match.group(1), []).append("%s:%d" % (cs.name, lineno))
+        if token in pairs:
+            stack.append(pairs[token])
+        elif token in (')', ']', '}') and (not stack or token != stack.pop()):
+            break
+        args[-1].append(token)
+    raise ValueError('取键调用括号不匹配')
+
+
+def code_keys(text, location, accessors=ACCESSORS, *, migration=False):
+    """返回（键、取用点、迁移格式信息或 None）；只处理可静态确定的字面量。"""
+    if not migration and not any(name in text for name in accessors):
+        return
+    tokens = [m for m in _CS_TOKEN.finditer(text) if not m[0].startswith(('//', '/*'))]
+    if migration and any(m[0] == '#' for m in tokens):
+        raise ValueError(location + '：迁移调用含未核对的预处理指令')
+    for i, match in enumerate(tokens[:-1]):
+        name = match[0]
+        indirect = migration and name in _WARNING_SLOTS
+        if not (indirect or name in accessors) or tokens[i + 1][0] != '(':
+            continue
+        if i and tokens[i - 1][0] == 'void':
+            continue  # 方法声明
+        if indirect and i >= 2 and tokens[i - 1][0] == '.' and tokens[i - 2][0] != 'DataDirectoryMover':
+            continue  # 其他类型的同名方法不是迁移委托。
+        site = '%s:%d' % (location, text.count('\n', 0, match.start()) + 1)
+        args = _arguments(tokens, i + 2)
+        if name == 'SetResourceReference':
+            if len(args) == 2 and re.fullmatch(
+                    r'(?:\w+\.)?(?:Text|ToolTip|Name|HelpText|ItemStatus|Content)Property', ''.join(args[0])):
+                # 仅识别直接值和条件表达式的结果；不把条件中的比较字符串算作资源键。
+                expr = args[1]
+                for pos, token in enumerate(expr):
+                    if (token.startswith(('"', '@"')) and (not pos or expr[pos - 1] in ('?', ':', '('))
+                            and (pos + 1 == len(expr) or expr[pos + 1] in (':', ')'))):
+                        yield token.removeprefix('@')[1:-1], site, None
+            continue
+        slot = _WARNING_SLOTS[name] if indirect else int(name == 'SetToolTip')
+        key = args[slot] if slot < len(args) else []
+        if len(key) != 1 or not key[0].startswith(('"', '@"')):
+            if indirect:
+                raise ValueError(site + '：迁移键不是指定槽位的单个字面量')
+            continue
+        detail = None
+        if indirect:
+            fallback = args[slot + 1] if slot + 1 < len(args) else []
+            if (len(fallback) != 1 or not fallback[0].startswith(('"', '@"')) or not all(args)):
+                raise ValueError(site + '：迁移兜底或实参无法静态核对')
+            detail = (fallback[0].removeprefix('@')[1:-1], len(args) - slot - 2)
+        yield key[0].removeprefix('@')[1:-1], site, detail
+
+
+def warning_problems(warnings, values):
+    # 当前契约是无格式修饰的编号槽，每个实参各一次；允许译文换序和成对转义花括号。
+    for key, site, (fallback, count) in warnings:
+        templates = {'fallback': fallback, **{lang: table.get(key) for lang, table in values.items()}}
+        for name, text in templates.items():
+            if text is None:
+                continue  # 三语缺键由各自的差集检查报告。
+            tokens = re.findall(r'\{\{|\}\}|\{[0-9]+\}|[{}]', text)
+            slots = sorted(t[1:-1] for t in tokens if t not in ('{{', '}}'))
+            if not text.strip() or slots != sorted(map(str, range(count))):
+                yield f'{site} {name} {key}：占位符与 {count} 个迁移实参不符'
+
+
+def load_used_keys(project, warnings=None):
+    used = {}
+    for cs in project.rglob("*.cs"):
+        if any(part in ("obj", "objgui", "objwatchdog", "bin", "publish") for part in cs.relative_to(project).parts):
+            continue
+        mover = cs == project / 'Services' / 'DataDirectoryMover.cs'
+        for key, site, detail in code_keys(cs.read_text(encoding='utf-8-sig'), cs.name, migration=mover):
+            used.setdefault(key, []).append(site)
+            if detail is not None and warnings is not None:
+                warnings.append((key, site, detail))
     return used
 
 
@@ -199,8 +288,13 @@ def resolve_source_dir(arg):
 
 def main():
     project = resolve_source_dir(sys.argv[1] if len(sys.argv) > 1 else None)
-    lang = load_language_keys(project)
-    used = load_used_keys(project)
+    values, warnings = {}, []
+    try:
+        lang = load_language_keys(project, values)
+        used = load_used_keys(project, warnings)
+    except (ValueError, OSError, ET.ParseError) as error:
+        print('!! 无法核对词典或取键调用：', error)
+        return 1
 
     print("=" * 70)
     print("资源键完整性检查")
@@ -214,6 +308,9 @@ def main():
     problems = []
 
     print("\n--- 三语词典两两一致 ---")
+    for missing_name in sorted({'zh-CN', 'zh-TW', 'en-US'} - lang.keys()):
+        problems.append('缺少词典 ' + missing_name)
+        print('  !!', problems[-1])
     for name, keys in lang.items():
         print("  %-6s %d 键" % (name, len(keys)))
     names = sorted(lang)
@@ -227,7 +324,10 @@ def main():
 
     print("\n--- 代码取用键 ⊆ 词典键 ---")
     all_keys = set().union(*lang.values())
-    missing = sorted(set(used) - all_keys)
+    missing = sorted(set(used) - set.intersection(*lang.values()))
+    for problem in warning_problems(warnings, values):
+        problems.append(problem)
+        print('  !!', problem)
     if missing:
         for key in missing:
             problems.append("缺失键 " + key)

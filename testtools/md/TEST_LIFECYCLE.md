@@ -10,7 +10,7 @@
 >
 > **Run only approved items for which you can prove isolation and ownership.** If any prerequisite is unmet, record `BLOCKED_SAFE`, the reason and what was not run. Static checks, substitute drivers and historical results must not stand in for a run of the original entry point.
 
-These rules apply to the official release of Auto7z 2.6.0. Earlier checks were limited in scope. Read the entry-point restrictions in section 5 first, then use the checklist in section 6. See the [test tool guide](README.md) in this directory for the inventory. Script paths below are relative to `testtools/`.
+These rules apply to Auto7z 2.6.1. Earlier checks were limited in scope. Read the entry-point restrictions in section 5 first, then use the checklist in section 6. See the [test tool guide](README.md) in this directory for the inventory. Script paths below are relative to `testtools/`.
 
 ## 1. Three phases of a test run
 
@@ -121,7 +121,7 @@ Never take over old directories by forcing a reset or applying a migration in `t
 | Entry point | Current source behavior and limits |
 |---|---|
 | `run_all_tests.py` | Registers 22 suites. `--only` selects suites, not cases. When repeated, each group is validated and the last group takes effect. An explicitly empty selection or any unknown name, even among valid names, returns 2 before locking. Zero scheduled results also returns 2. A missing script is marked `SKIP`. A nonzero exit from `run_bench.py` is marked `WARN`, not a blocking failure. Neither is a pass. |
-| `run_regress.py` / `run_system_test.py` | The `EXPECTED` counts are 59 and 20 result items, respectively. The regression check `t_no_ghost` distinguishes a missing registry key or value from an access failure. Permission errors and other access failures count as failures. |
+| `run_regress.py` / `run_system_test.py` | The `EXPECTED` counts are 61 (29 regular + 32 specialized) and 20 result items, respectively. The regression check `t_no_ghost` distinguishes a missing registry key or value from an access failure. Permission errors and other access failures count as failures. |
 | `run_cs_probes.py` | `EXPECTED = 34` includes `bench`: performance numbers are for reference, but a nonzero exit is a failure. Depending on the probe, the runner checks the exit code, structured output or a report in a separate directory. Teardown uses `finally`. For example, exit code 0 from `dataprobe` cannot mask a nonzero `InvokeCommand` HRESULT. Verdicts still depend on specific text formats and do not verify the full protocol or UI. |
 | `cs/build_all.py` | Identifies build candidates by directory and matching source filename. The historical count was 39; with `taskstatetmp_probe` there are now 40. The 34 scheduled items and 22 suites are unchanged. Directory counts, existing executables on disk, scheduled result items and actual invocations are not interchangeable. |
 
@@ -178,7 +178,7 @@ L5 statically checks the AST structure for environment installation, startup rol
 >
 > **只运行已批准且能证明隔离与归属的项目。** 任一条件不满足，记录 `BLOCKED_SAFE`、原因与未执行范围；不得以静态检查、替代驱动或历史成绩代替原入口实测。
 
-本规范适用于 Auto7z 2.6.0 正式版。既往验证只覆盖部分场景。先查第五节的入口限制，再按第六节核对。工具清单见同目录的[测试工具说明](README.md)。下文脚本路径相对 `testtools/`。
+本规范适用于 Auto7z 2.6.1。既往验证只覆盖部分场景。先查第五节的入口限制，再按第六节核对。工具清单见同目录的[测试工具说明](README.md)。下文脚本路径相对 `testtools/`。
 
 ## 一、三个阶段（主框架）
 
@@ -289,7 +289,7 @@ L5 statically checks the AST structure for environment installation, startup rol
 | 入口 | 当前源码口径与限制 |
 |---|---|
 | `run_all_tests.py` | 注册 22 个套件。`--only` 选的是套件，不是用例；重复指定时逐组校验，最后一组生效。显式空集合、未知名或混有未知名在加锁前返回 2，调度零结果也返回 2。缺脚本记 `SKIP`；`run_bench.py` 非零退出记 `WARN`，不计作阻断性失败。两者都不等于通过。 |
-| `run_regress.py` / `run_system_test.py` | `EXPECTED` 分别为 59 / 20 个结果项。回归的 `t_no_ghost` 区分注册表键或值不存在与访问失败，权限或其他访问异常记失败。 |
+| `run_regress.py` / `run_system_test.py` | `EXPECTED` 分别为 61（29 项常规 + 32 项专项）/ 20 个结果项。回归的 `t_no_ghost` 区分注册表键或值不存在与访问失败，权限或其他访问异常记失败。 |
 | `run_cs_probes.py` | `EXPECTED = 34`，含 `bench`：性能值只供参考，但非零退出记失败。按探针核对退出码、结构化输出或独立目录中的报告，收尾有 `finally`。例如 `dataprobe` 不能以退出码 0 掩盖非零 `InvokeCommand` HRESULT。判定仍依赖具体文本格式，不是完整协议或界面验证。 |
 | `cs/build_all.py` | 按目录及同名源码识别构建候选，历史为 39 个目录；新增 `taskstatetmp_probe` 后为 40 个。34 个调度结果项和 22 个套件不变。目录数、磁盘已有 exe 数、调度结果项和实际执行次数不可互换。 |
 

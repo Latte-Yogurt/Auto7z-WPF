@@ -59,6 +59,7 @@ from run_lock import guard_test_run  # noqa: E402
 guard_test_run(Path(__file__).name)
 
 from safe_ops import SafeTemp, safe_rmtree  # noqa: E402
+from probe_output import combined_output, decode_streams
 
 from test_env import isolate_data_root  # noqa: E402
 DATA_ROOT = isolate_data_root("combo")
@@ -97,19 +98,6 @@ COMBO_TIMEOUT = 4 * 60 * 60
 
 def log(msg):
     diagnostics.out("[%s] %s" % (time.strftime("%H:%M:%S"), msg))
-
-
-def decode_console(raw):
-    if not raw:
-        return ""
-    for enc in ("utf-8", "gbk"):
-        try:
-            text = raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-        if "\ufffd" not in text:
-            return text
-    return raw.decode("gbk", "replace")
 
 
 def kill_products():
@@ -153,8 +141,8 @@ def via_shellmenu(gui, target, mode, env, timeout, guard):
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     guard.watch(proc)
     try:
-        proc.wait(timeout=timeout)
-        return proc.returncode, decode_console(proc.stdout.read())
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, "".join(decode_streams(stdout, stderr, "gui"))
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=20)
@@ -366,6 +354,7 @@ def scenario_faults(exe, gui, root, combo, guard):
     kill_products()
     r = subprocess.run([exe, "-z", str(work / "does_not_exist.bin")],
                        env=env, capture_output=True, timeout=300)
+    decode_streams(r.stdout, r.stderr)
     code = r.returncode
     if code == 0:
         problems.append("输入不存在却返回 0（应报失败）")
@@ -411,7 +400,7 @@ def scenario_faults(exe, gui, root, combo, guard):
     kill_products()
     r3 = subprocess.run([exe, "-z", str(probe)], env=env,
                         capture_output=True, timeout=600)
-    crash, reason = crash_verdict(r3.returncode, decode_console(r3.stdout))
+    crash, reason = crash_verdict(r3.returncode, combined_output(r3))
     if crash:
         problems.append("重启后崩溃：" + reason)
     elif r3.returncode != 0:
@@ -434,8 +423,9 @@ def scenario_faults(exe, gui, root, combo, guard):
     if combo.volume and combo.fmt != "tar":
         src2 = make_sample(work / "payload" / "vol.bin", 4)
         kill_products()
-        subprocess.run([exe, "-z", str(src2)], env=env,
-                       capture_output=True, timeout=900)
+        packed = subprocess.run([exe, "-z", str(src2)], env=env,
+                                capture_output=True, timeout=900)
+        decode_streams(packed.stdout, packed.stderr)
         vols = []
         for p in Path(work).rglob("*"):
             if p.is_file() and VOLUME_RE.search(p.name):
@@ -456,7 +446,7 @@ def scenario_faults(exe, gui, root, combo, guard):
             if firsts:
                 r4 = subprocess.run([exe, "-uz", str(firsts[0])], env=env,
                                     capture_output=True, timeout=900)
-                crash, reason = crash_verdict(r4.returncode, decode_console(r4.stdout))
+                crash, reason = crash_verdict(r4.returncode, combined_output(r4))
                 if crash:
                     problems.append("缺卷解压时崩溃：" + reason)
                 elif r4.returncode == 0:
@@ -469,7 +459,7 @@ def scenario_faults(exe, gui, root, combo, guard):
                 if only_second:
                     r5 = subprocess.run([exe, "-uz", str(only_second[0])], env=env,
                                         capture_output=True, timeout=900)
-                    crash, reason = crash_verdict(r5.returncode, decode_console(r5.stdout))
+                    crash, reason = crash_verdict(r5.returncode, combined_output(r5))
                     if crash:
                         problems.append("缺首卷解压时崩溃：" + reason)
 
@@ -534,7 +524,7 @@ def run_combo(exe, gui, root, combo, guard):
         try:
             r = subprocess.run([exe, "-z", str(src)], env=env,
                                capture_output=True, timeout=COMBO_TIMEOUT)
-            code, out = r.returncode, decode_console(r.stdout)
+            code, out = r.returncode, combined_output(r)
         except subprocess.TimeoutExpired:
             code, out = None, "(命令行超时)"
     else:
@@ -582,7 +572,7 @@ def run_combo(exe, gui, root, combo, guard):
         r2 = subprocess.run([exe, "-uz", str(first)], env=env,
                             capture_output=True, timeout=COMBO_TIMEOUT, cwd=str(ex_dir))
         code2 = r2.returncode
-        out2 = decode_console(r2.stdout)
+        out2 = combined_output(r2)
     except subprocess.TimeoutExpired:
         code2, out2 = None, "(解压超时)"
 

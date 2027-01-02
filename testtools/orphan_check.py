@@ -13,24 +13,18 @@ r"""孤儿成员扫描：找出只定义、从不被引用的方法 / 字段 / �
 
 ## 判定口径
 
-只报**确定是孤儿**的，不报「可能是」的：
+只列出在下述证据范围内未找到引用的候选：
 
   · 只扫 `private` / `internal` 成员 —— `public` 的可能是对外 API 或供测试用，
     不能因为「本程序里没调用」就判死。
-  · 要求「整个仓库里除定义处外没有任何出现」。
-    C# 里同名方法可以在不同类里重名，所以按 (文件, 名称) 粒度判断，
-    并对每个名称统计**全仓**出现次数。
-  · 排除反射调用的已知名字（`--expect-mutant`、`TestHooks` 挂点等），
-    那些只以字符串形式出现，静态扫描必然误报。
-  · 排除 `static void Main`、事件处理方法（XAML 里按名字绑定）、
-    序列化用的属性 —— 它们由框架按名字找，不会出现在代码引用里。
-
-## 已知的误报源（如实写明，不假装零误报）
-
-XAML 里 `Click="Button_Click"` 这类绑定是**字符串**，静态扫描看不到。
-本工具把这些名字从「疑似孤儿」里剔除，并要求人工确认清单非空时逐个核对。
+  · 不把注释、声明、任意字符串或其他窗口的同名按钮当作调用。
+  · 只认有事件绑定或反射查找语法的外部名称；普通接口调用仍是引用。
+  · 依旧是名称级启发式，不证明重载、动态反射或同名成员的精确归属。
+    结果仅供人工复核，不得据此自动删除成员。
 """
+import ast
 import json
+import xml.etree.ElementTree as ET
 import os
 import re
 import sys
@@ -39,6 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+from cs_scan import code, methods, source_files
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 SRC = Path(P) / "Auto7z_WPF" / "Auto7z_WPF"
@@ -67,66 +62,81 @@ def check(name, ok, detail=""):
     print(("  OK   " if ok else "  !!   ") + name + ("  --- " + detail if detail else ""))
 
 
-def product_cs_files():
-    out = []
-    for f in SRC.rglob("*.cs"):
-        s = str(f)
-        if "\\obj" in s or "\\bin" in s or "\\objgui" in s:
-            continue
-        out.append(f)
-    return out
+# Event attributes in the current XAML and ordinary WPF event forms. Content,
+# x:Name, comments, design-time attributes and other windows are not handlers.
+_EVENTS = set(('Click Checked Unchecked SelectionChanged Loaded Unloaded Startup Exit Closing Closed '
+               'Activated Deactivated SourceInitialized StateChanged ContentRendered SizeChanged '
+               'IsVisibleChanged KeyDown KeyUp PreviewKeyDown PreviewKeyUp MouseLeftButtonDown '
+               'MouseLeftButtonUp MouseRightButtonDown MouseRightButtonUp MouseDown MouseUp '
+               'PreviewMouseDown PreviewMouseUp MouseMove MouseEnter MouseLeave PreviewMouseWheel '
+               'MouseWheel DragEnter DragOver DragLeave Drop TextChanged PasswordChanged ValueChanged '
+               'GotFocus LostFocus GotKeyboardFocus LostKeyboardFocus RequestNavigate').split())
 
 
-def xaml_handler_names():
-    """从 XAML 里收集按名字绑定的处理器与元素名。
+def xaml_handler_names(documents):
+    handlers = set()
+    for text in documents:
+        root = ET.fromstring(text)
+        owner = root.get('{http://schemas.microsoft.com/winfx/2006/xaml}Class', '').split('.')[-1]
+        if owner:
+            for element in root.iter():
+                for attr, value in element.attrib.items():
+                    if attr in _EVENTS and re.fullmatch(r'[A-Za-z_]\w*', value):
+                        handlers.add((owner, value))
+    return handlers
 
-    这些名字在代码里不会以标识符形式出现，静态扫描必然误报，
-    必须先从「疑似孤儿」里剔除。
-    """
+
+_REFLECTION = re.compile(r'(?:\bGet(?:Method|Field|Property|Member|Event)|\bInvokeMember)\s*\(\s*@?"(\w+)"')
+
+
+def reflection_referenced_names(texts):
     names = set()
-    for x in SRC.rglob("*.xaml"):
-        if "\\obj" in str(x):
+    for text in texts:
+        if 'Get' not in text and 'InvokeMember' not in text and 'Bind<' not in text:
             continue
-        try:
-            text = x.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        # Click="Foo" / Checked="Foo" / SelectionChanged="Foo" ...
-        for m in re.finditer(r'\b\w+\s*=\s*"([A-Za-z_]\w*)"', text):
-            names.add(m.group(1))
-        # x:Name="Foo" 生成同名字段，代码里会用到；也一并保留
-        for m in re.finditer(r'x:Name\s*=\s*"([A-Za-z_]\w*)"', text):
-            names.add(m.group(1))
+        visible = code(text, strings=True)
+        masked = code(text)
+        for m in _REFLECTION.finditer(visible):
+            if not masked[m.start()].isspace():
+                names.add(m[1])
+        # The probe helper Bind<T>(type, "Method", target) calls GetMethod.
+        if re.search(r'\bGetMethod\s*\(', masked):
+            if re.search(r'\bBind<\w+>\s*\(Type\s+\w+,\s*string\s+name\b', masked) and '.GetMethod(name,' in masked:
+                for m in re.finditer(r'\bBind<[^;\n]+?>\s*\(\s*\w+\s*,\s*"(\w+)"', visible):
+                    if not masked[m.start()].isspace():
+                        names.add(m[1])
+            # state_probe and g8 carry the method name through Call(...).
+            # Require an actual GetMethod + Invoke wrapper, not a helper name.
+            for method, start, end in methods(masked):
+                body = masked[start:end]
+                if method != 'Call' or '.Invoke(' not in body:
+                    continue
+                signature = re.search(r'\bCall\(\s*(Type\s+\w+\s*,\s*)?string\s+(\w+)', body)
+                if not signature or not re.search(r'\.GetMethod\(\s*' + signature[2] + r'\b', body):
+                    continue
+                prefix = r'\w+\s*,\s*' if signature[1] else ''
+                for m in re.finditer(r'\bCall\(\s*' + prefix + r'"(\w+)"', visible):
+                    if not masked[m.start()].isspace():
+                        names.add(m[1])
     return names
 
 
-# 反射 / 框架按名字查找的成员，静态扫描不可见
-REFLECTION_WHITELIST = {
-    "InvokeBeforePipeCreate",      # TestHooks 挂点，只在测试里按名字调用
-    "TryParseFeed",                # 由 App 直接调用，但保留以防改名
-    "IsGeneratedFolderName",       # FileSystemHelper 公开工具
-}
+def probe_sources(tools):
+    for path in source_files(tools, ('.cs', '.py')):
+        text = path.read_text(encoding='utf-8-sig')
+        if path.suffix == '.cs':
+            yield text
+        elif 'GetMethod' in text or 'GetField' in text or 'GetProperty' in text or 'GetMember' in text:
+            # C# source embedded in Python, not arbitrary quoted identifiers,
+            # Python comments or a documentation example in a docstring.
+            for node in ast.walk(ast.parse(text, filename=str(path))):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                    # lifecycle_race builds its probe by joining a C# literal
+                    # with a timeout. Inspect literals only, never eval Python.
+                    for item in ast.walk(node.value):
+                        if isinstance(item, ast.Constant) and isinstance(item.value, str) and 'class ' in item.value:
+                            yield item.value
 
-
-def reflection_referenced_names(all_texts):
-    """扫出所有以**字符串字面量**形式被引用的成员名。
-
-    这类成员在源码里只以 `"Foo"` 出现，静态标识符统计一定会误判成孤儿。
-    典型：测试工具用 `GetMethod("SetBeforePipeCreate")` 反射装挂点 ——
-    它确实被使用，只是引用方式对静态扫描不可见。
-
-    做法：把所有双引号里、形如 C# 标识符的字符串收集起来，直接从孤儿候选里剔除。
-    宁可漏报（把真孤儿当成反射引用），也不要虚报 —— 虚报会让这个检查器
-    失去可信度，最后被人整个关掉。
-    """
-    names = set()
-    ident = re.compile(r'^[A-Za-z_]\w*$')
-    for text in all_texts:
-        for m in re.finditer(r'"([^"\\\n]{1,80})"', text):
-            s = m.group(1)
-            if ident.match(s):
-                names.add(s)
-    return names
 
 MEMBER_PATTERNS = [
     # private/internal [static] 返回类型 名称(
@@ -141,64 +151,55 @@ MEMBER_PATTERNS = [
 
 
 def scan():
-    files = product_cs_files()
-    texts = {}
-    for f in files:
-        try:
-            texts[f] = f.read_bytes().decode("utf-8-sig", errors="replace")
-        except OSError:
-            pass
+    files = {f.relative_to(SRC).as_posix(): f.read_text(encoding='utf-8-sig')
+             for f in source_files(SRC, '.cs')}
+    xaml = [x.read_text(encoding='utf-8-sig') for x in source_files(SRC, '.xaml')]
+    if not xaml:
+        raise ValueError('NO EVIDENCE: no product XAML')
+    return candidates(files, xaml, probe_sources(Path(P) / 'testtools')), len(files)
 
-    # 全仓名称出现次数（按标识符边界）
+
+def candidates(files, xaml, probes):
+    handlers = xaml_handler_names(xaml)
+    reflected = reflection_referenced_names(files.values()) | reflection_referenced_names(probes)
+    members = []
     usage = defaultdict(int)
-    for f, text in texts.items():
-        for m in re.finditer(r"\b([A-Za-z_]\w*)\b", text):
-            usage[m.group(1)] += 1
-
-    handlers = xaml_handler_names()
-
-    # 反射引用的名字：仓库里所有 .cs/.py/.md 的字符串字面量里出现过就算
-    all_texts = list(texts.values())
-    for extra in list((Path(P) / 'testtools').rglob('*.py')):
-        try:
-            all_texts.append(extra.read_bytes().decode('utf-8', errors='replace'))
-        except OSError:
-            pass
-    reflected = reflection_referenced_names(all_texts)
-
+    local = defaultdict(int)
+    for rel, source in files.items():
+        text = code(source)
+        # Private references can cross partial files, not unrelated classes.
+        cls = re.search(r'\b(?:class|struct)\s+(\w+)', text)
+        owner = cls[1] if cls else rel
+        for identifier in re.findall(r'\b[A-Za-z_]\w*\b', text):
+            usage[identifier] += 1
+            local[owner, identifier] += 1
+        for number, line in enumerate(text.splitlines(), 1):
+            for part in re.split(r'(?<=[;{}])', line):
+                for kind, pattern in MEMBER_PATTERNS:
+                    m = pattern.match(part)
+                    if not m:
+                        continue
+                    name = m['name']
+                    if name == 'Main' and re.match(r'\s*(?:private|internal)\s+static\s+(?:void|int)\s+Main\s*\(', part):
+                        continue
+                    # Definitions (including repeated names) are not uses.
+                    usage[name] -= 1
+                    local[owner, name] -= 1
+                    members.append((owner, part.lstrip().startswith('private'),
+                                    {'file': rel, 'line': number, 'kind': kind, 'name': name}))
+                    break
+    if not members:
+        raise ValueError('NO EVIDENCE: no private/internal members scanned')
     orphans = []
-
-    for f, text in texts.items():
-        rel = str(f).replace(str(SRC) + os.sep, "")
-        for line_no, line in enumerate(text.split("\n"), 1):
-            s = line.strip()
-            if s.startswith("//") or s.startswith("*") or s.startswith("///"):
-                continue
-
-            for kind, pat in MEMBER_PATTERNS:
-                m = pat.match(line)
-                if not m:
-                    continue
-                name = m.group("name")
-
-                # 构造 / 事件处理 / XAML 绑定 / 框架入口：跳过
-                if name in handlers:
-                    continue
-                if name in REFLECTION_WHITELIST:
-                    continue
-                if name in reflected:
-                    continue
-                if name in ("Main", "Equals", "GetHashCode", "ToString"):
-                    continue
-
-                # 全仓只出现一次 = 只有定义，没有引用
-                if usage.get(name, 0) <= 1:
-                    orphans.append({
-                        "file": rel, "line": line_no, "kind": kind, "name": name,
-                    })
-                break  # 一行只算一次
-
-    return orphans, len(files)
+    for owner, private, member in members:
+        name = member['name']
+        if member['kind'] == 'method' and (owner, name) in handlers:
+            continue
+        if name in reflected:
+            continue
+        if (local[owner, name] if private else usage[name]) <= 0:
+            orphans.append(member)
+    return orphans
 
 
 def main():

@@ -1,27 +1,10 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""新建 testtools/conout.py：产品控制台输出的自适应解码器。
+"""交互式控制台与外部工具的试解码器，用于文案诊断。
 
-## 为什么需要它
-产品的控制台输出编码**不是固定的 UTF-8**。`ConsoleAttach.cs:169-188`
-的 GetOutputEncoding() 会调 `GetConsoleOutputCP()` 跟随**控制台代码页**：
-
-    uint cp = GetConsoleOutputCP();
-    if (cp != 0) return Encoding.GetEncoding((int)cp);
-
-设计意图见源码注释：「编码跟随控制台当前代码页，用户改过 chcp 后中文才不会乱码」。
-这是**正确行为**——用户 `chcp 936` 时产品就输出 GBK，`chcp 65001` 时输出 UTF-8。
-
-而测试脚本大多硬编码 `raw.decode("utf-8", "replace")`。当控制台代码页是 936 时，
-产品输出 GBK 字节，按 UTF-8 解就会得到 `ѡ??ͬʱʹ?ã?` 这类乱码，
-`errors="replace"` 又掩盖了解码失败，于是中文断言全部失败 ——
-同一脚本单独跑通过、在回归里失败的根因就在这里。
-
-## 本模块的做法
-优先试指定编码，再试已知的非 65001 控制台代码页、UTF-8、GBK 等，最后用 Latin-1；
-并**返回实际使用的编码**，方便调用方在诊断时打印。
-
-不改变任何断言的判定阈值（§1.3）：解码正确后，原有的中文比对照常生效。
+仍连接控制台的流可跟随输出代码页；此处尝试多种编码，返回实际选中的编码，
+不证明原始字节合规。直接捕获的 Auto7z 文件与管道必须改用 probe_output，
+不能因 CLI、GUI、控制台代码页或内容是否为纯 ASCII 而放宽规则。
 """
 
 import io
@@ -52,7 +35,7 @@ def _try(data, enc):
 
 
 def decode_product_output(data, prefer=None):
-    """把产品（Auto7z.exe）的控制台输出字节解成 str。
+    """兼容旧接口：试解码控制台或工具文本，不用于产品重定向验收。
 
     参数：
       data   : bytes（也可以是 str，直接原样返回）

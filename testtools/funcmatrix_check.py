@@ -22,6 +22,7 @@ import sys
 import time
 
 from safe_ops import safe_rmtree
+from probe_output import combined_output, decode_streams
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -57,33 +58,10 @@ def prep(tag):
     return work, data, env
 
 
-def decode_console(raw):
-    """依次尝试 UTF-8 和 GBK，不查询实际控制台代码页。
-
-    产品的控制台输出编码跟着启动它的那个控制台代码页走：默认 cmd 是 936(GBK)，
-    chcp 65001 才是 UTF-8。原先这里写死 `decode("utf-8","replace")`，
-    在 936 控制台下把「解压完成」解成替换字符，于是 A3/A4 两条「输出含某字样」的
-    断言必然失败 —— 而产品本身是好的。这不是产品缺陷，是工具的解码假设错了。
-
-    做法与 run_system_test.decode_console 一致：UTF-8 与 GBK 各试一次，
-    取没有替换字符的那一份；两种都解不干净时退回 GBK 的宽松解码。
-    """
-    if not raw:
-        return ""
-    for enc in ("utf-8", "gbk"):
-        try:
-            text = raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-        if "\ufffd" not in text:
-            return text
-    return raw.decode("gbk", "replace")
-
-
 def cli(args, env, cwd, timeout=180):
     try:
         p = subprocess.run([CLI] + args, capture_output=True, env=env, cwd=cwd, timeout=timeout)
-        return p.returncode, decode_console(p.stdout or b"") + decode_console(p.stderr or b"")
+        return p.returncode, combined_output(p)
     except subprocess.TimeoutExpired:
         return None, "(超时)"
 
@@ -140,7 +118,7 @@ def via_shellmenu(target, mode, env, tag):
     proc = subprocess.Popen([GUI, arg, mode], env=env, cwd=os.path.dirname(GUI),
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        proc.wait(timeout=120)
+        decode_streams(*proc.communicate(timeout=120), entry="gui")
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=10)
@@ -275,6 +253,8 @@ def main():
     if proc.poll() is None:
         proc.kill()
         proc.wait(timeout=10)
+    else:
+        decode_streams(*proc.communicate(timeout=10), entry="gui")
     arcs = find_files(w, ".7z")
     check("C1 GUI 多文件合并压缩", len(arcs) == 1, "归档=%d" % len(arcs))
 
@@ -291,6 +271,8 @@ def main():
     if proc.poll() is None:
         proc.kill()
         proc.wait(timeout=10)
+    else:
+        decode_streams(*proc.communicate(timeout=10), entry="gui")
     arcs = find_files(w, ".7z")
     check("C2 GUI 多文件分别压缩", len(arcs) == 3, "归档=%d" % len(arcs))
 

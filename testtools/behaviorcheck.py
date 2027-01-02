@@ -290,30 +290,114 @@ CHECKS = [
 ]
 
 
-def shell_sync(text):
+def shell_sync(text, parts=None):
     # 静态守卫，不实际注册。常规同模式早退不是同步成功；已切换仍须单报失败。
-    source = re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"', ' ', text, flags=re.S)
+    tokens = r'''//[^\r\n\x85\u2028\u2029]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' '''
+    # 每个占位符对应一个原始字面量；注释不能充当日志前缀。
+    literals = []
+
+    def mask(match, record=True):
+        if match[0].startswith('/'):
+            return ' '
+        if match[0] == '"Err_PortableMoveFailed"':
+            return match[0]
+        if record:
+            literals.append(match[0])
+        return '""'
+
+    source = re.sub(tokens, mask, text, flags=re.S | re.X)
     if 'SkipShellMenuSync' in source:
         return False
+    source = re.sub(r'\s+', '', source)
 
-    def method(header):
-        found = re.findall(header + r'\s*\{(.*?)^        \}', source, re.M | re.S)
-        return re.sub(r'\s+', '', found[0]) if len(found) == 1 else ''
+    def block(code, header):
+        # 注释、字面量中的花括号不能截断方法，也不能用相邻方法补齐证据。
+        start = header.replace(' ', '') + '{'
+        if code.count(start) != 1:
+            return '', '', ''
+        before, _, body = code.partition(start)
+        depth = 1
+        for i, ch in enumerate(body):
+            depth += (ch == '{') - (ch == '}')
+            if not depth:
+                return before, body[:i], body[i + 1:]
+        return '', '', ''
 
-    mode = method(r'public bool SetPortableMode\(bool portable\)')
-    report = method(r'private void ReportShellSyncResult\(bool portable, bool shellSyncOk\)')
-    required = ('using(MigrationGate.SuspendWrites()){',
-                'boolmoved=portable?DataDirectoryMover.MoveToPortable():DataDirectoryMover.MoveToLocal();',
-                'if(!moved){', 'ReportError(message);returnfalse;}',
-                '_isPortable=portable;AppPaths.IsPortable=portable;LogService.ResetLogFiles();',
-                'if(portableRootNotEmpty!=null){', 'portableRootNotEmpty));returnfalse;}',
+    # 整个类型仍检查重复定义和跳过开关；其他 partial 不能替代指定实现或补齐残缺的方法。
+    def owned(part, header):
+        whole = block(source, header)
+        if parts is not None:
+            local = parts.get('Auto7zViewModel.' + part + '.cs', '')
+            local = re.sub(tokens, lambda m: mask(m, False), local, flags=re.S | re.X)
+            local = re.sub(r'\s+', '', local)
+            if '#if' in local or block(local, header)[1] != whole[1]:
+                return '', '', ''
+        return whole
+
+    mode = owned('Configuration', 'public bool SetPortableMode(bool portable)')[1]
+    report = owned('Feedback', 'private void ReportShellSyncResult(bool portable, bool shellSyncOk)')[1]
+    warning = owned('Tasks', 'private void ReportWarningText(string text, string logDetail)')[1]
+    head, deferred, _ = owned('Configuration', 'private void TryLogMigrationError()')
+    # 只认这个方法内、下方完整调用所占的字符串；允许普通/逐字字面量分行拼接。
+    first = head.count('""')
+    prefix_parts = literals[first:first + deferred.count('""')]
+    if not prefix_parts or any(not part.startswith(('"', '@"')) for part in prefix_parts):
+        return False
+    prefix = ''.join(part.lstrip('@')[1:-1] for part in prefix_parts)
+    if not re.fullmatch(r'(?:此前|历史)迁移失败（延迟记录，行首时间为写入时间）[：:] *', prefix):
+        return False
+    # 持独占闸时只允许搬迁、取警告和成功提交。必须先闭合两个块，紧接着才处理失败。
+    before, gate, after = block(mode, 'using(MigrationGate.SuspendWrites())')
+    move, commit, extra = block(gate, 'if(moved)')
+    gap, failure, success = block(after, 'if(!moved)')
+    if extra or gap or before != (
+            'if(portable==_isPortable)returntrue;if(IsBusy){_logService.WriteLog('
+            'EnumText.GetErrorText("",""),LogService.ErrorLevel.Warning);returnfalse;}'
+            'stringportableRootNotEmpty=null;DataDirectoryMover.MigrationWarningmigrationWarning;boolmoved;'
+            'stringmodeName=portable?EnumText.GetResourceText("",""):EnumText.GetResourceText("","");'):
+        return False
+    if move != ('moved=portable?DataDirectoryMover.MoveToPortable():DataDirectoryMover.MoveToLocal();'
+                'migrationWarning=DataDirectoryMover.LastMigrationDetails;'):
+        return False
+    if commit != ('_isPortable=portable;AppPaths.IsPortable=portable;LogService.ResetLogFiles();'
+                  'if(!portable&&Directory.Exists(AppPaths.GetPortableRootDirectory())){'
+                  'portableRootNotEmpty=AppPaths.GetPortableRootDirectory();}'):
+        return False
+    if failure != ('stringmessage=MessageService.FormatError(EnumText.GetErrorText("Err_PortableMoveFailed","",modeName));'
+                   'stringdiagnostic=message;if(migrationWarning!=null){'
+                   'diagnostic+=Environment.NewLine+migrationWarning.Diagnostic;'
+                   'message+=Environment.NewLine+migrationWarning.ForDisplay(EnumText.GetErrorText);}'
+                   'Interlocked.CompareExchange(ref_pendingMigrationError,Tuple.Create(portable,diagnostic),null);'
+                   'TryLogMigrationError();if(CurrentRunMode==Models.RunMode.Console)WriteConsoleLine(message);'
+                   'else_messageService.ShowErrorMessage(message,logTimeout:false);returnfalse;'):
+        return False
+    if not success.startswith('TryLogMigrationError();if(migrationWarning!=null)'
+                              'ReportWarningText(migrationWarning.ForDisplay(EnumText.GetErrorText),migrationWarning.Diagnostic);'):
+        return False
+    if success.count('migrationWarning') != 3 or success.count('TryLogMigrationError(') != 1:
+        return False
+    if warning != ('if(string.IsNullOrWhiteSpace(text))return;if(CurrentRunMode==RunMode.Console){'
+                   'WriteConsoleText(text,true);_logService.WriteLog(logDetail,LogService.ErrorLevel.Warning);return;}'
+                   '_logService.WriteLog(logDetail,LogService.ErrorLevel.Warning);SetResult(text,ResultSeverity.Warning);'):
+        return False
+    # 普通写许可覆盖两处目标核对及一次性取走消息；任何提前写日志都不接受。
+    if deferred != ('varpending=Volatile.Read(ref_pendingMigrationError);'
+                    'if(pending==null||!MigrationGate.TryEnterWrite())return;try{'
+                    'if(_isPortable!=pending.Item1||AppPaths.IsPortable!=pending.Item1)return;'
+                    'if(Interlocked.CompareExchange(ref_pendingMigrationError,null,pending)==pending)'
+                    '_logService.WriteLog(' + '""+' * len(prefix_parts) + 'pending.Item2,LogService.ErrorLevel.Error);}'
+                    'finally{MigrationGate.ExitWrite();}'):
+        return False
+    required = ('if(portableRootNotEmpty!=null){', 'portableRootNotEmpty));returnfalse;}',
                 'boolshellSyncOk=portable?ShellRegistrationService.UnregisterWithElevation():'
                 'ShellRegistrationService.RegisterWithElevation();ReportShellSyncResult(portable,shellSyncOk);returntrue;')
-    offsets = [mode.find(token) for token in required]
-    return (offsets[0] >= 0 and offsets == sorted(set(offsets)) and mode.endswith(required[-1])
+    offsets = [success.find(token) for token in required]
+    return (offsets[0] >= 0 and offsets == sorted(set(offsets)) and success.endswith(required[-1])
             and mode.startswith('if(portable==_isPortable)returntrue;') and mode.count('returntrue;') == 2
+            and all(mode.count(token) == 1 for token in ('MigrationGate.SuspendWrites(', '_isPortable=',
+                                                         'AppPaths.IsPortable=', 'LogService.ResetLogFiles('))
             and mode.count('ShellRegistrationService.') == 2 and '#if' not in mode
-            and report == 'if(shellSyncOk)return;_logService.WriteLog(portable?:,LogService.ErrorLevel.Warning);')
+            and report == 'if(shellSyncOk)return;_logService.WriteLog(portable?"":"",LogService.ErrorLevel.Warning);')
 
 
 def portable_blocked(text):
@@ -415,8 +499,13 @@ def main():
         text = f.read_text(encoding="utf-8", errors="replace")
         if rel == "ViewModel/Auto7zViewModel.cs":
             # 正、反向约束都要覆盖同一类型的所有 partial 文件。
+            parts = {}
             for part in sorted(f.parent.glob("Auto7zViewModel.*.cs")):
-                text += "\n" + part.read_text(encoding="utf-8", errors="replace")
+                if code == 'BC5' and (part.is_symlink() or part.resolve().parent != f.parent.resolve()):
+                    parts.clear()
+                    break
+                parts[part.name] = part.read_text(encoding="utf-8", errors="replace")
+                text += "\n" + parts[part.name]
 
         # 以 "!" 开头的 pattern 表示「该字面必须**不存在**」（反向断言）。
         # BC16 用它守住「两态重载不许回来」：正向断言只能证明某个写法在，
@@ -432,7 +521,7 @@ def main():
             continue
 
         if code == 'BC5':
-            matched = shell_sync(text)
+            matched = shell_sync(text, parts)
         elif code == 'BC15':
             matched = portable_blocked(text)
         elif code == 'BC23':

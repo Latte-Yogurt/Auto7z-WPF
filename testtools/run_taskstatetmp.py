@@ -27,36 +27,58 @@ EPOCH = 116444736000000000
 
 # T15-P05 wording contract. Keep the raw log/console text and test both streams;
 # an exit code or retained file alone is not evidence for this semantic claim.
-# Paired literals from Log_ChecksumCancelledArchived (zh-CN, zh-TW, en-US).
+# 只认完整警告和同一条路径。manifest_count 统计本次新写入，不统计遗留的同名文件。
 CANCELLATION_CLAIMS = (
-    ('压缩产物已完整保留', '未生成校验清单'),
-    ('壓縮產物已完整保留', '未產生校驗清單'),
-    ('archive itself is intact and was kept', 'no manifest was written'),
+    '校验值计算被取消；压缩产物已完整保留，未生成新校验清单。若有同名文件，未作处理：{0}',
+    '校驗值計算已取消；壓縮產物已完整保留，未產生新校驗清單。若有同名檔案，未作處理：{0}',
+    'Checksum calculation was cancelled. The archive was kept. No new manifest was written; '
+    'any existing file at this path was left alone: {0}',
 )
 
 
 def cancellation_wording_ok(outcome, cancelled, log_text, console_text,
-                            archive_count, manifest_count):
-    """Both streams are mandatory: a missing diagnostic is not a clean negative."""
-    if cancelled is not True or not all(isinstance(s, str) and s.strip() for s in (log_text, console_text)):
+                            archive_count, manifest_count, *, stderr='', previous_unchanged=True):
+    """Console.Out 和警告日志缺一不可；stderr 不能补齐 stdout 上缺失的声明。"""
+    if (not isinstance(outcome, str) or cancelled is not True or previous_unchanged is not True
+            or not isinstance(stderr, str)
+            or not all(isinstance(s, str) and s.strip() for s in (log_text, console_text))):
         return False
     if type(manifest_count) is not int or manifest_count != 0 or type(archive_count) is not int or archive_count < 0:
         return False
-    streams = (log_text.lower(), console_text.lower())
+    kept = ('完整保留', '完整性已确认', '完整性已確認', 'archive was kept intact',
+            'archive itself is intact and was kept', 'archive was kept')
     if outcome.lower() in ('failed', 'unknown'):
-        forbidden = ('完整保留', '完整性已确认', '完整性已確認', 'archive was kept intact',
-                     'archive itself is intact and was kept')
-        return not any(claim in text for text in streams for claim in forbidden)
-    if outcome.lower() == 'success':
-        return archive_count > 0 and all(any(kept in text and absent in text
-                                             for kept, absent in CANCELLATION_CLAIMS) for text in streams)
-    return False
+        return not any(claim in text.lower() for text in (log_text, console_text, stderr) for claim in kept)
+    if outcome.lower() != 'success' or not archive_count or stderr:
+        return False
+    conflicts = ('已生成新校验清单', '已產生新校驗清單', '已覆盖同名文件', '已覆寫同名檔案',
+                 'a new manifest was written', 'existing file at this path was overwritten')
+    if any(claim in text.lower() for text in (log_text, console_text) for claim in conflicts):
+        return False
+
+    def warnings(text, log):
+        found = []
+        for line in text.splitlines():
+            if log:
+                line = re.sub(r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d \[WARNING\]：', '', line)
+            if any(claim in line.lower() for claim in kept):
+                found.append(line)
+        return found
+
+    messages = warnings(console_text, False)
+    if len(messages) != 1 or warnings(log_text, True) != messages:
+        return False
+    return any(messages[0].startswith(prefix) and messages[0][len(prefix):].strip() not in ('', '{0}')
+               for prefix in (claim.removesuffix('{0}') for claim in CANCELLATION_CLAIMS))
 
 
 def wording_stream(evidence, name):
-    raw_path = evidence.get(name + 'RawPath')
+    key = name + 'RawPath'
+    if key not in evidence:
+        return evidence.get(name, '')  # 仅文案检查，不是重定向字节证据。
+    raw_path = evidence[key]
     if not raw_path:
-        return evidence.get(name, '')
+        raise ValueError('missing raw evidence: ' + key)
     # -I omits the script directory. Load only the adjacent shared decoder;
     # never guess the encoding of an issue log from the console entry point.
     raw = Path(raw_path).read_bytes()
@@ -67,7 +89,7 @@ def wording_stream(evidence, name):
     decoder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(decoder)
     return decoder.decode_output(raw, evidence.get(name + 'Entry', 'cli'),
-                                 evidence.get(name + 'Stream', 'stdout'))
+                                 evidence.get(name + 'Stream', 'stderr' if name == 'stderr' else 'stdout'))
 
 
 def password_diagnostic_ok(integrity, archive_count):
@@ -112,19 +134,32 @@ def verifier_self_test():
 
 def wording_self_test():
     """Independent literals; omission of a translation or a stream must go red."""
-    samples = ('校验值计算被取消；压缩产物已完整保留，未生成校验清单：x.7z',
-               '校驗值計算被取消；壓縮產物已完整保留，未產生校驗清單：x.7z',
-               'Checksum calculation was cancelled; the archive itself is intact and was kept, but no manifest was written: x.7z')
+    samples = ('校验值计算被取消；压缩产物已完整保留，未生成新校验清单。若有同名文件，未作处理：x.sha256',
+               '校驗值計算已取消；壓縮產物已完整保留，未產生新校驗清單。若有同名檔案，未作處理：x.sha256',
+               'Checksum calculation was cancelled. The archive was kept. No new manifest was written; '
+               'any existing file at this path was left alone: x.sha256')
     ok = cancellation_wording_ok
     clean = 'integrity=Unknown; 任务已取消'
     negative = all(ok(state, True, clean, clean, 1, 0) and
-                   not ok(state, True, sample, clean, 1, 0) and not ok(state, True, clean, sample, 1, 0)
-                   for sample in samples for state in ('unknown', 'failed'))
-    positive = all(ok('success', True, sample, sample, 1, 0) for sample in samples)
-    bad = samples[0].replace('未生成校验清单', '已生成校验清单')
-    mutation = any(ok('success', True, a, b, n, m) for a, b, n, m in (
-        (bad, samples[0], 1, 0), (samples[0], bad, 1, 0), (samples[0], '未生成校验清单', 1, 0),
-        (samples[0], samples[0], 1, 1), (samples[0], samples[0], 0, 0)))
+                   not ok(state, True, sample, clean, 1, 0) and not ok(state, True, clean, sample, 1, 0) and
+                   not ok(state, True, clean, clean, 1, 0, stderr=sample) and
+                   not ok(state, True, '', clean, 1, 0) and not ok(state, True, clean, '', 1, 0)
+                   for sample in (*samples, 'archive itself is intact and was kept') for state in ('unknown', 'failed'))
+    positive = all(ok('success', True, '2026-12-30 12:34:56 [WARNING]：' + s, s, 1, 0)
+                   and ok('success', True, s, s, 2, 0, previous_unchanged=True) for s in samples)
+    mutation = False
+    for sample, absent, changed, untouched in zip(samples,
+            ('未生成新校验清单', '未產生新校驗清單', 'No new manifest was written'),
+            ('已生成新校验清单', '已產生新校驗清單', 'A new manifest was written'),
+            ('未作处理', '未作處理', 'was left alone')):
+        for bad in ('', absent, sample.replace(absent, changed), sample.replace(untouched, 'overwritten'),
+                    sample.replace('x.sha256', ''), sample + '\n' + sample.replace(absent, changed)):
+            mutation |= (ok('success', True, bad, sample, 1, 0) or ok('success', True, sample, bad, 1, 0)
+                         or ok('success', True, bad, bad, 1, 0))
+        mutation |= (ok('success', True, sample, sample, 1, 1) or ok('success', True, sample, sample, 0, 0)
+                     or ok('success', True, sample, sample, 1, 0, previous_unchanged=False)
+                     or ok('success', True, sample, '', 1, 0, stderr=sample)
+                     or ok('success', False, sample, sample, 1, 0))
     print('CHECK|wording_failed_unknown_cancel|%s' % ('PASS' if negative else 'FAIL'))
     print('CHECK|wording_success_cancel_DL30|%s' % ('PASS' if positive else 'FAIL'))
     print('CHECK|wording_mutation_manifest_claim|%s' % ('FAIL' if mutation else 'PASS'))
@@ -179,12 +214,15 @@ def judge(row, output, errors):
         evidence = row['wording']
         require(isinstance(evidence, dict), 'bad wording evidence')
         console = wording_stream(evidence, 'console')
+        stderr = ''
         if 'stderrRawPath' in evidence or 'stderr' in evidence:
             extra = dict(evidence, stderrEntry=evidence.get('consoleEntry', 'cli'), stderrStream='stderr')
-            console += '\n' + wording_stream(extra, 'stderr')
-        require(cancellation_wording_ok(evidence.get('outcome', ''), evidence.get('cancelled'),
+            stderr = wording_stream(extra, 'stderr')
+        require(evidence.get('consoleStream', 'stdout') == 'stdout' and
+                cancellation_wording_ok(evidence.get('outcome', ''), evidence.get('cancelled'),
                                         wording_stream(evidence, 'log'), console,
-                                        evidence.get('archiveCount'), evidence.get('manifestCount')),
+                                        evidence.get('archiveCount'), evidence.get('manifestCount'), stderr=stderr,
+                                        previous_unchanged=evidence.get('previousManifestUnchanged', True)),
                 'T15-P05 wording contract failed')
     if 'verifier' in row:
         verify_evidence(row['verifier'])

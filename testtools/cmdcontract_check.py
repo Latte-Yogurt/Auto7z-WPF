@@ -1,147 +1,179 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""命令行参数解析的行为契约（自动化）。
+"""命令行参数契约：冲突、未知开关、大小写、真实路径和分发。
 
-覆盖 2.5.1 修复的一项真实缺陷：
-    早先 `-z -uz` 同时给出时，**后者静默覆盖前者** —— 程序按 -uz 执行，
-    而用户以为自己给了两个互斥开关、程序应当报错。
-    命令行的契约是「参数写错必须让调用方知道」，静默按最后一个执行是错的。
-
-同时守住几条既有承诺（README 里写着）：
-    - 开关大小写不敏感（-A 与 -a 等价）
-    - 磁盘上真有以 - 开头的文件时按路径处理，不报成未知开关
-    - 未知开关必须报错并以退出码 2 结束
-
-安全约束：**跳过 -r / -ur** —— 它们会走 RunElevated 弹 UAC 并写 HKLM，
-自动化里一旦弹出 UAC，进程会一直等到用户点确认（实测 120s 超时）。
+2.5.1 前 -z -uz 会静默取最后一个模式；重复同一个开关则应正常执行。
+跳过 -r / -ur（会弹 UAC、写 HKLM）。本入口仍属 BLOCKED_SAFE；只供外层
+已核准、持锁、核实进程归属的独占构建副本，必须指定 --config 或 --app。
 """
+import argparse
+import json
 import os
-import shutil
+import re
 import subprocess
 import sys
-
-from safe_ops import safe_rmtree
-import sys
+import tempfile
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
-from conout import decode_product_output
+from xml.etree import ElementTree
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from projectpaths import project_root
+from probe_output import decoded_result
+from run_taskstatetmp import absent, digest, plain
 
 
-P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
-if os.path.isdir(os.path.join(P, "Auto7z_WPF", "Auto7z_WPF")):
-    ROOT = P
-else:
-    ROOT = os.path.dirname(os.path.dirname(P))
-
-EXE = os.path.join(ROOT, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
-WORK = os.path.join(os.environ.get("TEMP", r"C:\Windows\Temp"), "Auto7zTest_data", "cmdcontract")
-
-problems = 0
+LANGUAGES = ("zh-CN", "zh-TW", "en-US")
+BUILDS = ("Debug", "Release")
+RUN_FAILED = object()
 
 
-def check(name, ok, detail=""):
-    global problems
-    print(("  OK   " if ok else "  !!   ") + name + ("  --- " + detail if detail else ""))
-    if not ok:
-        problems += 1
+def language_text(root, language):
+    """按资源键精确取值，不以输出猜测期望语言，也不接受回退文案。"""
+    if language not in LANGUAGES:
+        raise ValueError("未知语言")
+    file = root / "Auto7z_WPF" / "Auto7z_WPF" / "Resources" / "Languages" / (language + ".xaml")
+    plain(file, False)
+    templates = {"Err_UnknownSwitch", "Err_ConflictingSwitch", "Err_InputNotFound",
+                 "Console_TaskDone", "Console_TaskFailed", "Console_CompressStart",
+                 "Console_ProgressCompress", "Err_OutputDirNotWritable"}
+    required = templates | {"Console_Usage", "Console_OptionSeparator", "Result_CompressDone",
+                            "FolderTag_Compress", "ProcessWaiting"}
+    text = {}
+    for node in ElementTree.parse(file).getroot():
+        key = node.get("{http://schemas.microsoft.com/winfx/2006/xaml}Key")
+        if key not in required:
+            continue
+        value = node.text or ""
+        if (key in text or node.tag != "{clr-namespace:System;assembly=mscorlib}String"
+                or len(node) or not value.strip() or (key != "Console_Usage" and "\n" in value)
+                or (key in templates and (value.count("{0}") != 1 or value.strip() == "{0}"
+                                          or re.search(r"[{}]", value.replace("{0}", ""))))):
+            raise ValueError("资源重复或格式错误: " + key)
+        text[key] = value
+    if text.keys() != required or not all("  " + sw + " " in text["Console_Usage"]
+                                          for sw in ("-a", "-z", "-uz", "-h")):
+        raise ValueError("缺少命令行资源或用法不完整")
+    return text
 
 
-def run(args, cwd):
-    env = dict(os.environ)
-    env["AUTO7Z_DATA_ROOT"] = os.path.join(WORK, "data")
-    env["AUTO7Z_AUTOANSWER"] = "1"
+def checked_image(root, config, app):
+    safe = Path(os.environ.get("AUTO7Z_SAFE_ROOT", ""))
+    temp = Path(os.environ.get("TEMP", ""))
+    if (not safe.is_absolute() or safe == Path(safe.anchor) or safe not in temp.parents
+            or safe not in root.parents or temp != Path(os.environ.get("TMP", ""))
+            or root == temp or root in temp.parents or temp in root.parents):
+        raise RuntimeError("缺少独占副本或隔离 TEMP/TMP")
+    plain(temp)
+    plain(root)
+    if config is None and app is None:
+        raise ValueError("需要 --app 或 --config，不能猜测构建")
+    build = config if config is not None else app.parent.name
+    image = root / "Auto7z_WPF" / "Auto7z_WPF" / "bin" / build / "Auto7z.exe"
+    if build not in BUILDS or (app is not None and app != image):
+        raise ValueError("映像不属于指定构建")
+    identity = plain(image, False), digest(image)
+    if not absent(image.parent / ".config"):
+        raise RuntimeError("拒绝便携目录")
+    return image, identity, temp
+
+
+def run(image, args, cwd, data):
+    env = dict(os.environ, AUTO7Z_DATA_ROOT=str(data), AUTO7Z_AUTOANSWER="1")
     try:
-        p = subprocess.run([EXE] + args, capture_output=True, env=env, cwd=cwd, timeout=60)
-    except subprocess.TimeoutExpired:
-        return None, "(超时)", None
-    out = decode_product_output(p.stdout)[0] + decode_product_output(p.stderr)[0]
-    return p.returncode, out, p
+        result = subprocess.run([str(image), *args], capture_output=True,
+                                env=env, cwd=cwd, timeout=60)
+        return decoded_result(result)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        # 超时、启动失败和双流解码错误均没有可接受的结果，不能用占位文本判通过。
+        print("  !!   未取得有效结果: " + type(error).__name__)
+        return RUN_FAILED
 
 
-def main():
-    if not os.path.isfile(EXE):
-        print("!! 找不到 %s（先构建 Debug）" % EXE)
-        return 2
+def verdict(result, text, kind, args, source, delivered):
+    if (not isinstance(result, subprocess.CompletedProcess) or type(result.returncode) is not int
+            or result.stderr != "" or not isinstance(result.stdout, str) or not result.stdout
+            or getattr(result, "timed_out", False) or getattr(result, "timeout", False) is True):
+        return False
+    out = result.stdout.replace("\r\n", "\n")
+    usage = text["Console_Usage"] + "\n"
+    if kind == "compress":
+        if result.returncode != 0 or delivered is not True:
+            return False
+        lines = out.split("\n")
+        start = text["Console_CompressStart"].format(source)
+        done = text["Console_TaskDone"].format(text["Result_CompressDone"])
+        progress = re.escape(text["Console_ProgressCompress"]).replace(re.escape("{0}"), r"(?:100|[0-9]{1,2})")
+        return (len(lines) >= 4 and lines[:2] == [start, text["ProcessWaiting"]]
+                and lines[-2:] == [done, ""] and all(re.fullmatch(progress, line) for line in lines[2:-2]))
+    if delivered is not False:
+        return False
+    if kind == "help":
+        return result.returncode == 0 and out == usage
+    if result.returncode != 2:
+        return False
+    if kind == "empty":
+        return out == usage
+    if kind == "missing":
+        return out == text["Err_InputNotFound"].format(source) + "\n"
+    if kind == "conflict":
+        message = text["Err_ConflictingSwitch"].format(text["Console_OptionSeparator"].join(args))
+    elif kind == "unknown":
+        message = text["Err_UnknownSwitch"].format(args[0])
+    else:
+        return False
+    return out == message + "\n" + usage
 
-    work = os.path.join(WORK, "work")
-    # 走 safe_ops 的统一守卫（TEST_LIFECYCLE.md L4）：校验目标在 %TEMP% 下、
-    # 带标记串、不是受控根本身、不含源码文件。裸 rmtree 会被 lifecyclecheck 判违规。
-    if os.path.isdir(work):
-        safe_rmtree(work)
-    os.makedirs(work, exist_ok=True)
-    os.makedirs(os.path.join(WORK, "data"), exist_ok=True)
 
-    sample = os.path.join(work, "sample.txt")
-    open(sample, "w", encoding="utf-8").write("hello\n")
+def archive_delivered(source, text):
+    # 一次调用一个新目录；不拿上一轮的归档、清单、目录或错误卷号充数。
+    artifacts = [p for p in source.parent.iterdir() if p != source]
+    if not artifacts:
+        return False
+    pattern = re.escape(source.stem + "_" + text["FolderTag_Compress"] + "_") + r"[A-Za-z0-9-]{16}"
+    if len(artifacts) != 1 or not re.fullmatch(pattern, artifacts[0].name):
+        raise ValueError("意外产物或任务目录不符")
+    folder = artifacts[0]
+    plain(folder)
+    archive = folder / (source.stem + ".7z")
+    if list(folder.iterdir()) != [archive]:
+        raise ValueError("产物名、数量或分卷不符")
+    plain(archive, False)
+    with archive.open("rb") as stream:
+        if stream.read(6) != b"7z\xbc\xaf\x27\x1c" or archive.stat().st_size <= 32:
+            raise ValueError("7z 头或长度异常")
+    return True
 
-    print("=" * 72)
-    print("命令行参数解析契约")
-    print("=" * 72)
 
-    # ---- 1) 互斥开关冲突必须报错，不能静默取后者 ----
+def contract(exercise):
+    results = []
+
+    def check(label, *observations):
+        ok = all(value is True for value in observations)
+        results.append((label, ok))
+        print(("  OK   " if ok else "  !!   ") + label)
+
     print("\n【1】互斥开关冲突")
-    for label, args in [
-        ("-z -uz", ["-z", "-uz", sample]),
-        ("-uz -z", ["-uz", "-z", sample]),
-        ("-a -z", ["-a", "-z", sample]),
-        ("-a -uz", ["-a", "-uz", sample]),
-    ]:
-        rc, out, _ = run(args, work)
-        conflict_reported = "不能同时使用" in out
-        check("%s 报冲突" % label, conflict_reported and rc == 2,
-              "" if conflict_reported else "输出: " + out.strip().replace("\n", " | ")[:80])
+    for pair in (("-z", "-uz"), ("-uz", "-z"), ("-a", "-z"), ("-a", "-uz")):
+        check(" ".join(pair) + " 报冲突", exercise("conflict", *pair))
+    check("-z -z 不报冲突（同一开关重复）", exercise("compress", "-z", "-z"))
 
-    # 重复同一个开关不算冲突
-    rc, out, _ = run(["-z", "-z", sample], work)
-    no_conflict = "不能同时使用" not in out
-    check("-z -z 不报冲突（同一开关重复）", no_conflict,
-          "" if no_conflict else "输出: " + out.strip().replace("\n", " | ")[:80])
-
-    # ---- 2) 未知开关必须报错 ----
     print("\n【2】未知开关")
-    for label, args in [
-        ("-xyz", ["-xyz", sample]),
-        ("--help", ["--help", sample]),
-        ("/A", ["/A", sample]),
-    ]:
-        rc, out, _ = run(args, work)
-        reported = "无法识别" in out or "未知" in out
-        check("%s 被拒绝" % label, reported and rc == 2,
-              "" if reported else "输出: " + out.strip().replace("\n", " | ")[:80])
+    for sw in ("-xyz", "--help", "/A"):
+        check(sw + " 被拒绝", exercise("unknown", sw))
 
-    # ---- 3) 大小写不敏感 ----
     print("\n【3】大小写不敏感（README 承诺）")
-    rc_l, out_l, _ = run(["-h"], work)
-    rc_u, out_u, _ = run(["-H"], work)
-    check("-h 与 -H 行为一致", rc_l == rc_u and rc_l == 0,
-          "-h exit=%s -H exit=%s" % (rc_l, rc_u))
+    check("-h 与 -H 行为一致", exercise("help", "-h"), exercise("help", "-H"))
+    check("-z 与 -Z 行为一致", exercise("compress", "-z"), exercise("compress", "-Z"))
 
-    rc_l2, out_l2, _ = run(["-z", sample], work)
-    rc_u2, out_u2, _ = run(["-Z", sample], work)
-    check("-z 与 -Z 行为一致", rc_l2 == rc_u2,
-          "-z exit=%s -Z exit=%s" % (rc_l2, rc_u2))
-
-    # ---- 4) 以 - 开头但磁盘存在的文件按路径处理 ----
     print("\n【4】以 - 开头但磁盘真有同名文件")
-    dash = os.path.join(work, "-dashfile.txt")
-    open(dash, "w", encoding="utf-8").write("dash\n")
-    rc, out, _ = run(["-dashfile.txt"], work)
-    treated_as_path = "无法识别" not in out and "未知" not in out
-    check("按路径处理而非报未知开关", treated_as_path,
-          "" if treated_as_path else "输出: " + out.strip().replace("\n", " | ")[:80])
+    check("按路径处理而非报未知开关", exercise("compress"))
 
-    # ---- 5) 仅核对四个白名单开关未出现指定的未知或冲突提示 ----
     print("\n【5】白名单开关分发（跳过 -r/-ur：会弹 UAC）")
-    for sw in ("-a", "-z", "-uz", "-h"):
-        rc, out, _ = run([sw], work)
-        not_unknown = "无法识别" not in out and "不能同时使用" not in out
-        check("%s 正常分发" % sw, not_unknown,
-              "" if not_unknown else "输出: " + out.strip().replace("\n", " | ")[:80])
-
-    print("\n" + "=" * 72)
-    if problems:
-        print("发现 %d 项不符合契约" % problems)
+    for sw in ("-a", "-z", "-uz"):
+        check(sw + " 正常分发", exercise("empty", sw), exercise("missing", sw))
+    check("-h 正常分发", exercise("help", "-h"))
+    if len(results) != 15 or len({label for label, _ in results}) != 15 or not all(ok for _, ok in results):
         print("FAIL")
         return 1
     print("全部符合命令行契约")
@@ -149,5 +181,68 @@ def main():
     return 0
 
 
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("root", nargs="?", type=Path)
+    parser.add_argument("--config", choices=BUILDS)
+    parser.add_argument("--app", type=Path)
+    parser.add_argument("--language", choices=LANGUAGES, default="en-US")
+    args = parser.parse_args()
+    if args.config is None and args.app is None:
+        parser.error("必须显式指定 --config 或 --app")
+    root = args.root or project_root()
+    if root.parts[-2:] == ("Auto7z_WPF", "Auto7z_WPF"):
+        root = root.parent.parent
+    image, identity, temp = checked_image(root, args.config, args.app)
+    text = language_text(root, args.language)
+    # 不再清空或接管固定旧目录。外层登记并在整轮收尾时核验、处置独占目录。
+    suite = Path(tempfile.mkdtemp(prefix="Auto7zTest_cmdcontract_", dir=temp))
+    owner = plain(suite)
+    print("被测程序:", image, "SHA256:", identity[1], "语言:", args.language)
+    print("本次独占目录（保留待复核）:", suite)
+
+    def exercise(kind, *options):
+        if plain(suite) != owner or checked_image(root, args.config, args.app) != (image, identity, temp):
+            raise RuntimeError("映像或工作根已变更")
+        case = Path(tempfile.mkdtemp(prefix="case_", dir=suite))
+        work, data = case / "work", case / "data"
+        if len(str(data).encode("utf-16-le")) // 2 >= 248:
+            raise RuntimeError("数据改道路径过长")
+        work.mkdir()
+        (data / "Auto7z").mkdir(parents=True)
+        cfg = dict(Language=args.language, Format="7z", Volume="0", OutputPath="",
+                   GenerateSHA256=False, AutoSave=False)
+        with (data / "Auto7z" / "Auto7z.json").open("x", encoding="utf-8") as stream:
+            json.dump(cfg, stream)
+        source = work / ("sample.txt" if options else "-dashfile.txt")
+        argv = list(options)
+        if kind == "unknown" and not absent(work / options[0]):
+            raise RuntimeError("未知开关在磁盘上已存在，不能作为负例")
+        if kind not in ("empty", "help"):
+            if kind != "missing":
+                with source.open("xb") as stream:
+                    stream.write(b"hello\n")
+                plain(source, False)
+            elif not absent(source):
+                raise RuntimeError("缺失输入意外存在")
+            argv.append(str(source) if options else source.name)
+        result = run(image, argv, work, data)
+        if result is RUN_FAILED:
+            raise RuntimeError("调用失败，停止后续用例")
+        if kind not in ("empty", "help", "missing"):
+            plain(source, False)
+            if source.read_bytes() != b"hello\n":
+                return False
+        elif not absent(source):
+            return False
+        return verdict(result, text, kind, options, str(source), archive_delivered(source, text))
+
+    return contract(exercise)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (OSError, RuntimeError, ValueError, ElementTree.ParseError) as error:
+        print("  !!   验证中止:", type(error).__name__)
+        sys.exit(2)

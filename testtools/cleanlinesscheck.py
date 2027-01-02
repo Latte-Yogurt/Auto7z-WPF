@@ -50,8 +50,11 @@ def ok(msg):
 
 
 def walk():
+    def unreadable(error):
+        raise error  # os.walk 默认忽略枚举失败，不能把不完整的扫描算作合规。
+
     out = []
-    for root, dirs, files in os.walk(SRC):
+    for root, dirs, files in os.walk(SRC, onerror=unreadable):
         dirs[:] = [d for d in dirs if d not in EXCLUDE]
         for n in files:
             if n.endswith(".cs") and n not in GENERATED:
@@ -63,7 +66,14 @@ def rel(p):
     return os.path.relpath(p, SRC).replace("\\", "/")
 
 
-files = walk()
+try:
+    files = walk()
+except OSError as error:
+    print("!! 源码目录枚举失败：", error)
+    sys.exit(1)
+if not files:
+    print("!! 未找到可检查的非生成 .cs 文件：", SRC)
+    sys.exit(1)
 print("=" * 74)
 print("代码清洁度守卫")
 print("=" * 74)

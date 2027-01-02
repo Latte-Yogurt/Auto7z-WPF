@@ -37,6 +37,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+from cs_scan import code, methods, source_files
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 SRC = Path(P) / "Auto7z_WPF" / "Auto7z_WPF"
@@ -87,16 +88,6 @@ def check(name, ok, detail=""):
     print(("  OK   " if ok else "  !!   ") + name + ("  --- " + detail if detail else ""))
 
 
-def product_cs_files():
-    out = []
-    for f in SRC.rglob("*.cs"):
-        s = str(f)
-        if "\\obj" in s or "\\bin" in s or "\\objgui" in s:
-            continue
-        out.append(f)
-    return out
-
-
 def layer_of(rel):
     if rel.startswith("ViewModel"):
         return "ViewModel"
@@ -109,49 +100,64 @@ def layer_of(rel):
     return "UI"   # 根目录下的 Window / App
 
 
-def strip_comments(text):
-    out = []
-    i, n = 0, len(text)
-    while i < n:
-        c = text[i]
-        if c == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] != "\n":
-                i += 1
-        elif c == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                i += 1
-            i += 2
-        else:
-            out.append(c)
-            i += 1
-    return "".join(out)
+def allowed_use(source, target, typ, text):
+    """Bound the exception to each actual declaration/call site, not its file.
+
+    No special treatment for DebugAutoDriver: its Window is a framework class,
+    not a product UI dependency. A new UI edge there is a violation too.
+    """
+    runner = source in ('Services/ConsoleTaskRunner.cs', 'Services/ShellMenuTaskRunner.cs')
+    rules = []
+    if runner and typ == 'Auto7zViewModel' and target == 'ViewModel/Auto7zViewModel.cs':
+        if not re.search(r'\bShellCommandService\.RunByMode\(\s*_viewModel\s*,', text):
+            return False
+        rules = [(None, r'private\s+readonly\s+Auto7zViewModel\s+_viewModel\s*;'),
+                 (Path(source).stem, r'\(\s*Auto7zViewModel\s+viewModel\s*\)')]
+    elif (source, target, typ) == ('Services/ShellCommandService.cs', 'ViewModel/Auto7zViewModel.cs', 'Auto7zViewModel'):
+        rules = [('RunByMode', r'RunByMode\(\s*Auto7zViewModel\s+viewModel\s*,')]
+    elif (source, target, typ) == ('Services/ShellMenuTaskRunner.cs', 'Views/ProcessWindow.xaml.cs', 'ProcessWindow'):
+        rules = [('Run', r'var\s+progress\s*=\s*new\s+ProcessWindow\s*\(\s*\)'),
+                 ('RunWithProgress', r'RunWithProgress\(\s*string\s+mode\s*,\s*ProcessWindow\s+progress\s*\)'),
+                 ('RunWorker', r'RunWorker\(\s*string\s+mode\s*,\s*ProcessWindow\s+progress\s*,')]
+    elif (source, target, typ) == ('Services/MessageService.cs', 'Views/MessageWindow.xaml.cs', 'MessageWindow'):
+        rules = [('AskYesNo', r'new\s+MessageWindow\s*\{\s*Owner\s*=\s*owner\s*\}'),
+                 ('ResolveOwner', r'main\s+is\s+MessageWindow\b'),
+                 ('Show', r'new\s+MessageWindow\s*\{\s*Owner\s*=\s*ResolveOwner\(app\)\s*\}')]
+    elif (source, target, typ) == ('Services/MessageService.cs', 'Views/PasswordWindow.xaml.cs', 'PasswordWindow'):
+        rules = [('AskPassword', r'new\s+PasswordWindow\s*\{\s*Owner\s*=\s*owner\s*\}')]
+    if not rules or not re.search(r'\bclass\s+' + Path(source).stem + r'\b', text):
+        return False
+    spans = list(methods(text))
+    remaining = {m.start() for m in re.finditer(r'\b' + typ + r'\b', text)}
+    for method, pattern in rules:
+        # Only one syntactic occurrence per reviewed site. Removing an edge
+        # is fine; copying it even into the same method is not an exemption.
+        for m in re.finditer(pattern, text):
+            if method and not any(name == method and a <= m.start() and b >= m.end() for name, a, b in spans):
+                continue
+            remaining.discard(text.index(typ, m.start(), m.end()))
+            break
+    return not remaining
 
 
-def main():
-    os.makedirs(SDK, exist_ok=True)
-
-    print("=" * 76)
-    print("耦合分析：循环依赖 / 层级倒置 / 扇出过大")
-    print("=" * 76)
-
-    files = product_cs_files()
-
-    # 1) 收集每个文件里定义的类型名
+def dependencies(files):
+    # Keep the original first-definition graph for COUPLE-1 and COUPLE-3.
+    # An exception for COUPLE-2 additionally needs the primary declaration,
+    # not whichever partial file happened to be enumerated first.
     type_to_file = {}
+    primary = {}
     file_text = {}
-    for f in files:
-        try:
-            raw = f.read_bytes().decode("utf-8-sig", errors="replace")
-        except OSError:
-            continue
-        rel = str(f).replace(str(SRC) + os.sep, "")
-        clean = strip_comments(raw)
+    for rel, raw in sorted(files.items()):
+        clean = code(raw)
         file_text[rel] = clean
         for m in re.finditer(r"\b(?:class|struct|interface|enum)\s+([A-Za-z_]\w*)", clean):
             t = m.group(1)
             if len(t) >= 4:
                 type_to_file.setdefault(t, rel)
+                if Path(rel).name in (t + '.cs', t + '.xaml.cs'):
+                    primary[t] = rel
+    if not type_to_file:
+        raise ValueError('NO EVIDENCE: no product types')
 
     # 2) 统计每个文件对其他类型的引用
     #
@@ -172,20 +178,18 @@ def main():
         for t in type_to_file:
             if t in defined_here:
                 continue
-            # 粗筛：所有下面 8 条 pattern 都要求类型名以整词出现，
+            # 粗筛：以下 pattern 都要求类型名以整词出现，
             # 而整词出现必然要求该子串先出现在文本里。
-            # 这一步把「90 文件 × 200 类型 × 8 正则 = 14.4 万次 re.search」
-            # 降到「90 × 200 次 str.find」+ 少数真正命中的正则调用。
-            # 实测 coupling_check.py 从 11.0s 降到 1.1s，输出逐字节一致。
+            # 只对含该字符串的文件做正则匹配。
             if t not in text:
                 continue
             esc = re.escape(t)
             patterns = [
-                r"\bnew\s+%s\s*[(\[{]" % esc,          # new X(
+                r"\bnew\s+(?:[\w.]+\.)?%s\s*[(\[{]" % esc,  # new X( / new Namespace.X(
                 r"\b%s\s*\." % esc,                     # X.Static / X.Prop
-                r"\b%s\s+[a-z_]\w*\s*[;=,)]" % esc,    # X var;
+                r"\b%s\s+\w+\s*[;=,){(]" % esc,          # X var; / X Property { / X Method(
                 r"\(\s*%s\s*\)" % esc,                  # (X)
-                r"\bas\s+%s\b" % esc,                     # as X
+                r"\b(?:as|is)\s+%s\b" % esc,                     # as X
                 r"<\s*%s\s*[,>]" % esc,                    # <X>
                 r":\s*%s\b" % esc,                          # : X
                 r"\b%s\s*\?" % esc,                       # X?
@@ -196,7 +200,9 @@ def main():
                     # 上一条 pattern 会把 `MainWindow.` 也算进来，
                     # 所以这里再确认它不是形如 `<identifier>.MainWindow.`
                     if pat == r"\b%s\s*\." % esc:
-                        if re.search(r"\w\s*\.\s*%s\s*\." % esc, text):
+                        if not any(not text[:m.start()].rstrip().endswith('.') or
+                                   re.search(r'\bAuto7z_WPF(?:\.\w+)*\.$', text[:m.start()].rstrip())
+                                   for m in re.finditer(pat, text)):
                             continue
                     deps[rel].add(t)
                     break
@@ -209,6 +215,27 @@ def main():
             if target and target != rel:
                 file_deps[rel].add(target)
 
+    inverted = []
+    for rel, types in deps.items():
+        for typ in sorted(types):
+            target = primary.get(typ, type_to_file[typ])
+            source_layer, target_layer = layer_of(rel), layer_of(target)
+            if source_layer == 'Services' and target_layer in ('ViewModel', 'UI'):
+                if not allowed_use(rel, target, typ, file_text[rel]):
+                    inverted.append((rel, target))
+            if source_layer == 'Models' and target_layer in ('Services', 'ViewModel', 'UI'):
+                inverted.append((rel, target))
+    return file_deps, inverted
+
+
+def main():
+    os.makedirs(SDK, exist_ok=True)
+    print('=' * 76)
+    print('耦合分析：循环依赖 / 层级倒置 / 扇出过大')
+    print('=' * 76)
+    files = {p.relative_to(SRC).as_posix(): p.read_text(encoding='utf-8-sig')
+             for p in source_files(SRC, '.cs')}
+    file_deps, inverted = dependencies(files)
     # ---- 循环依赖 ----
     cycles = []
     seen = set()
@@ -232,40 +259,6 @@ def main():
 
     # ---- 层级倒置 ----
     #
-    # **Services 目录里混着两类东西，不能一刀切。**
-    #
-    #   · 纯服务（FileSystemHelper / HashingService / JsonConfig / LogService…）
-    #     只处理数据与文件系统，**不该知道 UI 的存在**。
-    #     它们一旦引用 ViewModel 或 Window，就无法脱离界面测试。
-    #
-    #   · 编排者（ConsoleTaskRunner / ShellMenuTaskRunner）
-    #     职责就是「把一次任务驱动起来」—— 它必然要拿 ViewModel。
-    #   · UI 服务（MessageService）
-    #     职责就是弹窗 —— 它必然要引用 Window。
-    #
-    # 第一版没区分这两类，把所有 Services -> UI 都报成「层级倒置」，
-    # 其中一半是设计使然而非缺陷。现在只对**纯服务**报警。
-    ORCHESTRATORS = {
-        "ConsoleTaskRunner", "ShellMenuTaskRunner",     # 任务编排
-        "MessageService",                                # 消息框（职责就是弹窗）
-        "ShellCommandService",                           # 命令行分发（按模式驱动 ViewModel）
-        "DebugAutoDriver",                               # 测试驱动（专门驱动 UI）
-    }
-
-    inverted = []
-    for a, targets in file_deps.items():
-        la = layer_of(a)
-        stem = Path(a).stem
-        for b in targets:
-            lb = layer_of(b)
-            if la == "Services" and lb in ("ViewModel", "UI"):
-                if stem in ORCHESTRATORS:
-                    continue
-                inverted.append((a, b))
-            # Models 是纯数据，任何时候都不该依赖上层
-            if la == "Models" and lb in ("Services", "ViewModel", "UI"):
-                inverted.append((a, b))
-
     print("\n【层级倒置】%d 处" % len(inverted))
     for a, b in sorted(inverted):
         print("    %-46s -> %s" % (a, b))

@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
 from safe_ops import safe_rmtree
-from conout import decode_product_output
+from probe_output import decode_streams
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
@@ -203,9 +203,9 @@ def main():
     src.write_text("restart", encoding="utf-8")
 
     p1 = subprocess.Popen([EXE, "-z", str(src)], env=env_b, cwd=work_b,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        p1.wait(timeout=60)
+        decode_streams(*p1.communicate(timeout=60))
     except subprocess.TimeoutExpired:
         p1.kill()
     time.sleep(0.3)   # 不等待 —— 就是这个场景：立即重启
@@ -214,7 +214,7 @@ def main():
     src2.write_text("restart2", encoding="utf-8")
     rc2 = subprocess.run([EXE, "-z", str(src2)], env=env_b, cwd=work_b,
                          capture_output=True, timeout=120)
-    out2 = decode_product_output(rc2.stdout)[0]
+    decode_streams(rc2.stdout, rc2.stderr)
 
     archives = list(Path(work_b).rglob("*.7z"))
     check("立即重启后新实例正常完成任务", rc2.returncode == 0 and len(archives) >= 1,
@@ -232,14 +232,17 @@ def main():
     procs = []
     for s in srcs:
         procs.append(subprocess.Popen([EXE, "-z", s], env=env_c, cwd=work_c,
-                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE))
         time.sleep(0.15)
 
+    captures = []
     for p in procs:
         try:
-            p.wait(timeout=90)
+            captures.append(p.communicate(timeout=90))
         except subprocess.TimeoutExpired:
             p.kill()
+    for stdout, stderr in captures:
+        decode_streams(stdout, stderr)
 
     time.sleep(1)
     arcs_c = list(Path(work_c).rglob("*.7z"))
@@ -253,16 +256,17 @@ def main():
     src_d.write_text("exiting", encoding="utf-8")
 
     pd = subprocess.Popen([EXE, "-z", str(src_d)], env=env_d, cwd=work_d,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(0.1)   # 让它刚开始就发第二个
     src_d2 = Path(work_d) / "d2.txt"
     src_d2.write_text("second", encoding="utf-8")
     r_d2 = subprocess.run([EXE, "-z", str(src_d2)], env=env_d, cwd=work_d,
                           capture_output=True, timeout=120)
     try:
-        pd.wait(timeout=60)
+        decode_streams(*pd.communicate(timeout=60))
     except subprocess.TimeoutExpired:
         pd.kill()
+    decode_streams(r_d2.stdout, r_d2.stderr)
 
     check("退出期间的新请求被正常处理（不崩）", r_d2.returncode in (0, 1),
           "第二个实例 rc=%s" % r_d2.returncode)

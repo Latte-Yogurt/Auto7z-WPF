@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
 from safe_ops import safe_rmtree
-from conout import decode_product_output
+from probe_output import decode_streams
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
@@ -165,7 +165,7 @@ def main():
 
     rc2 = subprocess.run([EXE, "-z", str(src_dir)], env=env2, cwd=work2,
                          capture_output=True, timeout=180)
-    out2 = decode_product_output(rc2.stdout)[0]
+    decode_streams(rc2.stdout, rc2.stderr)
     # 断言只用源内指定目录的 .7z 数量；总数仅作诊断。
     inside_archives = list(inside_out.rglob("*.7z"))
     all_archives = list(Path(work2).rglob("*.7z"))

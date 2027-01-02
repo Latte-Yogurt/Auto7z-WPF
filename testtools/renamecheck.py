@@ -16,6 +16,7 @@ r"""改名残留检查（B04 的回归保护，以及 §4 命名阶段的收口�
 退出码：0 = 没有残留且新名一致；1 = 有残留或不一致。
 """
 import re
+import xml.etree.ElementTree as ET
 import sys
 from pathlib import Path
 
@@ -24,6 +25,7 @@ from pathlib import Path
 # 使本文件的检查项实际从未执行。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import source_dir, project_root  # noqa: E402
+from cs_scan import source_files
 DEFAULT_SRC = source_dir()
 
 if len(sys.argv) > 1:
@@ -36,12 +38,21 @@ else:
 #
 # 白名单：PasswordWindow.xaml 的 PasswordTitle 是**有意保留**的 ——
 # 那个窗口确实是密码窗口，语义正确。提示词明确要求保留它。
-# 所以检查旧名残留时按「文件」豁免，不是按名字豁免。
-ALLOWED_OLD = {
-    # (旧名, 允许残留的文件名)
-    ("PasswordTitle", "PasswordWindow.xaml"),   # 密码窗口自己那份，文件名按前缀匹配
-    ("PasswordTitle", "PasswordWindow.g.cs"),  # 上面那份的生成代码，见 collect() 的过滤
-}
+# 只保留密码窗口自己的标题 TextBlock，非整文件豁免。
+PASSWORD_XAML = 'Views/PasswordWindow.xaml'
+XAML = '{http://schemas.microsoft.com/winfx/2006/xaml}'
+PRESENTATION = '{http://schemas.microsoft.com/winfx/2006/xaml/presentation}'
+
+
+def password_title_allowed(rel, text):
+    if rel != PASSWORD_XAML or text.count('PasswordTitle') != 1:
+        return False
+    root = ET.fromstring(text)
+    titles = [node for node in root.iter() if node.get(XAML + 'Name') == 'PasswordTitle']
+    return (root.tag == PRESENTATION + 'Window' and root.get(XAML + 'Class') == 'Auto7z_WPF.PasswordWindow'
+            and len(titles) == 1 and titles[0].tag == PRESENTATION + 'TextBlock'
+            and titles[0].get('Text') == '{DynamicResource PasswordWindowTitle}')
+
 
 RENAMES = [
     ("PasswordTitle", "MessageTitle",
@@ -60,19 +71,13 @@ RENAMES = [
 def read(p):
     raw = p.read_bytes()
     if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return raw.decode("utf-16", errors="replace")
-    return raw.decode("utf-8", errors="replace")
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
 
 
 def collect():
     files = []
-    for p in sorted(SRC.rglob("*")):
-        if not p.is_file():
-            continue
-        if p.suffix not in (".cs", ".xaml"):
-            continue
-        if any(x in p.parts for x in ("bin", "obj", "objgui", "build")):
-            continue
+    for p in source_files(SRC, ('.cs', '.xaml')):
         # 生成代码（*.g.cs / *.g.i.cs / *.Designer.cs）不参与改名检查：
         # 它们由 XAML 编译器按 x:Name 生成，名字对不对要看源文件。
         if p.name.endswith(".g.cs") or p.name.endswith(".g.i.cs") or p.name.endswith(".Designer.cs"):
@@ -88,7 +93,7 @@ def main():
 
     files = collect()
     texts = {p: read(p) for p in files}
-    all_text = "\n".join(texts.values())
+    retained = password_title_allowed(PASSWORD_XAML, texts.get(SRC / PASSWORD_XAML, ""))
 
     print("=" * 74)
     print("改名残留检查: %s" % SRC)
@@ -96,6 +101,8 @@ def main():
     print("=" * 74)
 
     failures = []
+    if not retained:
+        failures.append('密码窗口专属标题缺失、重复或控件上下文异常')
 
     # ---- 1) 旧名残留 ----
     for old, new, desc in RENAMES:
@@ -103,8 +110,8 @@ def main():
         hits = []
         for p, t in texts.items():
             for i, l in enumerate(t.splitlines(), 1):
-                if old in l and (old, p.name) not in ALLOWED_OLD:
-                    hits.append("%s:%d  %s" % (p.name, i, l.strip()[:90]))
+                if old in l and not (old == 'PasswordTitle' and retained and p.relative_to(SRC).as_posix() == PASSWORD_XAML):
+                    hits.append("%s:%d  %s" % (p.relative_to(SRC), i, l.strip()[:90]))
         if hits:
             print("  !! RN1 旧名「%s」仍有 %d 处残留（应改为 %s）"
                   % (old, len(hits), new))
@@ -112,8 +119,7 @@ def main():
                 print("        %s" % h)
             failures.append("旧名 %s 残留 %d 处" % (old, len(hits)))
         else:
-            allowed = [f for (o, f) in ALLOWED_OLD if o == old]
-            extra = ("（%s 属有意保留）" % "、".join(allowed)) if allowed else ""
+            extra = "（密码窗口标题属有意保留）" if old == 'PasswordTitle' and retained else ""
             print("  ✓  RN1 旧名「%s」已无残留%s —— %s" % (old, extra, desc))
 
     # ---- 2) 新名一致：XAML 有定义 + 代码有引用 ----
@@ -130,11 +136,10 @@ def main():
                 failures.append("新名 %s 无引用" % new)
             continue
 
-        defined = re.search(r'x:Name="%s"' % re.escape(new), all_text)
         xaml_def = [(p.name, i) for p, t in texts.items()
                     if p.suffix == ".xaml"
                     for i, l in enumerate(t.splitlines(), 1)
-                    if 'x:Name="%s"' % re.escape(new) in l]
+                    for _ in re.finditer(r'x:Name="%s"' % re.escape(new), l)]
         code_ref = [(p.name, i) for p, t in texts.items()
                     if p.suffix == ".cs"
                     for i, l in enumerate(t.splitlines(), 1)
@@ -149,6 +154,8 @@ def main():
         if not xaml_def:
             print("  !! RN2 新名「%s」在 XAML 里没有 x:Name 定义" % new)
             failures.append("新名 %s 无 XAML 定义" % new)
+        elif len(xaml_def) != 1:
+            failures.append("新名 %s 重复定义" % new)
         elif not code_ref and not xaml_ref:
             print("  !! RN2 新名「%s」在 XAML 有定义，但任何地方都没有引用 —— 改名可能漏了" % new)
             failures.append("新名 %s 无引用" % new)

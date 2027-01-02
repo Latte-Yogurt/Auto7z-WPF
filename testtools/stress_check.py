@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
 from safe_ops import safe_rmtree
-from conout import decode_product_output
+from probe_output import combined_output, decode_streams
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
 EXE = os.path.join(P, "Auto7z_WPF", "Auto7z_WPF", "bin", "Debug", "Auto7z.exe")
@@ -72,7 +72,7 @@ def prep(tag):
 def run(args, env, cwd, timeout=120):
     try:
         p = subprocess.run([EXE] + args, capture_output=True, env=env, cwd=cwd, timeout=timeout)
-        out = decode_product_output((p.stdout or b"") + (p.stderr or b""))[0]
+        out = combined_output(p)
         return p.returncode, out
     except subprocess.TimeoutExpired:
         return None, "(超时)"
@@ -160,16 +160,19 @@ def main():
         open(src, "w", encoding="utf-8").write("concurrent%d" % i)
         procs.append((i, subprocess.Popen(
             [EXE, "-z", src], env=env_c, cwd=w_c,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)))
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)))
 
     crash_c = []
+    captures = []
     for i, p in procs:
         try:
-            out, _ = p.communicate(timeout=120)
+            out, err = p.communicate(timeout=120)
         except subprocess.TimeoutExpired:
             p.kill()
-            out, _ = p.communicate()
-        text = decode_product_output(out or b"")[0]
+            out, err = p.communicate()
+        captures.append((i, p, out, err))
+    for i, p, out, err in captures:
+        text = "".join(decode_streams(out, err))
         if crashed(p.returncode, text):
             crash_c.append((i, p.returncode, text[:200]))
 

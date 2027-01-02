@@ -2,8 +2,9 @@
 r"""审查弃用方法与废键值:
 - 词典里的键有没有被引用
 - public 方法有没有被人调用
-- 配置文件里的键有没有被代码读取
+- 仅 --config-fixture 审查受控合成配置，不读取常规运行配置
 """
+import argparse
 import io
 import json
 import os
@@ -18,15 +19,33 @@ from pathlib import Path
 # 使本文件的检查项实际从未执行。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import source_dir, project_root  # noqa: E402
-_default = source_dir()
-PROJECT = Path(sys.argv[1]) if len(sys.argv) > 1 else _default
-LANG_DIR = PROJECT / "Resources" / "Languages"
+from run_taskstatetmp import plain
+from test_env import isolated_root
 
-# 产品的数据目录可能被改到 %TEMP% 下（见 test_env.py）：优先读改道变量，
-# 否则读到的是用户真实那份配置，报告里"配置键有没有被代码引用"那节就没意义了。
-_root = os.environ.get("AUTO7Z_DATA_ROOT")
-CFG = (Path(_root) if _root and os.path.isabs(_root)
-       else Path(os.environ["LOCALAPPDATA"])) / "Auto7z" / "Auto7z.json"
+
+def config_fixture():
+    """只读本次准备的专用夹具。即使显式指定，也不接受父套件或用户根。"""
+    safe = Path(os.environ.get("AUTO7Z_SAFE_ROOT", ""))
+    root = Path(os.environ.get("AUTO7Z_DATA_ROOT", ""))
+    temp = Path(os.environ.get("TEMP", ""))
+    if (not safe.is_absolute() or safe == Path(safe.anchor) or safe not in temp.parents
+            or temp != Path(os.environ.get("TMP", "")) or root != isolated_root("find_dead2")):
+        raise RuntimeError("拒绝非隔离的配置夹具")
+    marker = root / ".auto7z-test-suite"
+    plain(marker, False)
+    if marker.read_bytes() != b"find_dead2":
+        raise RuntimeError("夹具归属标记不符")
+    cfg = root / "Auto7z" / "Auto7z.json"
+    plain(cfg, False)
+    return cfg
+
+
+parser = argparse.ArgumentParser(allow_abbrev=False)
+parser.add_argument("project", nargs="?", type=Path)
+parser.add_argument("--config-fixture", action="store_true", help="只读 find_dead2 专用合成配置")
+args = parser.parse_args()
+PROJECT = args.project or source_dir()
+LANG_DIR = PROJECT / "Resources" / "Languages"
 
 # 收集全部源码
 sources = []
@@ -107,18 +126,18 @@ print("")
 print("=" * 66)
 print("三、配置文件里的键")
 print("=" * 66)
-if CFG.exists():
+if args.config_fixture:
     try:
-        values = json.loads(CFG.read_text(encoding="utf-8"))
-    except Exception as e:
-        values = None
-        print("  !! 配置不是合法 JSON: %s" % e)
-    if values is not None:
-        for name in values:
-            read = ('"%s"' % name) in all_text
-            print("  %-20s %s" % (name, "被代码引用" if read else "!! 无人引用"))
+        values = json.loads(config_fixture().read_text(encoding="utf-8"))
+        if not isinstance(values, dict):
+            raise ValueError("配置顶层必须为对象")
+    except (ValueError, RuntimeError, OSError) as exc:
+        parser.error("合成配置不可用: " + type(exc).__name__)
+    for name in values:
+        read = ('"%s"' % name) in all_text
+        print("  %-20s %s" % (name, "被代码引用" if read else "!! 无人引用"))
 else:
-    print("  (配置不存在)")
+    print("  (未执行：未指定 --config-fixture，不读取运行配置)")
 
 print("")
 print("=" * 66)

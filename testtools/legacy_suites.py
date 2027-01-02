@@ -29,8 +29,7 @@ r"""把此前「写好但从未接入」的 9 个测试脚本纳入回归。
 
 结论：**「写好了」不等于「在跑」。** 本模块把这 9 个脚本逐个接入。
 """
-import io
-import os
+import importlib.util
 import re
 import subprocess
 import sys
@@ -38,82 +37,76 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parent
-PROJECT_APP = WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF" / "bin" / "Debug" / "Auto7z.exe"
 
 # 串行守卫：本脚本会串行拉起 9 个测试脚本，期间必须独占临时目录。
 sys.path.insert(0, str(HERE))
 from run_lock import guard_test_run  # noqa: E402
 from conout import decode_product_output
-guard_test_run(Path(__file__).name)
+from regression_evidence import DUAL_BUILDS, LEGACY_CASES
+from run_taskstatetmp import absent, plain
+from test_env import child_env
+RUN_LOCK = guard_test_run(Path(__file__).name)
 
 # 逐个脚本的执行方式。有些需要额外参数，有些输出格式不同。
 CASES = [
     # (文件名, 支持哪个参数, 判定正则, 说明)
     #
-    # 「支持哪个参数」这一列是必要的：九个脚本是不同时期写的，
-    # 指定被测构建的方式不统一 —— 有的认 --config，有的认 --app，
-    # 有的两者都不认（硬编码 Debug）。早先本模块一律用默认值，
-    # 结果**回归里只测了各脚本自己的默认构建**：
-    # cmd_escape / cancel_residue 默认 Release，cmd_real / heuristic 默认 Debug，
-    # 其余干脆写死 Debug。于是 Release 构建实际上只被两个脚本测到。
-    ("roundtrip_test.py", "none", r"全部一致", "压缩→解压→SHA256 内容一致性"),
-    ("password_adopt_test.py", "none", r"全部通过", "解压成功后正确密码必须回写配置"),
+    # 六项在模块导入时优先 Release；其中两项虽解析 --config，却不据此重设 EXE。
+    # 父进程只分派，独立子进程在 main 前绑定映像并核对子脚本自己报告的路径。
+    ("roundtrip_test.py", "bound", r"全部一致", "压缩→解压→SHA256 内容一致性"),
+    ("password_adopt_test.py", "bound", r"全部通过", "解压成功后正确密码必须回写配置"),
     ("extract_partial_test.py", "app", r"全部通过", "批量解压失败结论不被后续成功覆盖"),
-    ("cmd_escape_test.py", "config", r"全部通过", "命令行参数转义与格式矩阵"),
+    ("cmd_escape_test.py", "bound", r"全部通过", "命令行参数转义与格式矩阵"),
     ("cmd_real_test.py", "app", r"全部通过", "真实 cmd 语义（含退出码与相对路径）"),
-    ("archive_security_test.py", "none", r"失败 0", "恶意归档与文件系统边界"),
-    ("overwrite_resource_test.py", "none", r"全部通过", "覆盖行为与资源保护"),
-    ("cancel_residue_test.py", "config", r"全部通过", "取消/强杀后的残留检查"),
+    ("archive_security_test.py", "bound", r"失败 0", "恶意归档与文件系统边界"),
+    ("overwrite_resource_test.py", "bound", r"全部通过", "覆盖行为与资源保护"),
+    ("cancel_residue_test.py", "bound", r"全部通过", "取消/强杀后的残留检查"),
     ("heuristic_probe.py", "app", r"0 条", "启发式探测：找不符合预期设计的行为"),
 ]
 
 
-def legacy_data_root(name):
-    """本模块给某个历史脚本分配的数据根：%TEMP%\\Auto7zTest_data\\legacy\\<脚本名>。
-
-    为什么不再放工程根下的 `tmp\\legacy_data`：
-      1. 源码树被测试产物污染 —— 那棵树里有配置、TaskState.json、7-Zip 组件
-         和预热用的测试压缩包，跑一轮就多一份，`git status` 一直挂着；
-      2. 它不在 `safe_rmtree` 的白名单里（白名单只放行 %TEMP% 之下且带
-         `Auto7zTest_data` 标记），所以清理逻辑管不到它，只能靠下次覆盖。
-
-    路径算在 %TEMP% 下之后，`test_env.MARKER` 与 `safe_ops` 的白名单同时生效。
-    """
-    temp = os.environ.get("TEMP", r"C:\Windows\Temp")
-    return Path(temp) / "Auto7zTest_data" / "legacy" / Path(name).stem
+def build_image(build):
+    if build not in DUAL_BUILDS:
+        raise ValueError("无效构建配置")
+    app = WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF" / "bin" / build / "Auto7z.exe"
+    plain(app, False)
+    if not absent(app.parent / ".config"):
+        raise RuntimeError("不能使用便携目录")
+    return app
 
 
-def ensure_components(data_root, app):
-    """先跑一次产品，让它把 7z.exe / 7z.dll 释放到 data_root 下。
-
-    为什么需要：部分脚本（如 cmd_real_test 的加密用例）要直接用 7z.exe 构造测试包，
-    而组件是产品首次运行时才释放的。数据根若是全新的空目录，
-    那些脚本会报「找不到 7z.exe，无法构造加密包」——
-    看起来像脚本坏了，其实只是没预热。
-    """
-    marker = Path(data_root) / "Auto7z" / "7-Zip" / "7z.exe"
-    if marker.exists():
-        return True
-
-    warm = Path(data_root) / "_warm"
-    warm.mkdir(parents=True, exist_ok=True)
-    seed = warm / "seed.txt"
-    seed.write_text("warmup", encoding="utf-8")
-    env = dict(os.environ)
-    env["AUTO7Z_DATA_ROOT"] = str(data_root)
-    try:
-        subprocess.run([str(app), "-z", str(seed)], cwd=str(warm), env=env,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=300)
-    except Exception:
-        return False
-    return marker.exists()
-
-
-def run_one(name, extra, pattern, build="Debug", support="none"):
+def child_command(name, build, support):
+    if (name, support) not in [(n, s) for n, s, *_ in CASES] or name not in LEGACY_CASES:
+        raise ValueError("未登记的子脚本或映像绑定方式")
     script = HERE / name
-    if not script.is_file():
-        return False, "脚本缺失"
+    plain(script, False)
+    app = build_image(build)
+    if support == "app":
+        return [sys.executable, str(script), "--app", str(app)]
+    if support == "bound":
+        return [sys.executable, "-B", str(HERE / "legacy_suites.py"), "--bound-case", name, build, str(app)]
+    raise ValueError("缺少显式构建选择")
+
+
+def bound_case(name, build, image):
+    # 只允许持锁调度器的子进程走此分支，不能用参数指定任意模块或映像。
+    if not RUN_LOCK.get("inherited") or child_command(name, build, "bound")[-1] != image:
+        return 2
+    script = HERE / name
+    spec = importlib.util.spec_from_file_location(script.stem, script)
+    module = importlib.util.module_from_spec(spec)
+    sys.argv = [str(script)]
+    if name in ("cmd_escape_test.py", "cancel_residue_test.py"):
+        sys.argv += ["--config", build]
+    spec.loader.exec_module(module)
+    if module.ROOT != WORKSPACE or not hasattr(module, "EXE"):
+        return 2
+    module.EXE = build_image(build)
+    return module.main()
+
+
+def run_one(name, pattern, build, support):
+    cmd = child_command(name, build, support)
 
     # 必须给每个子脚本**自己的**隔离数据根。
     #
@@ -132,36 +125,14 @@ def run_one(name, extra, pattern, build="Debug", support="none"):
     # config_guard 本来就提供了嵌套调用的正确姿势：父进程通过这个环境变量
     # 声明锁已持有，子进程的 claim_checkout() 直接返回占位句柄 0。
     # 这是官方支持的路径，不是绕过保护。
-    env = dict(os.environ)
+    # 子脚本使用自己的临时数据根。父层预热的组件不在这些根内，不能当成本例前提。
+    # extract_partial / heuristic 自行预热；cmd_real 在本例 C2 释放组件供 C4 核验。
+    env = child_env("legacy-%s-%s" % (build, Path(name).stem))
     env["AUTO7Z_TEST_CHECKOUT_INHERITED"] = "1"
     env["AUTO7Z_PROJECT_ROOT"] = str(WORKSPACE)
     # 串行锁同样要向下传：本模块已持 TEST 锁，被拉起的 9 个脚本里若有
     # 一键入口（自己会 guard_test_run），不知道这一点就会 exit 2。
-    env["AUTO7Z_RUN_LOCK_OWNER"] = str(os.getpid())
-    # **数据根放在 %TEMP% 下，不再写进工程根。**
-    #
-    # 早先是 `HERE.parent / "tmp" / "legacy_data" / ...` —— 每跑一轮回归
-    # 就在源码树里留下一棵 `tmp\legacy_data\`，里面是各脚本的产品数据目录
-    # （配置、TaskState、7-Zip 组件、预热用的测试压缩包）。
-    # 那既不进版本控制也没有清理归属，只在下次跑时被覆盖。
-    #
-    # 现在与 `test_env.isolated_root` 同根：%TEMP%\Auto7zTest_data\legacy\<脚本名>，
-    # 受 `safe_rmtree` 的白名单（必须在 %TEMP% 之下且带 Auto7zTest_data 标记）管辖。
-    env["AUTO7Z_DATA_ROOT"] = str(legacy_data_root(name))
-    Path(env["AUTO7Z_DATA_ROOT"]).mkdir(parents=True, exist_ok=True)
-
-    # 预热：确保该数据根里已有 7z 组件，否则依赖它的脚本会误报失败
-    app = PROJECT_APP if PROJECT_APP.is_file() else None
-    if app is not None:
-        ensure_components(env["AUTO7Z_DATA_ROOT"], app)
-
-    # 按脚本支持的参数形式指定被测构建，统一 driver 的覆盖范围
-    app_path = WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF" / "bin" / build / "Auto7z.exe"
-    cmd = [sys.executable, str(script)] + extra
-    if support == "config":
-        cmd += ["--config", build]
-    elif support == "app":
-        cmd += ["--app", str(app_path)]
+    env["AUTO7Z_RUN_LOCK_OWNER"] = str(RUN_LOCK["pid"])
 
     try:
         proc = subprocess.run(
@@ -181,6 +152,10 @@ def run_one(name, extra, pattern, build="Debug", support="none"):
         m = re.search(r"^(\w*Error): (.+)$", out, re.M)
         return False, "崩溃: %s" % (m.group(0) if m else "未知异常")
 
+    if support == "bound":
+        images = [s for s in out.splitlines() if s.startswith("被测程序:")]
+        if images != ["被测程序: " + cmd[-1]]:
+            return False, "未执行：子脚本映像缺失、重复或与构建不符"
     if re.search(pattern, out) and proc.returncode == 0:
         return True, tail[:70]
 
@@ -205,7 +180,7 @@ def run_one(name, extra, pattern, build="Debug", support="none"):
     return False, "退出码=%d 末行=%s" % (proc.returncode, tail[:60])
 
 
-def run_one_with_retry(name, extra, pattern, build="Debug", support="none"):
+def run_one_with_retry(name, pattern, build, support):
     """失败时重试一次。
 
     为什么需要重试：本组脚本里有依赖**单实例互斥**与**独占文件占用**的用例
@@ -216,23 +191,14 @@ def run_one_with_retry(name, extra, pattern, build="Debug", support="none"):
     这类失败不是产品问题，也不是脚本问题，是测试间的最小间隔不足。
     重试一次能吃掉这个抖动；若重试仍失败，那就是真问题，照常报出来。
     """
-    ok, detail = run_one(name, extra, pattern, build, support)
-    if ok:
-        return True, detail
+    ok, detail = run_one(name, pattern, build, support)
+    if ok or detail.startswith("未执行"):
+        return ok, detail
 
-    # 清掉可能残留的进程再试
-    try:
-        if os.name == "nt":
-            for name_ in ("Auto7z.exe", "Auto7zGUI.exe", "7z.exe"):
-                subprocess.run(["taskkill", "/F", "/IM", name_],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=15)
-    except Exception:
-        pass
-
+    # 缺乏进程归属证据，重试前也不得按映像名清场。
     import time
     time.sleep(2)
-    ok2, detail2 = run_one(name, extra, pattern, build, support)
+    ok2, detail2 = run_one(name, pattern, build, support)
     if ok2:
         return True, "重试后通过（首次: %s）" % detail[:40]
     return False, detail2
@@ -247,15 +213,16 @@ def main():
     total = passed = failed = 0
     problems = []
 
-    for build in ("Debug", "Release"):
-        app = WORKSPACE / "Auto7z_WPF" / "Auto7z_WPF" / "bin" / build / "Auto7z.exe"
-        if not app.is_file():
-            print("\n--- %s：跳过（未构建）---" % build)
-            continue
-
+    if tuple(case[0] for case in CASES) != LEGACY_CASES or DUAL_BUILDS != ("Debug", "Release"):
+        print("FAIL: 双构建计划缺项、重复或顺序错误")
+        return 1
+    for build in DUAL_BUILDS:
         print("\n--- %s ---" % build)
         for name, support, pattern, desc in CASES:
-            ok, detail = run_one_with_retry(name, [], pattern, build, support)
+            try:
+                ok, detail = run_one_with_retry(name, pattern, build, support)
+            except (OSError, RuntimeError, ValueError) as exc:
+                ok, detail = False, "未执行或环境校验失败: %s" % exc
             total += 1
             mark = "  OK   " if ok else "  !!   "
             print("%s%-28s %s" % (mark, name, detail))
@@ -269,7 +236,7 @@ def main():
     print("=" * 74)
     print("共 %d 项，通过 %d，失败 %d" % (total, passed, failed))
 
-    if failed:
+    if failed or total != 18:
         print("")
         print("失败明细：")
         for build, name, desc, detail in problems:
@@ -283,4 +250,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--bound-case"]:
+        sys.exit(bound_case(*sys.argv[2:]) if len(sys.argv) == 5 else 2)
     sys.exit(main())

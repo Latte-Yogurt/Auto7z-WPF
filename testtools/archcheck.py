@@ -23,14 +23,13 @@ r"""架构约束检查：防止「同一份知识写多遍」的耦合回潮。
 是刻意的解耦（工厂模式），不能合并成巨型类 —— 那不是原子化而是「原子服务」，
 用户明确反对。本检查以重复映射为主，另查静态类声明和 Hash 核心族文件数。
 """
-import io
 import os
 import re
-import sys
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+from cs_scan import blank, code, methods, source_files
 
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
@@ -43,186 +42,107 @@ problems = []
 
 
 def collect():
-    out = {}
-    for root, dirs, fs in os.walk(SRC):
-        dirs[:] = [d for d in dirs if d not in ("obj", "objgui", "bin")]
-        for n in fs:
-            if n.endswith(".cs"):
-                full = os.path.join(root, n)
-                out[os.path.relpath(full, SRC).replace("\\", "/")] = io.open(
-                    full, encoding="utf-8", errors="replace").read()
-    return out
+    return {p.relative_to(SRC).as_posix(): p.read_text(encoding='utf-8-sig')
+            for p in source_files(SRC, '.cs')}
 
 
 def fail(code, msg):
     problems.append((code, msg))
 
 
-print("=" * 74)
-print("架构约束：同一份知识只能有一处")
-print("=" * 74)
+SERVICE = 'Services/ShellCommandService.cs'
+_VALUES = re.compile(r'\bOperationMode\s*\.\s*(Auto|Zip|UnZip)\b')
+_COMPONENT = r'AppPaths\s*\.\s*ComponentsDirectory\b'
 
+
+def path_problems(rel, text):
+    # Exclude just the known property expression, once. A second use on the
+    # same line, including a second Path.Combine, must still be inspected.
+    clean = code(text)
+    literals = code(text, strings=True)
+    if rel == 'Services/SevenZipComponents.cs':
+        clean = re.sub(r'\bstring\s+ComponentsDirectory\s*=>\s*' + _COMPONENT + r'\s*;',
+                       lambda m: blank(m[0]), clean, count=1)
+    if rel == 'Services/AppPaths.cs':
+        literals = re.sub(r'\bstring\s+ComponentsDirectory\s*=>\s*Path\s*\.\s*Combine\s*\(\s*DataDirectory\s*,\s*"7-Zip"\s*\)\s*;',
+                          lambda m: blank(m[0]), literals, count=1)
+    for body, pattern in ((clean, r'\b' + _COMPONENT),
+                          (literals, r'\bPath\s*\.\s*Combine\s*\([^;]*?"7-Zip"\s*[,)]')):
+        for m in re.finditer(pattern, body):
+            yield '%s:%d' % (rel, body.count('\n', 0, m.start()) + 1)
+
+
+def architecture(files):
+    found = {'A1': [], 'A2': [], 'A3': [], 'A4': []}
+    for rel in ('Services/AppPaths.cs', 'Services/SevenZipComponents.cs'):
+        declarations = re.findall(r'\bstring\s+ComponentsDirectory\s*=>', code(files.get(rel, '')))
+        if len(declarations) != 1:
+            found['A1'].append('NO EVIDENCE: ComponentsDirectory 应唯一定义于 ' + rel)
+    svc = code(files.get(SERVICE, ''))
+    allowed = {}
+    for rule, name in (('A2', 'RunByMode'), ('A3', 'ParseOperationMode')):
+        spans = [(a, b) for method, a, b in methods(svc) if method == name]
+        if len(spans) != 1:
+            found[rule].append('%s 预期唯一，实际 %d' % (name, len(spans)))
+            continue
+        a, b = spans[0]
+        body = svc[a:b]
+        if rule == 'A2':
+            calls = ('RunExtractAndWait', 'RunCompressAndWait', 'RunAutoDispatchAndWait')
+            if not all(len(re.findall(r'\b' + call + r'\s*\(', body)) == 1 for call in calls) or not all(
+                    word in body for word in ('SwitchZip', 'SwitchUnZip')):
+                found[rule].append('RunByMode 分派证据不完整或重复')
+        elif set(_VALUES.findall(body)) != {'Auto', 'Zip', 'UnZip'}:
+            found[rule].append('ParseOperationMode 映射不完整')
+        allowed[rule] = a, b
+    parser = svc[slice(*allowed['A3'])] if 'A3' in allowed else ''
+    if not re.search(r'public\s+static\s+OperationMode\s+ParseOperationMode\s*\(\s*string\s+mode\s*\)', parser) or not re.search(
+            r'if\s*\(\s*!recognized\s*\)\s*return\s+OperationMode\.Auto\s*;\s*return\s+candidate\s*;\s*\}\s*$', parser
+    ) or len(re.findall(r'\breturn\b', parser)) != 2:
+        found['A4'].append('未知或 null 模式须回退 Auto，不能从注释或其它方法取得证据')
+    for rel, text in files.items():
+        found['A1'].extend(path_problems(rel, text))
+        masked = code(text)
+        literal = code(text, strings=True)
+        for method, a, b in methods(masked):
+            body = masked[a:b]
+            loc = '%s:%s' % (rel, method)
+            if not (rel == SERVICE and allowed.get('A2') == (a, b)):
+                if (('SwitchUnZip' in body and 'RunExtractAndWait' in body) or
+                        ('SwitchZip' in body and 'RunCompressAndWait' in body)):
+                    found['A2'].append(loc)
+            if rel == SERVICE and allowed.get('A3') == (a, b):
+                continue
+            # Distinct values plus a textual switch, if/else mapping, expression
+            # or lambda. Do not flag a lone default or an enum -> display label.
+            if len(set(_VALUES.findall(body))) >= 2 and (
+                    re.search(r'\bcase\s+"|"\s*=>', literal[a:b]) or
+                    re.search(r'\bSwitch(?:UnZip|Zip|Auto)\b|[?:]\s*OperationMode\s*\.|\breturn\s+OperationMode\s*\.', body)):
+                found['A3'].append(loc)
+        if rel == SERVICE and 'A3' in allowed:
+            a, b = allowed['A3']
+            masked = masked[:a] + blank(masked[a:b]) + masked[b:]
+        for i, line in enumerate(masked.splitlines(), 1):
+            if len(set(_VALUES.findall(line))) >= 2:
+                found['A3'].append('%s:%d (同一行多个枚举值)' % (rel, i))
+        if re.search(r'\b(?:Dictionary|IDictionary|IReadOnlyDictionary)\s*<[^;>]*\bOperationMode\s*>', masked):
+            found['A3'].append(rel + ' (映射表)')
+    return found
+
+
+print('=' * 74)
+print('架构约束：同一份知识只能有一处')
+print('=' * 74)
 files = collect()
-print("源文件 %d 个" % len(files))
-
-# ---------------------------------------------------------------- A1 组件路径
-print("\n【A1】组件路径只从 ComponentsDirectory 派生")
-# 跳过下列全限定 Path.Combine 形式后，按文件检查组件目录引用和 7-Zip 目录重算。
-stray = []
-for rel, text in files.items():
-    for i, line in enumerate(text.splitlines(), 1):
-        s = line.strip()
-        if s.startswith("//") or s.startswith("///"):
-            continue
-        if re.search(r'Path\.Combine\([^)]*Auto7z_WPF\.Services\.AppPaths\.ComponentsDirectory', s):
-            continue
-        # 剩余行中的 AppPaths.ComponentsDirectory 引用只允许出现在 SevenZipComponents.cs
-        if "AppPaths.ComponentsDirectory" in s and rel != "Services/SevenZipComponents.cs":
-            stray.append("%s:%d" % (rel, i))
-        # 组件目录被重新计算（不是引用 ComponentsDirectory）也算
-        if re.search(r'Path\.Combine\([^)]*"7-Zip"[^)]*\)', s) and rel != "Services/AppPaths.cs":
-            stray.append("%s:%d (重算 7-Zip 目录)" % (rel, i))
-if stray:
-    fail("A1", "组件路径被重复计算: " + ", ".join(stray[:4]))
-    print("  !!   " + ", ".join(stray[:4]))
-else:
-    print("  OK   组件路径只在 SevenZipComponents / AppPaths 各定义一次")
-
-# ---------------------------------------------------------------- A2 模式分派
-print("\n【A2】模式分派只有一处（ShellCommandService.RunByMode）")
-# 在 ShellCommandService.cs 之外按名称共现筛查重复分派，不分析 switch/if 控制流。
-dispatchers = []
-for rel, text in files.items():
-    if rel == "Services/ShellCommandService.cs":
-        continue
-    # 候选方法中同时出现解压开关与解压调用名，或压缩开关与压缩调用名。
-    for m in re.finditer(r'(private|public)[^{;]*\b\w+\([^)]*\)\s*\{', text):
-        start = m.start()
-        depth, end = 0, start
-        for k in range(text.find("{", start), len(text)):
-            if text[k] == "{":
-                depth += 1
-            elif text[k] == "}":
-                depth -= 1
-                if depth == 0:
-                    end = k
-                    break
-        body = text[start:end]
-        if ("SwitchUnZip" in body and "RunExtractAndWait" in body) or \
-           ("SwitchZip" in body and "RunCompressAndWait" in body):
-            dispatchers.append(rel)
-            break
-if dispatchers:
-    fail("A2", "模式分派重复出现在: " + ", ".join(sorted(set(dispatchers))))
-    print("  !!   " + ", ".join(sorted(set(dispatchers))))
-else:
-    print("  OK   分派逻辑只在 ShellCommandService")
-
-# ---------------------------------------------------------------- A3 开关→枚举
-#
-# 规则意图：**「模式文本 → OperationMode」这份映射知识只能有一处**。
-#
-# 旧判据是「除 ShellCommandService.cs 外不得出现 `private static OperationMode <name>(`」。
-# 那只是个代理指标，漏洞明显：换个可见性（`public`/`internal`）、换个返回类型写法、
-# 或把映射写进 lambda / 属性 getter / 普通方法体，都能绕过。
-#
-# 2026-12-12 修 D2-001 时改为直接盯**映射知识的实体形态**。判据必须精确到
-# 「这段代码在把多种模式值映射到枚举」，而不是「提到了这些字」——
-# 中文模式词（自动/压缩/解压…）在注释、`#region` 名、面向用户的文案里遍地都是，
-# 拿它当指纹会立刻淹没在误报里（实测首版规则一次报出 60+ 误报）。
-#
-# 采用三条文本启发式判据（前两条只滤除部分注释和指令，不排除字符串）：
-#   ① 同一行出现 ≥2 个不同的 `OperationMode.<值>` 字面量 —— 手工映射的典型形态；
-#   ② 存在 `Dictionary<…, OperationMode>` 之类映射表声明 —— 表驱动映射；
-#   ③ 候选方法的原文片段中同时出现字符串 case 和至少两种已列枚举值
-#      （例如 case "-z": 与 OperationMode.Zip、OperationMode.Auto 共现）。
-#
-# 这些模式用于定位可能重复的映射，不验证实际控制流，
-# 也不保证覆盖所有复制写法。
-print("\n【A3】开关→枚举映射只有一处（ShellCommandService.ParseOperationMode）")
-CANONICAL_PARSER_FILE = "Services/ShellCommandService.cs"
-
-_OPMODE_VALUES = ("OperationMode.Auto", "OperationMode.Zip", "OperationMode.UnZip")
-
-
-def _strip_noise(line):
-    """去掉行尾 // 注释，返回剩下的代码部分。字符串字面量不做处理（判据 ① 只数枚举字面量）。"""
-    s = line
-    idx = s.find("//")
-    if idx >= 0:
-        # 引号数为偶数才认为 // 在字符串外，简单起见按偶数判断
-        if s[:idx].count('"') % 2 == 0:
-            s = s[:idx]
-    return s
-
-
-parsers = []
-for rel, text in files.items():
-    if rel == CANONICAL_PARSER_FILE:
-        continue
-    lines = text.splitlines()
-
-    for i, raw in enumerate(lines, 1):
-        s = raw.strip()
-        if s.startswith("//") or s.startswith("///") or s.startswith("*") or s.startswith("#"):
-            continue
-        code = _strip_noise(raw)
-        # 判据 ①：同一代码行出现 ≥2 个不同枚举字面量
-        hit = [v for v in _OPMODE_VALUES if v in code]
-        if len(hit) >= 2:
-            parsers.append("%s:%d (同一行多个枚举字面量)" % (rel, i))
-            continue
-        # 判据 ②：映射表声明
-        if re.search(r'(Dictionary|IDictionary|IReadOnlyDictionary)\s*<[^>]*OperationMode\s*>', code):
-            parsers.append("%s:%d (映射表)" % (rel, i))
-
-    # 判据 ③：方法体内同时出现 case 字符串常量与 **≥2 个不同** 的 OperationMode 值。
-    #
-    # 「≥2 个不同值」是必须的：只出现一个（如 `OperationMode.Auto.ToString()` 取默认值）
-    # 不构成映射 —— 那种情况在配置默认值重建里很常见（`DefaultValue` 的 switch）。
-    # 真正的映射方法体必然把多种模式值映射成不同枚举。
-    for m in re.finditer(r'(?:private|public|internal|protected)?\s*(?:static\s+)?\w[\w<>\[\],\.\?]*\s+\w+\s*\([^)]*\)\s*\{', text):
-        start = m.start()
-        depth, end = 0, start
-        opened = False
-        for k in range(start, len(text)):
-            if text[k] == "{":
-                depth += 1
-                opened = True
-            elif text[k] == "}":
-                depth -= 1
-                if opened and depth == 0:
-                    end = k
-                    break
-        body = text[start:end]
-        has_case = re.search(r'case\s+"', body) is not None
-        distinct = {v for v in _OPMODE_VALUES if v in body}
-        if has_case and len(distinct) >= 2:
-            ln = text[:start].count("\n") + 1
-            parsers.append("%s:%d (case→枚举 的方法体)" % (rel, ln))
-
-if parsers:
-    fail("A3", "又出现了开关→枚举映射: " + ", ".join(sorted(set(parsers))))
-    print("  !!   " + ", ".join(sorted(set(parsers))))
-else:
-    print("  OK   模式映射只有 ShellCommandService.ParseOperationMode 一处")
-
-# ---------------------------------------------------------------- A4 兜底一致性
-print("\n【A4】ParseOperationMode 的兜底方向")
-svc = files.get("Services/ShellCommandService.cs", "")
-if "ParseOperationMode" in svc:
-    m = re.search(r'public static OperationMode ParseOperationMode\(string mode\).*?\n        \}', svc, re.S)
-    body = m.group(0) if m else ""
-    returns_auto = re.search(r'return\s+OperationMode\.Auto', body) is not None
-    returns_zip_fallback = len(re.findall(r'return\s+OperationMode\.Zip', body)) > 1
-    if returns_auto and not returns_zip_fallback:
-        print("  OK   未知/ null → Auto，与「不带开关的默认行为」一致")
+print('源文件 %d 个' % len(files))
+issues = architecture(files)
+for rule, title in (('A1', '组件路径只从 ComponentsDirectory 派生'), ('A2', '模式分派只有一处（ShellCommandService.RunByMode）'),
+                    ('A3', '开关→枚举映射只有一处（ShellCommandService.ParseOperationMode）'), ('A4', 'ParseOperationMode 的兜底方向')):
+    print('\n【%s】%s' % (rule, title))
+    if issues[rule]:
+        fail(rule, title + ': ' + ', '.join(issues[rule][:8]))
     else:
-        fail("A4", "ParseOperationMode 兜底不明确：应只有 -z 一条返回 Zip")
-        print("  !!   兜底不明确")
-else:
-    fail("A4", "找不到 ParseOperationMode")
-    print("  !!   找不到 ParseOperationMode")
+        print('  OK   ' + title)
 
 # ---------------------------------------------------------------- A6 全静态类必须声明 static
 #

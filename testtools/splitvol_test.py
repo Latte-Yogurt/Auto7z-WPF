@@ -18,7 +18,7 @@ r"""分卷压缩 / 分卷解压专项测试（只测试，不改产品代码）�
 约定：
   - 临时目录走 safe_ops 的受控根（%TEMP%\Auto7zTest_splitvol），清理前有白名单校验；
   - 被测程序会往 %LOCALAPPDATA%\Auto7z\Auto7z.json 写配置，跑前备份、跑完还原；
-  - 控制台输出编码跟着代码页走（GBK / UTF-8 都试），不写死一种。
+  - 产品管道逐流严格校验 UTF-8 无 BOM，文案检查在解码后合并。
 
 本轮实测确认的产品行为（2026-11-09）：
 
@@ -49,6 +49,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from product_naming import is_product_dir_name  # noqa: E402  契约真值来自产品源码
 from safe_ops import SafeTemp, safe_rmtree
+from probe_output import combined_output, decode_streams
 
 # 数据目录改道必须在导入 config_guard **之前**：配置路径是在那一刻按环境变量算出来的。
 # 本套件也会被 run_system_test 以子进程方式调用，那时父进程已经把根改好了，
@@ -111,20 +112,6 @@ class Result(object):
             print("  [通过] %-44s %s" % (name, detail))
 
 
-def decode_console(raw):
-    """控制台输出按代码页走：先 UTF-8 再 GBK，出现替换字符就换下一种。"""
-    if not raw:
-        return ""
-    for enc in ("utf-8", "gbk"):
-        try:
-            text = raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-        if "\ufffd" not in text:
-            return text
-    return raw.decode("gbk", "replace")
-
-
 # ------------------------------------------------------------------ 配置
 
 def read_cfg():
@@ -165,13 +152,14 @@ def run(args, exe=None, timeout=120, stdin=subprocess.DEVNULL):
     """跑一次产品，返回 (退出码, 解好码的控制台输出)。"""
     kill_running()
     target = str(exe or APP)
+    entry = "gui" if Path(target).name.lower() == "auto7zgui.exe" else "cli"
     try:
         r = subprocess.run([target] + [str(a) for a in args],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            stdin=stdin, timeout=timeout, env=PRODUCT_ENV)
-        return r.returncode, decode_console(r.stdout)
+        return r.returncode, combined_output(r, entry)
     except subprocess.TimeoutExpired as e:
-        return None, decode_console(e.stdout or b"")
+        return None, "".join(decode_streams(e.stdout or b"", e.stderr or b"", entry))
 
 
 def spawn(args, exe=None):
@@ -955,8 +943,9 @@ def t_single_instance_mode_handoff(res, data):
 
         # 第二个进程：-uz 传入 .001（走交接路径）
         r2 = subprocess.run([str(APP), "-uz", str(d / "big.7z.001")],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             stdin=subprocess.DEVNULL, timeout=30, env=PRODUCT_ENV)
+        decode_streams(r2.stdout, r2.stderr)
 
         # 等第一个实例处理完（最多 60 秒）
         got = []

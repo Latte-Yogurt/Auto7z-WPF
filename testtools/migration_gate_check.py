@@ -54,6 +54,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
 
+from govern_regressions import registration_delegates
 from safe_ops import safe_rmtree
 
 P = sys.argv[1] if len(sys.argv) > 1 else str(project_root())
@@ -82,6 +83,14 @@ def _guarded_write(source, method, action):
     enter = body.find('if(!MigrationGate.TryEnterWrite())')
     write = body.find(action)
     release = body.find('MigrationGate.ExitWrite();')
+    if method == 'TryRegisterTaskCore':
+        # 拒绝分支必须在创建保护对象前返回，持闸直到 active 和标记建立完毕。
+        refusal = re.search(r'if\(!MigrationGate\.TryEnterWrite\(\)\)\{(?:LogService_Write\([^;{}]*\);)?returnfalse;\}', body)
+        return (refusal is not None and refusal.end() <= body.find('try{using(varmutex=AcquireMutex()){')
+                < write < body.find('WriteState(StateActive,') < body.find('WriteOwnerMarker(') < release
+                and body.count(action) == body.count('MigrationGate.ExitWrite(') == body.count('MigrationGate.TryEnterWrite(') == 1
+                and '#if' not in body and 'if(!TryCreateLock(outJobLockSnapshotowner)){' in body
+                and body.endswith('finally{extractionPin?.Dispose();MigrationGate.ExitWrite();}'))
     return 0 <= enter < write < body.find('finally', write) < release and 'return' in body[enter:write]
 
 
@@ -642,14 +651,16 @@ def main():
     svc = Path(P) / "Auto7z_WPF" / "Auto7z_WPF" / "Services"
     for fname, label, method, action in (("LogService.cs", "日志", "WriteLog", "OpenDestination(level)"),
                                          ("ConfigService.cs", "配置", "SaveChanges", "SaveDocument("),
-                                         ("TaskStateService.cs", "任务状态", "TryRegisterTask", "TryCreateLock(")):
+                                         ("TaskStateService.cs", "任务状态", "TryRegisterTaskCore", "TryCreateLock(")):
         f = svc / fname
         if not f.is_file():
             check("G %s 存在" % label, False, str(f))
             continue
-        body = re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"', ' ',
-                      f.read_text(encoding="utf-8"), flags=re.S)
+        source = f.read_text(encoding="utf-8")
+        body = re.sub(r'//[^\n]*|/\*.*?\*/|@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"', ' ', source, flags=re.S)
         uses_lock = _guarded_write(body, method, action)
+        if method == 'TryRegisterTaskCore':
+            uses_lock = uses_lock and registration_delegates(source)
         check("G %s写入走 TryEnterWrite" % label, uses_lock,
               method + (" 取闸、写入、释放" if uses_lock else " 缺少取闸到释放的证据"))
         bypass = re.search(r'\b(?:IsClosed|WriteDiagnostic)\b', body)

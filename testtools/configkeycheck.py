@@ -11,7 +11,6 @@
   - Save 有、键表没有 → 该键永远不会被补齐，旧文件里缺它时读到默认值
   - ApplyValues 漏键 → 配置里写了但程序不生效（最隐蔽）
 """
-import io
 import os
 import re
 
@@ -27,18 +26,146 @@ F = os.path.join(P, "Services", "ConfigService.cs")
 
 
 def code(source):
-    # 注释和字符串示例不能充当调用证据。只保留键名形态的普通字符串。
-    tokens = r'''@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*.*?\*/'''
-    return re.sub(tokens, lambda m: m[0] if re.fullmatch(r'"\w+"', m[0]) else ' ', source, flags=re.S)
+    # C# 的这些换行也会结束 // 注释或 #region 标题，不能连下一行的特性一起抹掉。
+    source = re.sub(r'[\x85\u2028\u2029]', '\n', source)
+    # 字面量保留占位，不能把字符串参数抹成空参数。原始字符串和条件编译不猜分支。
+    tokens = r'''"""|@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*.*?\*/'''
+
+    def mask(m):
+        if m[0].startswith('/'):
+            return ' '
+        if m[0] == '"""':
+            return '#'
+        return m[0] if re.fullmatch(r'"\w+"', m[0]) else '""'
+
+    result = re.sub(tokens, mask, source, flags=re.S)
+    result = re.sub(r'^[ \t]*#(?:end)?region\b[^\n]*', '', result, flags=re.M)
+    return '' if '#' in result else result
+
+
+def spaced(fragment):
+    # 标点旁允许换行，但不把相邻的标识符合成一个。
+    parts = re.split(r'([(),.;])\s*', fragment)
+    return r'\s*'.join(re.escape(p).replace(r'\ ', r'\s+') for p in parts if p)
+
+
+def outer_blocks(source):
+    # 只列当前层的块，排除嵌套类型、局部函数等；括号失配时整层不可用。
+    pairs = {'}': '{', ')': '(', ']': '['}
+    stack, blocks = [], {}
+    for i, char in enumerate(source):
+        if char in '{([':
+            stack.append((char, i))
+        elif char in pairs:
+            if not stack or stack[-1][0] != pairs[char]:
+                return {}
+            _, start = stack.pop()
+            if not stack and char == '}':
+                blocks[start] = i
+    return {} if stack else blocks
+
+
+def member_info(source, signature, blocks):
+    heads = re.finditer(r'\b' + spaced(signature) + r'\s*\{', source)
+    matches = [m for m in heads if m.end() - 1 in blocks]
+    if len(matches) != 1:
+        return None, ''
+    head = matches[0]
+    start = head.end() - 1
+    return head.start(), source[start + 1:blocks[start]]
+
+
+def member(source, signature, blocks):
+    return member_info(source, signature, blocks)[1]
 
 
 def method(signature):
-    # 当前项目的块方法以声明同缩进的 } 结束；不跨到下一个方法兜底。
-    blocks = re.findall(r'^([ \t]*)' + re.escape(signature) + r'\s*\{(.*?)^\1\}', text, re.M | re.S)
-    return blocks[0][1] if len(blocks) == 1 else ''
+    return member(text, signature, members)
 
 
-text = code(io.open(F, encoding="utf-8", errors="replace").read())
+def compact(body):
+    # 只压缩标点周围的空白，保留标识符边界。
+    return re.sub(r'\s*([^\w\s])\s*', r'\1', ' '.join(body.split()))
+
+
+def unwrap(body, head, suffix=''):
+    # 只剥去完整包裹当前路径的已知块，不能跨过提前返回、其它分支或异常处理。
+    if not body.startswith(head + '{'):
+        return body
+    end = outer_blocks(body).get(len(head))
+    if end is None or body[end + 1:] != suffix:
+        return ''
+    return body[len(head) + 1:end]
+
+
+def delegates_snapshot(body):
+    call = 'LoadSnapshot(out config,permitted);'
+    if body == 'return ' + call:
+        return True
+    chain = (r'(?:bool|var) (?P<result>[^\W\d]\w*)=' + re.escape(call) +
+             r'(?:LogService\.RefreshConfiguration\(\);)?return (?P=result);')
+    return re.fullmatch(chain, body) is not None
+
+
+def applies_values(body, inline):
+    # 从入口沿连续直连语句走到 ApplyValues，不在整个方法里搜索调用文本。
+    if not body.startswith('config=new AppConfig();') or 'LoadSnapshot(' in body:
+        return False
+    if body.count('LoadValues(') != 1 or body.count('ApplyValues(') != 1:
+        return False
+    body = body.removeprefix('config=new AppConfig();')
+    body = unwrap(body, 'try', 'catch(Exception ex){config=new AppConfig();return Failure("load",ex);}')
+    read = (r'(?:string|var) path=ConfigPath;(?:var |Dictionary<string,string>)values='
+            r'LoadValues\(path,out bool canSave,out string original,out _' +
+            (r'(?:,permitted)?' if inline else ',permitted') + r'\);')
+    loaded = re.match(read, body)
+    if not loaded:
+        return False
+    body = body[loaded.end():]
+    guard = re.match(r'if\(values==null\)(?:return false;|\{return false;\})', body)
+    fill = 'bool changed=FillMissingKeys(values);'
+    if guard:
+        body = body[guard.end():].removeprefix(fill)
+    braced = body.startswith('if(values!=null){')
+    if body.startswith('if(values!=null)'):
+        body = body.removeprefix('if(values!=null)')
+        if braced:
+            body = body[1:].removeprefix(fill)
+    elif not guard:
+        return False
+
+    # 局部泛型函数即使声明在调用后也能遮蔽类方法；括号或解构左值也能覆盖 config。
+    # 因此匹配到正常返回为止，只接受已知补键、登记快照和返回语句。
+    receiver, call, tail = body.partition('ApplyValues(config,values);' + ('}' if braced else ''))
+    if not call or receiver not in apply_receivers:
+        return False
+    tail = tail.removeprefix('if(changed&&canSave&&!SaveDocument(path,BuildDocument(values),original))Failure("fill");')
+    tail = tail.removeprefix('if(canSave)_snapshots.Add(config,Capture(config));')
+    return tail == 'return canSave;' or (inline and tail == 'return true;')
+
+
+def load_chain():
+    entry = compact(method('public AppConfig Load()'))
+    if entry != 'TryLoad(out AppConfig config);return config;':
+        return False
+    body = compact(method('internal bool TryLoad(out AppConfig config)'))
+    body = body.removeprefix('bool permitted=MigrationGate.TryEnterWrite();')
+    body = unwrap(body, 'try', 'finally{if(permitted)MigrationGate.ExitWrite();}')
+    body = unwrap(body, 'lock(_transactions)')
+    if 'LoadSnapshot(' not in body:
+        return applies_values(body, inline=True)
+    if not delegates_snapshot(body):
+        return False
+    snapshot = method('private bool LoadSnapshot(out AppConfig config, bool permitted)')
+    return applies_values(compact(snapshot), inline=False)
+
+
+source = code(Path(F).read_text(encoding="utf-8", errors="replace"))
+namespaced = re.search(r'\bnamespace\b', source)
+if namespaced:
+    source = member(source, 'namespace Auto7z_WPF.Services', outer_blocks(source))
+text = member(source, 'class ConfigService', outer_blocks(source))
+members = outer_blocks(text)
 
 # 1) 键表
 m = re.search(r'private static readonly ConfigKey\[\] _keys\s*=\s*\{(.*?)\};', text, re.S)
@@ -74,10 +201,19 @@ save_keys = re.findall(r'\bSet\(values,\s*"(\w+)"', save_block)
 written_props = re.findall(r'\bSet\(values,\s*"\w+",[^;]*?\bconfig\.(\w+)', save_block)
 
 # 3) ApplyValues 里的读取
-load = method('internal bool TryLoad(out AppConfig config)')
-if 'return LoadSnapshot(out config, permitted);' in load:
-    load = method('private bool LoadSnapshot(out AppConfig config, bool permitted)')
-apply_block = method('private static void ApplyValues(AppConfig config, Dictionary<string, string> values)')
+signature = 'void ApplyValues(AppConfig config, Dictionary<string, string> values)'
+static_start, static_apply = member_info(text, 'private static ' + signature, members)
+instance_start, instance_apply = member_info(text, 'private ' + signature, members)
+apply_block = static_apply or instance_apply
+# Conditional 可让编译器省略调用。只接受紧接类起点或上一成员的普通声明；
+# 不猜特性别名和编译符号，仍用方法体独立核对键表。
+apply_start = static_start if static_apply else instance_start
+unknown_prefix = apply_start is not None and text[:apply_start].rstrip()[-1:] not in ('', ';', '}')
+apply_receivers = ('', 'ConfigService.') if static_apply else ('', 'this.')
+if static_apply and namespaced:
+    apply_receivers += ('Auto7z_WPF.Services.ConfigService.', 'global::Auto7z_WPF.Services.ConfigService.')
+if static_apply and instance_apply:
+    apply_receivers = ()
 apply_keys = re.findall(r'(?:GetValue|ParseBool)\(values,\s*"(\w+)"', apply_block)
 read_props = re.findall(r'\bconfig\.(\w+)\s*=[^;]*?\b(?:GetValue|ParseBool)\(values,', apply_block)
 
@@ -110,10 +246,10 @@ diff(("Save", "ApplyValues"), save_keys, apply_keys)
 if not bound:
     ok = False
     print("  [✗] 无法确认 Save 到 BuildDocument/SaveDocument 的写出链")
-if ('TryLoad(out AppConfig config);' not in method('public AppConfig Load()') or
-        'ApplyValues(config, values);' not in load):
+if not apply_block or unknown_prefix or not load_chain():
     ok = False
-    print("  [✗] 加载路径未调用 ApplyValues")
+    reason = '（ApplyValues 声明前有特性或未知修饰）' if unknown_prefix else ''
+    print("  [✗] 加载路径未调用 ApplyValues 或结构无法确认，请人工复核并做行为回归" + reason)
 if len(table) != 19 or len(set(table)) != 19 or table != save_keys or table != apply_keys:
     ok = False
     print("  [✗] 键表、写出和读取须同序且各有 19 个唯一键")
@@ -125,8 +261,7 @@ if ok:
     print("  三处键集合完全一致 ✓")
 
 # 4) AppConfig 里的属性是否都被覆盖
-cfg = io.open(os.path.join(P, "Services", "AppConfig.cs"),
-              encoding="utf-8", errors="replace").read()
+cfg = (Path(P) / "Services" / "AppConfig.cs").read_text(encoding="utf-8", errors="replace")
 props = re.findall(r'\b(?:public|internal) [\w.]+\??\s+(\w+)\s*\{\s*get;\s*set;\s*\}', code(cfg))
 persisted = [p for p in props if p != "TotalSize"]  # TotalSize 是运行时状态，不持久化
 not_saved = [p for p in persisted if p not in save_keys]

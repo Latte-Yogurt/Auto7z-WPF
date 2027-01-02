@@ -30,6 +30,7 @@ from pathlib import Path
 
 from projectpaths import project_root
 from safe_ops import safe_rmtree
+from probe_output import decode_streams
 
 ROOT = project_root()
 
@@ -283,8 +284,8 @@ def test_restart_cleans_state():
         (small / "x.txt").write_text("restart probe", encoding="utf-8")
         r = subprocess.run([str(EXE), "-z", str(small)],
                            cwd=str(work), env=child_env(data),
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=180)
+                           capture_output=True, timeout=180)
+        decode_streams(r.stdout, r.stderr)
         record("强杀后重启可正常执行新任务", r.returncode == 0,
                "退出码 %d" % r.returncode)
 

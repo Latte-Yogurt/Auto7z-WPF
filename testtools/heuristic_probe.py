@@ -41,8 +41,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from product_naming import is_product_dir_name  # noqa: E402  契约真值来自产品源码
-from probe_output import decode_output
-from run_taskstatetmp import CSC, digest, identity, plain
+from probe_output import decode_streams
+from run_taskstatetmp import CSC, absent, copy_checked, digest, identity, plain
 from safe_ops import SafeTemp, safe_rmtree
 
 # 数据目录改道必须在导入 config_guard **之前**：配置路径是在那一刻按环境变量算出来的。
@@ -142,11 +142,11 @@ def _finish(proc, timeout, entry=None):
     (evidence / 'stderr.bin').write_bytes(stderr)
     info = dict(process=child, args=proc.args, rc=code, timeout=code is None, entry=entry)
     if entry:
-        info['encoding'] = 'cp936' if entry == 'cli' else 'utf-8-sig'
+        info.update(encoding='utf-8', errors='strict', bomAllowed=False)
     (evidence / 'run.json').write_text(json.dumps(info, ensure_ascii=False), encoding='utf-8')
     say('  raw=%s rc=%s encoding=%s' % (evidence, code, info.get('encoding', 'binary')))
     if entry:
-        return code, decode_output(stdout, entry), decode_output(stderr, entry, 'stderr')
+        return code, *decode_streams(stdout, stderr, entry)
     return code, stdout, stderr
 
 
@@ -464,9 +464,12 @@ def p_readonly_output_dir():
     outdir = d / "readonly"
     outdir.mkdir()
     set_cfg(OutputPath=str(outdir))
-    subprocess.run(["icacls", str(outdir), "/deny", "%s:(W)" % os.environ["USERNAME"]],
-                   capture_output=True)
+    deny = subprocess.run(["icacls", str(outdir), "/deny", "%s:(W)" % os.environ["USERNAME"]],
+                          capture_output=True)
     try:
+        if deny.returncode != 0:
+            suspect("路径", "未覆盖：无法设置不可写条件", "icacls=%d" % deny.returncode)
+            return
         code, out = run(["-z", str(f)], timeout=60)
         produced = [p for p in files_all(outdir)]
         if produced:
@@ -477,8 +480,10 @@ def p_readonly_output_dir():
         else:
             ok("路径", "不可写输出目录 → 明确失败", out.strip()[:50])
     finally:
-        subprocess.run(["icacls", str(outdir), "/remove:d", os.environ["USERNAME"]],
-                       capture_output=True)
+        restore = subprocess.run(["icacls", str(outdir), "/remove:d", os.environ["USERNAME"]],
+                                 capture_output=True)
+        if restore.returncode != 0:
+            suspect("路径", "未确认恢复权限", "icacls=%d" % restore.returncode)
 
 
 def p_silent_skip_of_missing_input():
@@ -616,7 +621,14 @@ class Receiver {
         var image = Assembly.LoadFrom(args[0]);
         if (image.Location != args[0]) return 2;
         var type = image.GetType("Auto7z_WPF.Services.SingleInstanceService", true);
+        var pathsType = image.GetType("Auto7z_WPF.Services.AppPaths", true);
+        if ((string)pathsType.GetProperty("DataDirectory").GetValue(null, null) != args[2] ||
+            (string)pathsType.GetMethod("GetProgramDirectory").Invoke(null, null) != Directory.GetCurrentDirectory()) return 7;
+        var scope = (string)type.GetMethod("GetCurrentInstanceScopeIdentity",
+            BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, null);
         var service = Activator.CreateInstance(type);
+        var pipeName = (string)type.GetField("_pipeName", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(service);
+        var published = type.GetProperty("IsListenerPublished", BindingFlags.NonPublic | BindingFlags.Instance);
         if (!(bool)type.GetMethod("TryAcquire").Invoke(service, null)) return 3;
         string queued = null;
         int count = 0;
@@ -628,10 +640,15 @@ class Receiver {
                 Interlocked.Exchange(ref queued, paths[0]);
             };
             type.GetMethod("StartListener").Invoke(service, new object[] { accept });
-            File.WriteAllText("ready", pid);
             var wait = Stopwatch.StartNew();
+            while (!(bool)published.GetValue(service, null)) {
+                if (wait.ElapsedMilliseconds >= 8000) return 8;
+                Thread.Sleep(10);
+            }
+            File.WriteAllText("ready.tmp", pid + "\n" + scope + "\n" + pipeName);
+            File.Move("ready.tmp", "ready");
             while (!File.Exists("sender-exited")) {
-                if (wait.ElapsedMilliseconds >= 35000) return 4;
+                if (wait.ElapsedMilliseconds >= 50000) return 4;
                 Thread.Sleep(10);
             }
             string path = Interlocked.CompareExchange(ref queued, null, null);
@@ -650,13 +667,32 @@ class Receiver {
 """
 
 
+def _isolated_pipe(marker, pid):
+    """作用域由本次宿主按 SID/会话/角色/数据和入口目录取得；拒绝默认域及 PID 私名。"""
+    parts = marker.decode('ascii').split('\n')
+    if (len(parts) != 3 or parts[0] != str(pid) or not re.fullmatch(r'scope-v1:[0-9A-F]{64}', parts[1])):
+        raise ValueError('接收宿主或作用域不符')
+    suffix = hashlib.sha256(parts[1].encode('utf-8')).hexdigest().upper()
+    expected = 'Auto7z_WPF_InstancePipe_' + suffix
+    if parts[2] != expected:
+        raise ValueError('拒绝默认域或不匹配的管道')
+    return '\\\\.\\pipe\\' + expected
+
+
+def _same_domain(host, sender, root, env):
+    return (host.parent == sender.parent and host.parent.parent == root
+            and env.get('AUTO7Z_DATA_ROOT') == str(root) and env.get('AUTO7Z_NO_WATCHDOG') == '1')
+
+
 def _receiver_ready(proc, marker):
     deadline = time.monotonic() + 8
     while proc.poll() is None and time.monotonic() < deadline:
-        if (marker.exists() and marker.read_bytes() == str(proc.pid).encode('ascii')
-                and ctypes.windll.kernel32.WaitNamedPipeW(r'\\.\pipe\Auto7z_WPF_InstancePipe', 1)):
+        if marker.exists():
+            plain(marker, False)
             _verified(proc)
-            return proc.poll() is None
+            pipe = _isolated_pipe(marker.read_bytes(), proc.pid)
+            if ctypes.windll.kernel32.WaitNamedPipeW(pipe, 1):
+                return proc.poll() is None
         time.sleep(.01)
     return False
 
@@ -668,17 +704,22 @@ def _handoff_verdict(overlap, sender_ok, receiver_ok, package_ok):
         suspect('单实例', '交接证据不足或产物归属错误',
                 '发送=%s 接收=%s 独占包及内容=%s' % (sender_ok, receiver_ok, package_ok))
     else:
-        ok('单实例', '已交接：接收端确认且独占产包，第二实例自行退出')
+        ok('单实例', '已验证同域接收回调、发送端返回与宿主独占产包；未验证持久队列或 GUI 压缩')
 
 
 def p_single_instance():
-    """验证实际 CLI→队列协议，不声称覆盖真实 GUI 窗口或 GUI 的压缩流程。"""
+    """只验证 CLI→同域替代宿主，不把 Action 回调当成 HandoffStore 的持久化收据。"""
     print("\n=== 单实例 ===")
     gui = APP.parent / 'Auto7zGUI.exe'
     if not gui.is_file() or not CSC.is_file():
         suspect('单实例', '未覆盖：缺少接收宿主依赖', '需要 Auto7zGUI.exe 与 .NET Framework CSC')
         return
     plain(gui, False)
+    if (DATA_ROOT != _test_env.isolated_root('heuristic') or PRODUCT_ENV.get('AUTO7Z_DATA_ROOT') != str(DATA_ROOT)
+            or PRODUCT_ENV.get('AUTO7Z_NO_WATCHDOG') != '1'):
+        suspect('单实例', '未覆盖：必须使用本例隔离根并抑制看门狗', '拒绝默认域及隐式派生进程')
+        return
+    plain(DATA_ROOT)
     base_cfg()
     data = fresh('single')
     source = data / (uuid.uuid4().hex + '.txt')
@@ -688,6 +729,13 @@ def p_single_instance():
     work = DATA_ROOT / ('receiver-' + uuid.uuid4().hex)
     work.mkdir()
     host = work / 'receiver.exe'
+    # AppPaths 按入口程序集所在目录定域，不按 cwd 或 LoadFrom 的 GUI 目录。
+    # 只在本轮新目录放置受检副本，绝不向原程序目录写入 receiver.exe。
+    sender = work / 'Auto7z.exe'
+    if not _same_domain(host, sender, DATA_ROOT, PRODUCT_ENV) or not absent(work / '.config'):
+        suspect('单实例', '未覆盖：发送和接收宿主不在同一隔离域', '不尝试连接默认实例')
+        return
+    copy_checked(APP, sender, digest(APP))
     cs = work / 'receiver.cs'
     cs.write_text(_RECEIVER, encoding='utf-8')
     rc, out, err = _finish(_start([CSC, '/nologo', '/r:System.IO.Compression.dll',
@@ -697,11 +745,15 @@ def p_single_instance():
         return
     archive = work / 'receiver.zip'
     ready = work / 'ready'
-    first = _start([host, gui, source], cwd=work)
+    plain(host, False)
+    first = _start([host, gui, source, LOCAL], cwd=work)
     overlap = sender_ok = False
     try:
         if _receiver_ready(first, ready) and first.poll() is None:
-            rc2, stdout, stderr = _console(['-z', source], cwd=data, timeout=20)
+            if not absent(work / '.config') or digest(sender) != digest(APP):
+                raise RuntimeError('发送副本或隔离域变化')
+            # 单次连接预算是 25s；发送者进程时限另计，超时不是 ACK。
+            rc2, stdout, stderr = _console(['-z', source], cwd=data, timeout=35, exe=sender)
             # 等待发送者返回后再核对仍是同一活接收端，覆盖整个发送窗口。
             overlap = first.poll() is None and _verified(first)[0] == first.pid
             sender_ok = (rc2 == 0 and not stdout and not stderr and not archive.exists()
@@ -717,7 +769,7 @@ def p_single_instance():
         with zipfile.ZipFile(archive) as z:
             package_ok = (z.namelist() == [source.name] and z.read(source.name) == payload
                           and list(data.iterdir()) == [source]
-                          and set(work.iterdir()) == {cs, host, ready, work / 'sender-exited', archive})
+                          and set(work.iterdir()) == {cs, host, sender, ready, work / 'sender-exited', archive})
     _handoff_verdict(overlap, sender_ok, receiver_ok, package_ok)
 
 

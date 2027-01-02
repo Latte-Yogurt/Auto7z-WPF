@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from projectpaths import project_root  # noqa: E402  默认路径走解析，不再写死
+from langkeycheck import code_keys, warning_problems
 
 
 # 调用方可能传项目根（含 Auto7z_WPF/Auto7z_WPF 两级），
@@ -33,15 +34,18 @@ else:
 LANGS = ("zh-CN", "zh-TW", "en-US")
 
 
-def load_keys():
+def load_keys(values=None):
     keys = {}
     for lang in LANGS:
         f = os.path.join(SRC, "Resources", "Languages", lang + ".xaml")
         key = '{http://schemas.microsoft.com/winfx/2006/xaml}Key'
-        names = [item.get(key) for item in ET.parse(f).getroot() if key in item.attrib]
+        entries = [(item.get(key), item.text or '') for item in ET.parse(f).getroot() if key in item.attrib]
+        names = [name for name, _ in entries]
         if not names or len(names) != len(set(names)):
             raise ValueError(lang + "：语言词典为空或顶层键重复")
         keys[lang] = set(names)
+        if values is not None:
+            values[lang] = dict(entries)
     return keys
 
 
@@ -83,8 +87,9 @@ def check_result_colors(mainwin, palette):
 
 
 def main():
+    values = {}
     try:
-        keys = load_keys()
+        keys = load_keys(values)
     except (ValueError, ET.ParseError, OSError) as error:
         print("词典读取失败：", error)
         return 1
@@ -126,23 +131,25 @@ def main():
     # ---- B. 代码引用的键是否存在 ----
     used = set()
 
-    # 取键 API 必须列全：实测全仓共 124 次取键调用，其中 GetFormattedText 有 3 次。
-    # 早先这里只列了 GetResourceText / GetErrorText，那 3 次调用从未被检查 ——
-    # 若有人用 GetFormattedText 取一个不存在的键，本检查会漏报，
-    # 界面会静默回落到硬编码文案（这正是本文件开头说要防的缺陷）。
-    pat = re.compile(r'(?:GetResourceText|GetErrorText|GetFormattedText)\(\s*"([A-Za-z][A-Za-z0-9_]*)"')
-    pat2 = re.compile(r'SetToolTip\([^,]+,\s*"([A-Za-z][A-Za-z0-9_]*)"')
-    # 仅收集文本属性，画刷与样式不来自语言词典。条件表达式的两支都要覆盖。
-    dynamic = re.compile(r'SetResourceReference\(\s*(?:\w+\.)?(?:Text|ToolTip|Name|HelpText|ItemStatus|Content)Property,\s*([^;)]+)\)')
-    for rel, text in code.items():
-        if not rel.endswith('.cs'):
-            continue
-        used.update(pat.findall(text))
-        used.update(pat2.findall(text))
-        for expr in dynamic.findall(text):
-            used.update(re.findall(r'"([^"]+)"', expr))
+    accessors = ('GetResourceText', 'GetErrorText', 'GetFormattedText', 'SetToolTip', 'SetResourceReference')
+    warnings = []
+    try:
+        for rel, text in code.items():
+            if not rel.endswith('.cs'):
+                continue
+            mover = rel == 'Services/DataDirectoryMover.cs'
+            for key, site, detail in code_keys(text, rel, accessors, migration=mover):
+                used.add(key)
+                if detail is not None:
+                    warnings.append((key, site, detail))
+    except ValueError as error:
+        print('  !! 无法核对取键调用：', error)
+        return 1
 
     print("\n【B】代码引用的键是否都存在（共引用 %d 个）" % len(used))
+    for problem in warning_problems(warnings, values):
+        print('  !!', problem)
+        allok = False
     missing = []
     for lang in LANGS:
         miss = sorted(used - keys[lang])

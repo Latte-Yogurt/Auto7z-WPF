@@ -65,31 +65,141 @@ def read(path):
     return path.read_bytes().decode("utf-8-sig")
 
 
-def writes_process_start(task_src):
-    """Check the producer, fourth slot and ordered sink, not a call-site spelling."""
-    # Discard comments and literal contents (including fake calls and braces).
-    def scrub(match):
-        return ' ' if match[0].startswith('/') else '""'
+def _lock_code(source):
+    """仅识别当前锁代码用到的 C# 子集。保留词界和格式串，不让注释、字面量提供语句或括号。"""
+    tokens = []
+    # C# 的单行注释也止于 NEL、行分隔符和段落分隔符。
+    pattern = (r'(?://|#(?:end)?region\b)[^\r\n\x85\u2028\u2029]*|/\*[\s\S]*?\*/|/\*|"""|'
+               r'''@"(?:[^"]|"")*"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\w+|\S''')
+    for token in re.findall(pattern, source):
+        if token in ('/*', '"', "'", '"""', '$', '#'):
+            return ''  # 未闭合、插值、原始字符串或条件编译均需人工复核。
+        if token.startswith(('//', '/*', '#')):
+            continue
+        if token.startswith(('"', '@"', "'")) and token not in ('"N"', '"o"', '"job.lock"'):
+            token = '""'
+        tokens.append(token)
+    return ' '.join(tokens)
 
-    code = re.sub(r'''//[^\r\n]*|/\*[\s\S]*?\*/|@"(?:[^"]|"")*"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' ''',
-                  scrub, task_src, flags=re.X)
-    producer = extract_method(code, 'private static string GetCurrentProcessStartTimeUtc(') or ''
-    sink = extract_method(code, 'private static bool TryCreateLock(') or ''
-    if not re.search(r'using\(var(\w+)=Process.GetCurrentProcess\(\)\)\{?return\1\.StartTime\.ToUniversalTime\(\)\.ToString\(',
-                     ''.join(producer.split())):
+
+def _lock_method(code, shape, local_names=''):
+    """逐词核对唯一且完整的方法；同一局部量的定义和使用必须一致。"""
+    expected = _lock_code(shape)
+    signature = ' ' + expected.partition(' {')[0] + ' {'
+    code = ' ' + code
+    if code.count(signature) != 1:
         return False
-    # The literal content is irrelevant here; exact UTC bytes are checked by state_probe.
-    ordered = (r'(?:string|var)(?P<start>\w+)=GetCurrentProcessStartTimeUtc\(\);'
-               r'(?:if\(string\.IsNullOrEmpty\((?P=start)\)\)returnfalse;)?'
-               r'string\[\](?P<array>\w+);using\(var(?P<proc>\w+)=Process\.GetCurrentProcess\(\)\)'
-               r'(?P=array)=new(?:string)?\[\]\{Guid\.NewGuid\(\)\.ToString\(""\),'
-               r'(?P=proc)\.Id\.ToString\(CultureInfo\.InvariantCulture\),'
-               r'DateTime\.UtcNow\.ToString\("",CultureInfo\.InvariantCulture\),(?P=start)\};'
-               r'using\(var(?P<file>\w+)=newFileStream\(LockFilePath,FileMode\.CreateNew,FileAccess\.Write,FileShare\.None\)\)'
-               r'using\(var(?P<writer>\w+)=newStreamWriter\((?P=file),_utf8NoBom\)\)\{'
-               r'foreach\((?:string|var)(?P<item>\w+)in(?P=array)\)\{?(?P=writer)\.WriteLine\((?P=item)\);\}?'
-               r'(?P=writer)\.Flush\(\);')
-    return re.search(ordered, ''.join(sink.split())) is not None
+    body = extract_method(code, signature) or ''
+    # 局部类型推导、数组显式类型、单语句循环加括号不影响写入顺序。
+    body = re.sub(r'\bvar (\w+ = GetCurrentProcessStartTimeUtc \( \) ;)', r'string \1', body)
+    body = body.replace('new string [ ] {', 'new [ ] {')
+    body = body.replace('foreach ( var ', 'foreach ( string ')
+    body = re.sub(r'(foreach \( string \w+ in \w+ \)) \{ (\w+ \. WriteLine \( \w+ \) ;) \}',
+                  r'\1 \2', body)
+    actual, wanted = body.split(), expected.split()
+    if len(actual) != len(wanted):
+        return False
+    names = set(local_names.split())
+    bound = {}
+    for token, rule in zip(actual, wanted):
+        if rule in names:
+            if not token.isidentifier() or bound.setdefault(rule, token) != token:
+                return False
+        elif rule == 'SIZE':
+            if not re.fullmatch('[1-9][0-9]*', token):
+                return False
+        elif token != rule:
+            return False
+    return True
+
+
+def writes_process_start(task_src):
+    """P2-02a：进程启动 UTC → 第四槽 → 同一独占流，连同失败撤回一起核对。"""
+    code = _lock_code(task_src)
+    if not all(code.count(_lock_code(field)) == 1 for field in (
+            'private const string LockFileName = "job.lock";',
+            'private static string LockFilePath => Path.Combine(AppPaths.DataDirectory, LockFileName);',
+            'private static readonly UTF8Encoding _utf8NoBom = new UTF8Encoding(false);')):
+        return False
+    producer = '''private static string GetCurrentProcessStartTimeUtc() {
+        try { using (var proc = Process.GetCurrentProcess()) {
+            return proc.StartTime.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture);
+        } } catch { return string.Empty; }
+    }'''
+    # 先取句柄，写完所有行再刷新 writer，释放 writer 后持久刷新原流。
+    # 失败只能在仍打开的原句柄上请求删除，不能按路径重开或先发布 owner。
+    sink = '''private static bool TryCreateLock(out JobLockSnapshot owner) {
+        owner = null;
+        try {
+            string start = GetCurrentProcessStartTimeUtc();
+            if (string.IsNullOrEmpty(start)) return false;
+            string[] rows;
+            using (var proc = Process.GetCurrentProcess())
+                rows = new[] { Guid.NewGuid().ToString("N"), proc.Id.ToString(CultureInfo.InvariantCulture),
+                               DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), start };
+            string path = LockFilePath;
+            if (!FileSystemHelper.IsWithinFilesystemBoundary(path, AppPaths.DataDirectory)) return false;
+            using (var file = new FileStream(path, FileMode.CreateNew, FileSystemRights.Write | FileSystemRights.Delete,
+                                            FileShare.None, SIZE, FileOptions.None)) {
+                SafeFileHandle handle = file.SafeFileHandle;
+                try {
+                    using (var writer = new StreamWriter(file, _utf8NoBom, SIZE, true)) {
+                        foreach (string item in rows) writer.WriteLine(item);
+                        writer.Flush();
+                    }
+                    file.Flush(true);
+                } catch {
+                    byte remove = 1;
+                    if (!SetFileInformationByHandle(handle, FileSystemHelper.FileDispositionInfo, ref remove, 1))
+                        LogService_Write("", LogService.ErrorLevel.Warning);
+                    throw;
+                }
+            }
+            owner = new JobLockSnapshot(rows);
+            return true;
+        } catch (IOException) { return false; } catch { return false; }
+    }'''
+    return (_lock_method(code, producer, 'proc') and
+            _lock_method(code, sink, 'start rows proc path file handle writer item remove'))
+
+
+def reads_legacy_lock(task_src):
+    """P2-02d：旧三行只按 PID 判活；第三槽不能当进程启动时间，也不能授权完整身份。"""
+    code = _lock_code(task_src)
+    snapshot = '''public JobLockSnapshot(string[] lines) {
+        JobStartedAt = lines.Length == 4 ? lines[2] : null;
+        JobId = lines.Length > 0 ? lines[0].Trim() : string.Empty;
+        int.TryParse(lines.Length > 1 ? lines[1] : null, out int pid);
+        Pid = pid;
+        ProcessStartTime = lines.Length > 3 ? lines[3].Trim() : string.Empty;
+    }'''
+    reader = '''private static JobLockSnapshot ReadJobLock() {
+        try { return new JobLockSnapshot(File.ReadAllLines(LockFilePath, _utf8NoBom)); }
+        catch { return null; }
+    }'''
+    probe = '''private static string ReadLockStartTime() {
+        return ReadJobLock()?.ProcessStartTime ?? string.Empty;
+    }'''
+    alive = '''private static bool? IsSameProcessAlive(int pid, string recordedStartTime) {
+        if (pid <= 0) return null;
+        bool legacy = string.IsNullOrEmpty(recordedStartTime);
+        DateTime recorded = default(DateTime);
+        if (!legacy && !DateTime.TryParseExact(recordedStartTime, "o", CultureInfo.InvariantCulture,
+                                               DateTimeStyles.RoundtripKind, out recorded)) return null;
+        Process owner;
+        try { owner = Process.GetProcessById(pid); }
+        catch (ArgumentException) { return false; } catch { return null; }
+        using (var process = owner) {
+            try {
+                if (process.HasExited) return false;
+                if (legacy) return true;
+                DateTime actual = process.StartTime.ToUniversalTime();
+                double deltaSeconds = Math.Abs((actual - recorded.ToUniversalTime()).TotalSeconds);
+                return deltaSeconds <= 2.0;
+            } catch { return null; }
+        }
+    }'''
+    return all(_lock_method(code, shape) for shape in (snapshot, reader, probe, alive))
 
 
 def extract_method(text, signature):
@@ -112,6 +222,158 @@ def extract_method(text, signature):
                 return text[start:i + 1]
         i += 1
     return None
+
+
+def _ack_code(text):
+    """按词保留协议字面量；注释、日志和其他重载不能提供调用证据。"""
+    pattern = (r'(?://|#(?:end)?region\b)[^\r\n\x85\u2028\u2029]*|/\*[\s\S]*?\*/|/\*|"""|'
+               r'''@"(?:[^"]|"")*"|\$?"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\w+|\S''')
+    tokens = []
+    for token in re.findall(pattern, text):
+        if token in ('/*', '"', "'", '"""', '$'):
+            return ''
+        if token.startswith(('//', '/*', '#region', '#endregion')):
+            continue
+        if token.startswith(('"', '@"', '$"', "'")) and not token.startswith(('"AUTO7Z_ACK_', '"."')):
+            token = '""'
+        tokens.append(token)
+    # 仅允许真实的管道创建前测试挂点。其余条件编译不能充当有效路径。
+    code = ' '.join(tokens).replace('# if DEBUG TestHooks . InvokeBeforePipeCreate ( ) ; # endif', '')
+    return '' if '#' in code else code
+
+
+def _ack_method(code, signature):
+    header = ' ' + _ack_code(signature) + ' {'
+    if code.count(header) != 1:
+        return ''
+    method = extract_method(code, header)
+    return method[len(header):-1].strip() if method else ''
+
+
+def _ack_contract(source):
+    """P2-03：只查当前协议的关键方法和有序块，不启动管道或编译探针。"""
+    code = ' ' + _ack_code(source)
+
+    def body(signature):
+        return _ack_method(code, signature)
+
+    def exact(signature, expected):
+        return body(signature) == _ack_code(expected)
+
+    client = body('private static NamedPipeClientStream Connect(IoBudget budget)')
+    receiver = body('private void ListenLoop(Func<Guid, string[], string, bool> onFiles)')
+    connect = _ack_code('''var pipe = new NamedPipeClientStream(".",
+        GetInstanceObjectName(LegacyPipeName, GetCurrentInstanceScopeIdentity()),
+        PipeDirection.InOut, PipeOptions.Asynchronous); try { pipe.Connect(budget.RemainingMilliseconds); return pipe; }''')
+    create = _ack_code('''pipe = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 1,
+        PipeTransmissionMode.Byte, PipeOptions.Asynchronous);''')
+    # 调用链从真实 Deliver 起，而非只检查未调用的同名短重载。
+    delivery = exact('internal static HandoffResult Deliver(string[] paths, string mode)', '''
+        var result = HandoffResult.NotSent; Guid request = Guid.Empty;
+        var budget = new IoBudget(ConnectionBudgetMs); bool connected = false;
+        try { var data = BuildPayload(paths, mode); if (data == null) return result;
+            using (var pipe = Connect(budget)) { connected = true; request = Open(pipe, budget);
+                if (request != Guid.Empty) { Write(pipe, request.ToByteArray(), budget);
+                    if (!NegotiateScope(pipe, budget)) { result = HandoffResult.Rejected; }
+                    else { result = HandoffResult.Unknown; result = Submit(pipe, data, budget); }
+                }
+            }
+            if (request == Guid.Empty && connected) result = HandoffResult.Rejected;
+        } catch (Exception) { }
+        if (result == HandoffResult.Unknown && request != Guid.Empty && ConfirmReceipt(request, budget))
+            return HandoffResult.Accepted;
+        return result;''')
+    ready = exact('private static bool NegotiateScope(Stream pipe, IoBudget budget)', '''
+        string scope = GetCurrentInstanceScopeIdentity(); if (string.IsNullOrEmpty(scope)) return false;
+        byte[] bytes = Encoding.UTF8.GetBytes(scope); if (bytes.Length == 0 || bytes.Length > MaxScopeBytes) return false;
+        Write(pipe, BitConverter.GetBytes(ScopeRequest), budget);
+        Write(pipe, BitConverter.GetBytes(bytes.Length), budget); Write(pipe, bytes, budget);
+        return WaitForReady(pipe, budget);''') and exact('private static bool WaitForReady(Stream pipe, IoBudget budget)', '''
+        try { var read = ReadReplyAsync(pipe, Encoding.UTF8.GetByteCount(AckReady), budget);
+            if (!WaitForTask(read, budget)) return false;
+            string reply = Encoding.UTF8.GetString(read.GetAwaiter().GetResult());
+            return string.Equals(reply, AckReady, StringComparison.Ordinal);
+        } catch { return false; }''')
+    send = exact('private static HandoffResult Submit(Stream pipe, byte[] data)',
+                 'return Submit(pipe, data, new IoBudget(AckTimeoutMs));') and exact(
+        'private static HandoffResult Submit(Stream pipe, byte[] data, IoBudget budget)', '''
+        Write(pipe, BitConverter.GetBytes(data.Length), budget); Write(pipe, data, budget);
+        return WaitForAck(pipe, budget);''')
+    write = exact('private static void Write(Stream pipe, byte[] bytes, IoBudget budget)', '''
+        Task write = pipe.WriteAsync(bytes, 0, bytes.Length);
+        if (!WaitForTask(write, budget)) throw new TimeoutException(); write.GetAwaiter().GetResult();''')
+    reply = exact('private void WriteAck(NamedPipeServerStream pipe, string reply, IoBudget budget)', '''
+        Task pendingDrain = null;
+        try { WriteAckCoreBounded(pipe, reply, pipe.WaitForPipeDrain, budget, out pendingDrain); }
+        catch (Exception) when (reply != AckReady) { }
+        if (pendingDrain != null) TrackPendingDrain(pendingDrain);''')
+    # 查询只读；新票和同域 READY 之后才读正文。旧版、错域、非法长度均须拒绝。
+    handshake = _ack_code('''pipe.WaitForConnection(); if (!_running) return;
+        budget = new IoBudget(ConnectionBudgetMs); pipe.ReadMode = PipeTransmissionMode.Byte;
+        Guid request = Guid.Empty; int length = ReadInt32(pipe, budget);
+        if (length == QueryReceipt) {
+            if (!TryReadScope(pipe, budget)) { WriteAck(pipe, AckFail, budget); continue; }
+            WriteAck(pipe, AckReady, budget); Guid id = ReadRequestId(pipe, budget);
+            bool found = id != Guid.Empty && Array.IndexOf(_accepted, id) >= 0;
+            WriteAck(pipe, found ? AckOk : AckUnknown, budget); continue;
+        }
+        if (length == OpenRequest) {
+            request = Guid.NewGuid(); byte[] ticket = request.ToByteArray(); Write(pipe, ticket, budget);
+            if (ReadRequestId(pipe, budget) != request) { WriteAck(pipe, AckUnknown, budget); continue; }
+            if (!TryReadScope(pipe, budget)) { WriteAck(pipe, AckFail, budget); continue; }
+            WriteAck(pipe, AckReady, budget); length = ReadInt32(pipe, budget);
+        } else { WriteAck(pipe, AckFail, budget); continue; }
+        if (!IsValidPayloadLength(length)) { WriteAck(pipe, AckFail, budget); continue; }
+        byte[] buffer = new byte[length]; int offset = 0;
+        while (offset < length) { int n = ReadWithProgress(pipe, buffer, offset, length - offset, budget);
+            if (n <= 0) break; offset += n; }
+        string text = offset == length ? Encoding.UTF8.GetString(buffer) : null;
+        if (string.IsNullOrWhiteSpace(text)) { WriteAck(pipe, AckFail, budget); continue; }
+        var paths = new List<string>(); string mode = null; foreach (string line2 in text.Split(PathSeparator)) {''')
+    refuse = _ack_code('''bool scopeMismatch; lock (_lifecycleLock) { if (!_running) return;
+        scopeMismatch = !string.Equals(_listenerScopeIdentity, GetCurrentInstanceScopeIdentity(), StringComparison.Ordinal);
+        if (!scopeMismatch) { _replyInProgress = true; } }
+        if (scopeMismatch) { WriteAck(pipe, AckFail, budget); continue; }
+        if (paths.Count == 0 || !onFiles(request, paths.ToArray(), mode)) { WriteAck(pipe, AckFail, budget); continue; }''')
+    receipt = _ack_code('''if (request != Guid.Empty) { _accepted[_nextReceipt] = request;
+        _nextReceipt = (_nextReceipt + 1) % _accepted.Length; }
+        WriteAck(pipe, AckOk, budget); } catch (Exception ex) {''')
+    receive = (reply and receiver.count(handshake) == 1 and receiver.count(refuse) == 1
+               and 0 <= receiver.find(create) < receiver.find(handshake) < receiver.find(refuse)
+               and receiver.count('onFiles (') == 1 and receiver.count('AckOk') == 2
+               and receiver.count('_accepted [') == 1 and receiver.count('request =') == 2)
+    wait = exact('private static HandoffResult WaitForAck(Stream pipe)',
+                 'return WaitForAck(pipe, new IoBudget(AckTimeoutMs));') and exact(
+        'private static HandoffResult WaitForAck(Stream pipe, IoBudget budget)', '''
+        var read = ReadReplyAsync(pipe, 32, budget); if (!WaitForTask(read, budget)) return HandoffResult.Unknown;
+        string reply = Encoding.UTF8.GetString(read.GetAwaiter().GetResult());
+        if (string.Equals(reply, AckOk, StringComparison.Ordinal)) return HandoffResult.Accepted;
+        if (string.Equals(reply, AckFail, StringComparison.Ordinal)) return HandoffResult.Rejected;
+        return HandoffResult.Unknown;''')
+    bounded = exact('private static bool WaitForTask(Task task, IoBudget budget)', '''
+        if (task.Status == TaskStatus.RanToCompletion || task.Wait(budget.RemainingMilliseconds)) return true;
+        task.ContinueWith(t => { var ignored = t.Exception; }, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default); return false;''')
+    read = exact('private static Task<byte[]> ReadReplyAsync(Stream pipe, int limit, IoBudget budget)', '''
+        var bytes = new byte[limit]; int count = 0;
+        while (count < limit) { Task<int> pending = pipe.ReadAsync(bytes, count, limit - count);
+            if (!WaitForTask(pending, budget)) throw new TimeoutException();
+            int read = pending.GetAwaiter().GetResult(); if (read == 0) break; count += read; }
+        if (count < limit) Array.Resize(ref bytes, count); return Task.FromResult(bytes);''')
+    query = exact('private static bool ConfirmReceipt(Guid request, IoBudget budget)', '''
+        try { using (var pipe = Connect(budget)) { Write(pipe, BitConverter.GetBytes(QueryReceipt), budget);
+            if (!NegotiateScope(pipe, budget)) return false; Write(pipe, request.ToByteArray(), budget);
+            return WaitForAck(pipe, budget) == HandoffResult.Accepted; } } catch (Exception) { return false; }''')
+    takeover = exact('internal HandoffResult HandOffOrAcquire(string[] paths, string mode)', '''
+        var result = Deliver(paths, mode);
+        if ((result == HandoffResult.NotSent || result == HandoffResult.Rejected) && TryAcquire())
+            return HandoffResult.LocalOwner;
+        return result;''')
+    protocol = all(code.count(_ack_code('private const string %s = "AUTO7Z_ACK_%s";' % (key, key[3:].upper()))) == 1
+                   for key in ('AckOk', 'AckFail', 'AckReady', 'AckUnknown'))
+    return {'client': client.startswith(connect), 'submit': delivery and ready and send and write,
+            'server': receiver.count(create) == 1, 'receipt': receive and refuse + ' ' + receipt in receiver,
+            'reject': receive, 'ack': protocol and wait and bounded and read, 'takeover': delivery and query and takeover}
 
 
 # ---------------------------------------------------------------------------
@@ -610,7 +872,8 @@ def main():
 
     check("P2-02d 旧格式锁（无第 4 行）退回只比 PID，避免永久卡死",
           same is not None
-          and "string.IsNullOrEmpty(recordedStartTime)" in same)
+          and "string.IsNullOrEmpty(recordedStartTime)" in same
+          and reads_legacy_lock(task_src))
 
     if probe is not None:
         dataRoot2 = Path(SDK) / "p202data"
@@ -646,29 +909,15 @@ def main():
     # ================= P2-03 =================
     print("\n【P2-03】管道发送必须收到 ACK 才算成功")
     pipe = read(SRC_PIPE)
-    import re
-    body_connect = extract_method(pipe, "private static NamedPipeClientStream Connect(") or ""
-    body_send = extract_method(pipe, "private static HandoffResult Submit(") or ""
-    body_receive = extract_method(pipe, "private void ListenLoop(") or ""
-    body_ack = extract_method(pipe, "private static HandoffResult WaitForAck(") or ""
-    body_take = extract_method(pipe, "internal HandoffResult HandOffOrAcquire(") or ""
+    ack = _ack_contract(pipe)
 
-    check("P2-03a 客户端管道是双向的（能读应答）", "PipeDirection.InOut" in body_connect)
-    check("P2-03b 写完数据后等待 ACK，而不是直接 return true",
-          0 <= body_send.find("Write(pipe, data);") < body_send.find("return WaitForAck(pipe);"))
-    check("P2-03c 服务端管道也是双向的", "PipeDirection.InOut" in body_receive)
-    check("P2-03d 服务端在回调成功、登记收据后才回 ACK_OK",
-          0 <= body_receive.find("!onFiles(paths.ToArray(), mode)")
-          < body_receive.find("_accepted[_nextReceipt] = request;") < body_receive.find("WriteAck(pipe, AckOk);"))
-    check("P2-03e 解析出 0 个路径或入队失败时回 ACK_FAIL（不谎报成功）",
-          re.search(r"if \(paths.count == 0.*?!onFiles[^\n]+\s*\{\s*WriteAck\(pipe, AckFail\);\s*continue;",
-                    body_receive, re.I) is not None)
-    check("P2-03f 只认 ACK_OK 为成功，超时结果未知",
-          "if (string.Equals(reply, AckOk, StringComparison.Ordinal)) return HandoffResult.Accepted;" in body_ack
-          and "if (!read.Wait(AckTimeoutMs)) return HandoffResult.Unknown;" in body_ack)
-    check("B3-F01 未发送或明确拒绝仍须重新取锁，未知态不可接管",
-          "if ((result == HandoffResult.NotSent || result == HandoffResult.Rejected) && TryAcquire())" in body_take
-          and body_take.count("return HandoffResult.LocalOwner;") == 1)
+    check("P2-03a 客户端管道是双向的（能读应答）", ack['client'])
+    check("P2-03b 写完数据后等待 ACK，而不是直接 return true", ack['submit'])
+    check("P2-03c 服务端管道也是双向的", ack['server'])
+    check("P2-03d 服务端在回调成功、登记收据后才回 ACK_OK", ack['receipt'])
+    check("P2-03e 解析出 0 个路径或入队失败时回 ACK_FAIL（不谎报成功）", ack['reject'])
+    check("P2-03f 只认 ACK_OK 为成功，超时结果未知", ack['ack'])
+    check("B3-F01 未发送或明确拒绝仍须重新取锁，未知态不可接管", ack['takeover'])
 
     return finish()
 

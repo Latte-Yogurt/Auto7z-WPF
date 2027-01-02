@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows;
+using System.Xml;
 using Auto7z_WPF;
 using Auto7z_WPF.Models;
 using Auto7z_WPF.Services;
@@ -51,7 +52,14 @@ internal static class LogHygieneProbe
     private static object Call(object instance, string name, params object[] args)
     {
         Type type = instance == null ? typeof(TaskStateService) : instance.GetType();
-        return type.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static).Invoke(instance, args);
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+        Type[] signature = name == "FailFromCommand" ? new[] { typeof(CommandResult), typeof(Action<ProgressInfo>), typeof(bool) }
+            : name == "FailWithError" ? new[] { typeof(Exception), typeof(Action<ProgressInfo>) } : null;
+        MethodInfo method = signature == null ? type.GetMethod(name, flags)
+            : type.GetMethod(name, BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.ExactBinding, null, signature, null);
+        if (method == null || (signature != null && (!method.IsPrivate || method.ReturnType != typeof(void))))
+            throw new MissingMethodException(type.FullName, name);
+        return method.Invoke(instance, args);
     }
 
     private sealed class BrokenInput : TextReader
@@ -87,6 +95,163 @@ internal static class LogHygieneProbe
         Check("exception", result.GetFailureDetail().Contains("IOException") && Safe(result.GetFailureDetail()));
         result.Error = new FileNotFoundException(RawCommand + "\nforged", Synthetic);
         Check("missing_detail", result.GetFailureDetail().Contains("7z.exe") && Safe(result.GetFailureDetail()));
+    }
+
+    // 每组首项是预期显示键；后续项是必须逐字保留在技术摘要里的固定别名。
+    // 不从被测的 _diagnoses、枚举顺序或退出码推导期望。
+    private static readonly string[][] DiagnosticGroups = {
+        new[] { "Err_SevenZipWrongPassword", "Data Error in encrypted file. Wrong password", "Can not open encrypted archive. Wrong password", "Cannot open encrypted archive. Wrong password", "Cannot open encrypted file. Wrong password", "Can not open encrypted file. Wrong password" },
+        new[] { "Err_SevenZipEncryptedOpen", "Cannot open encrypted archive", "Can not open encrypted archive", "Cannot open encrypted file", "Can not open encrypted file" },
+        new[] { "Err_SevenZipWrongPassword", "密码不正确", "密码不对", "密碼不正確", "密碼不對", "Wrong password", "密码错误", "错误的密码", "密碼錯誤" },
+        new[] { "Err_SevenZipPasswordRequired", "Enter password", "请输入密码" },
+        new[] { "Err_SevenZipData", "Data Error" },
+        new[] { "Err_SevenZipCrc", "CRC Failed", "CRC Error" },
+        new[] { "Err_SevenZipHeaders", "Headers Error" },
+        new[] { "Err_SevenZipUnexpectedEnd", "Unexpected end of archive", "Unexpected end of data" },
+        new[] { "Err_SevenZipNotArchive", "Is not archive", "Cannot open the file as [7z] archive", "Can not open the file as [7z] archive", "Cannot open the file as archive", "Can not open the file as archive" },
+        new[] { "Err_SevenZipUnsupportedMethod", "Unsupported Method" },
+        new[] { "Err_SevenZipUnsupportedArchive", "Unsupported archive" },
+        new[] { "Err_SevenZipCannotOpen", "Cannot open", "Can not open" },
+        new[] { "Err_SevenZipCannotFind", "Cannot find", "Can not find", "The system cannot find the file specified", "系统找不到指定的文件" },
+        new[] { "Err_SevenZipCannotCreate", "Cannot create", "Can not create" },
+        new[] { "Err_AccessDenied", "Access is denied", "Access denied", "拒绝访问" },
+        new[] { "Err_FileUnavailable", "The process cannot access the file", "进程无法访问" },
+        new[] { "Err_FileInUse", "The file is locked", "being used by another process", "文件被锁定", "另一个程序正在使用此文件" },
+        new[] { "Err_DiskFull", "There is not enough space on the disk", "磁盘空间不足" },
+        new[] { "Err_NotEnoughMemory", "Not enough memory", "Out of memory" },
+        new[] { "Err_SevenZipCommand", "Command Line Error" },
+        new[] { "Err_SevenZipTrailingData", "There are data after the end of archive" },
+        new[] { "Err_SevenZipCorrupt", "Archive is corrupted" },
+    };
+
+    // 仅读取门禁核验过的副本，按 XML 读字符串，不实例化任何 XAML 对象。
+    private static ResourceDictionary LoadStrings(string language)
+    {
+        var doc = new XmlDocument { XmlResolver = null };
+        var settings = new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null };
+        using (var input = File.OpenRead(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, language + ".xaml")))
+        using (var reader = XmlReader.Create(input, settings)) doc.Load(reader);
+        var strings = new ResourceDictionary();
+        foreach (XmlNode node in doc.DocumentElement.ChildNodes)
+        {
+            var entry = node as XmlElement;
+            if (entry == null) continue;
+            if (entry.LocalName != "String" || entry.NamespaceURI != "clr-namespace:System;assembly=mscorlib")
+                throw new InvalidDataException(language);
+            strings.Add(entry.GetAttribute("Key", "http://schemas.microsoft.com/winfx/2006/xaml"), entry.InnerText);
+        }
+        return strings;
+    }
+
+    private static string Text(ResourceDictionary strings, string key, params object[] args)
+    {
+        string text = strings[key] as string;
+        if (string.IsNullOrWhiteSpace(text)) throw new InvalidDataException(key);
+        return args.Length == 0 ? text : string.Format(text, args);
+    }
+
+    private static void Observe(Auto7zViewModel vm, ResourceDictionary strings, string language, object failure,
+        string display, string technical, bool gui = false)
+    {
+        var result = failure as CommandResult;
+        if (result != null && (result.GetFailureDetail() != technical || !Safe(technical)))
+            throw new InvalidOperationException("technical summary");
+        if (result != null && technical == "") technical = Text(strings, "Err_UnexpectedExitCode", "-1");
+        string warning = null;
+        if (result != null && result.OutputTruncated)
+        {
+            warning = "[WARNING]：" + Text(strings, "Log_OutputTruncated", technical);
+            technical = Text(strings, "Err_OutputTruncated", technical);
+            display = Text(strings, "Err_OutputTruncated", display);
+        }
+        vm.CurrentRunMode = gui ? RunMode.Gui : RunMode.Console;
+        string before = Issue;
+        var output = new StringWriter();
+        TextWriter previous = Console.Out;
+        Action<ProgressInfo> report = delegate { };
+        try
+        {
+            Console.SetOut(output);
+            if (failure is Exception) Call(vm, "FailWithError", failure, report);
+            else Call(vm, "FailFromCommand", result, report, false);
+        }
+        finally { Console.SetOut(previous); }
+
+        string line = output.ToString();
+        string expected = gui ? "" : Text(strings, "Console_TaskFailed", display) + Environment.NewLine;
+        string words = line.Replace("7-Zip", "").Replace("CRC", "").Replace("7z.exe", "").Replace("[path]", "");
+        if (!vm.LastTaskFailed || !vm.IsResultFailed || line != expected || !Safe(line) || line.Contains("exit=")
+            || Regex.IsMatch(words, language == "en-US" ? @"[\u3400-\u9fff]" : "[a-zA-Z]"))
+            throw new InvalidOperationException("localized display");
+        string body = "[ERROR]：" + (gui ? Text(strings, "ErrorMessage") : "") + technical;
+        string after = Issue;
+        if (!after.StartsWith(before, StringComparison.Ordinal)) throw new InvalidOperationException("log replaced");
+        string delta = after.Substring(before.Length);
+        if (!Safe(delta) || !(warning == null ? Records(delta, body) : Records(delta, warning, body)))
+            throw new InvalidOperationException("technical log");
+    }
+
+    private static void Displays()
+    {
+        if (Application.Current != null) throw new InvalidOperationException("unexpected WPF application");
+        var vm = new Auto7zViewModel();
+        const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+        var summary = typeof(CommandResult).GetMethod("GetFailureDetail", BindingFlags.Public | BindingFlags.Instance,
+            null, Type.EmptyTypes, null);
+        var errors = typeof(SevenZipService).Assembly.GetType("Auto7z_WPF.Services.TaskErrors", true);
+        var mark = errors.GetMethod("Mark", flags);
+        var tooLong = typeof(FileSystemHelper).GetProperty("PathTooLongMessage", flags);
+        var checksum = typeof(Auto7zViewModel).GetMethod("DescribeChecksumFailure", flags, null, new[] { typeof(Exception) }, null);
+        if (summary == null || summary.ReturnType != typeof(string) || mark == null || tooLong == null || checksum == null)
+            throw new MissingMemberException("failure diagnostics");
+        var business = new IOException("opaque business error");
+        if (mark.MakeGenericMethod(typeof(IOException)).Invoke(null, new object[] { business, "Err_OutputDirNotWritable" }) != business)
+            throw new InvalidOperationException("task marker");
+        try
+        {
+            foreach (string lang in new[] { "en-US", "zh-CN", "zh-TW" })
+            {
+                var strings = LoadStrings(lang);
+                EnumText.RebuildTextCache(strings);
+                string format = lang == "en-US" ? "{0} (exit code: {1})" : lang == "zh-CN" ? "{0}（退出码：{1}）" : "{0}（結束碼：{1}）";
+                if (Text(strings, "Err_SevenZipExitCodeFormat") != format) throw new InvalidDataException(lang);
+                int count = 0;
+                foreach (string[] group in DiagnosticGroups)
+                for (int i = 1; i < group.Length; i++)
+                {
+                    string marker = group[i];
+                    string detail = marker + " (exit=2)";
+                    string display = string.Format(format, Text(strings, group[0]), "2");
+                    string diagnostic = "ERROR: " + marker + " : " + Synthetic + "\r\n" + RawCommand;
+                    var result = new CommandResult { ExitCode = 2, StandardError = diagnostic, StandardOutput = RawCommand };
+                    Observe(vm, strings, lang, result, display, detail);
+                    if (marker == "Cannot open the file as archive") Observe(vm, strings, lang, result, display, detail, true);
+                    result.StandardError = "ERROR: " + Synthetic;
+                    result.StandardOutput = "18% Data Error\r" + diagnostic;
+                    result.OutputTruncated = true;
+                    Observe(vm, strings, lang, result, display, detail);
+                    count++;
+                }
+                string generic = Text(strings, "Err_SevenZipFailure");
+                Observe(vm, strings, lang, new CommandResult { StandardError = RawCommand }, generic, "");
+                Observe(vm, strings, lang, new CommandResult { ExitCode = 0 }, generic, "7-Zip (exit=0)");
+                Observe(vm, strings, lang, new CommandResult { ExitCode = 2, StandardOutput = "Data ErrorX" },
+                    Text(strings, "Err_UnexpectedExitCode", "2"), "7-Zip (exit=2)");
+                Observe(vm, strings, lang, new CommandResult { ExitCode = 7, StandardError = "System ERROR: " + Synthetic },
+                    string.Format(format, generic, "7"), "System ERROR (exit=7)");
+                var unknown = new IOException(RawCommand + "\r\nforged");
+                Observe(vm, strings, lang, new CommandResult { Error = unknown }, generic,
+                    "7-Zip: IOException (0x" + unknown.HResult.ToString("X8") + ")");
+                Observe(vm, strings, lang, business, Text(strings, "Err_OutputDirNotWritable", "[path]"), business.Message);
+                Observe(vm, strings, lang, new IOException(business.Message), Text(strings, "Err_TaskUnexpected"), business.Message);
+                Observe(vm, strings, lang, new PathTooLongException(business.Message), Text(strings, "Err_PathTooLong"), business.Message);
+                Check("display_" + lang, count == 56 && (string)tooLong.GetValue(null, null) == Text(strings, "Err_PathTooLong")
+                    && (string)checksum.Invoke(null, new object[] { unknown }) == Text(strings, "Err_ChecksumUnexpected")
+                    && Safe(Text(strings, "Err_ComponentPreparation")) && Safe(Text(strings, "Err_OpenLink"))
+                    && Safe(Text(strings, "Err_PortableSwitchUnexpected")));
+            }
+        }
+        finally { EnumText.RebuildTextCache(null); }
     }
 
     private static void Configure(Level level)
@@ -244,10 +409,10 @@ internal static class LogHygieneProbe
         var failure = seven.ExecuteCommand("x -sccUTF-8 \"" + broken + "\" -o\"" + root + "\"", null, CancellationToken.None, TimeSpan.FromSeconds(30));
         string reason = failure.GetFailureDetail();
         Check("real_rejection", failure.ExitCode == 2 && Safe(reason) && Regex.IsMatch(reason, "Cannot open|Can not open|Is not archive|Headers Error|Unexpected end|Data Error", RegexOptions.IgnoreCase));
-        // No WPF application: ShowError still composes the real dialog body, but never opens a window.
+        // 无 WPF 应用时手工拼接旧技术正文，仅作 GUI 日志对照，不代表 VM 实际显示的文案。
         string body;
         new MessageService().ShowError(reason, out body);
-        Check("dialog_body", Application.Current == null && body.Contains(reason) && Safe(body));
+        Check("dialog_body", Application.Current == null && body == "Error: " + reason && Safe(body));
         prior = Issue;
         vm.SetPendingFiles(new[] { broken });
         vm.RunExtractAndWait();
@@ -258,7 +423,7 @@ internal static class LogHygieneProbe
         Check("selected_archive", failureLog.Contains(" 存档=" + broken + " 详情=" + reason) && index >= 0
             && index == failureLog.LastIndexOf(broken, StringComparison.Ordinal)
             && Safe(failureLog.Remove(index, broken.Length)));
-        Console.WriteLine("EVIDENCE|warning=" + result.GetFailureDetail() + "|dialog=" + body);
+        Console.WriteLine("EVIDENCE|warning=" + result.GetFailureDetail() + "|technical=" + body);
         // A recovery-looking prefix follows the same single-line rule. Actual paired recovery
         // events and directory outcomes are checked by the isolated recovery scenarios.
         prior = Issue;
@@ -282,6 +447,7 @@ internal static class LogHygieneProbe
             Details();
             Levels(new Auto7zViewModel());
             Commands(root);
+            Displays();
             return 0;
         }
         catch (Exception ex)

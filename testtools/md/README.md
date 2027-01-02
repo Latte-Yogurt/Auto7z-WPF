@@ -8,7 +8,7 @@ Tests only. Do not change product code.
 
 > **On this host, the original test, cleanup and system integration entry points are all `BLOCKED_SAFE`. Do not run them directly.**
 > Legacy scripts may terminate other processes by image name, erase real data, or trigger registration, unregistration and UAC. Copying the project, setting environment variables or promising to restore state on exit is not enough to eliminate these risks.
-> The interfaces and coverage tables below are for reference only. Read “Current safety boundaries” and “Scope of verification and historical records” first. This guide covers **Auto7z 2.6.0, the official release**. The recorded checks cover only selected scenarios.
+> The interfaces and coverage tables below are for reference only. Read “Current safety boundaries” and “Scope of verification and historical records” first. This guide covers **Auto7z 2.6.1**. The recorded checks cover only selected scenarios and do not establish a full regression pass for this version.
 
 [Safety boundaries](#current-safety-boundaries-read-first) · [Verification scope](#scope-of-verification-and-historical-records) · [Directory layout](#directory-layout) · [Design decisions](#decisions-on-design-limitations) · [Historical decisions](#historical-decisions)
 
@@ -244,10 +244,14 @@ subprocess.run([sys.executable, "splitvol_test.py", "--app", app],
 When the child sees the value `1` it skips acquisition (`claim_checkout()` returns the placeholder handle `0`; `release_checkout` does nothing with it).
 **This flag is for nesting only.** Never use it to bypass concurrency protection.
 
-- **Regression** (`run_regress.py`): main regression T01–T22 + static checks + naming/region/behavior/safeguard checks + dictionary consistency + registration contract + remnants of renaming + runtime deletion-guard checks + runtime result-color contract checks + **runtime checks of this project's computation service** + stale registration checks + **dead-code review** + **crash residue cleanup** + **crash recovery after forced termination** (59 items)
+- **Regression** (`run_regress.py`): main regression T01–T22 + static checks + naming/region/behavior/safeguard checks + dictionary consistency + registration contract + remnants of renaming + runtime deletion-guard checks + runtime result-color contract checks + **runtime checks of this project's computation service** + stale registration checks + **dead-code review** + **crash residue cleanup** + **crash recovery after forced termination** (61 items)
 - **System** (`run_system_test.py`): command-line mode, password interaction for encrypted archives, multi-file Y/N prompts, split-volume compression/extraction, Shell extension and UI checks (20 items)
 
-59 / 20 are the two drivers' respective `EXPECTED` values, not counts executed or passed. See “Temporary directories and deletion boundaries” for cleanup requirements. Do not rely on automatic script teardown.
+61 / 20 are the two drivers' respective `EXPECTED` values, not counts executed or passed. Regression has 29 single results plus 32 separate specialized results, not two new tests added to the historical count of 59. The C# schedule still has 34 entries. See “Temporary directories and deletion boundaries” for cleanup requirements. Do not rely on automatic script teardown.
+
+`regression_evidence.py` checks captured results, not execution identity. For the checks it covers, a nonzero exit with `PASS`, empty naming statistics, a truncated lifecycle report or missing or conflicting totals do not qualify. The migration checks in `toctou_check.py` cover both write gates and rejection of an existing or unsafe target inbox; these are static checks, not runtime guarantees.
+
+`dualcheck.py` requires both builds and seven ordered suite records: regression, system and C# for Debug and Release, then one legacy record covering nine items per build. Missing builds, empty plans, incomplete or duplicate records cannot pass. Only specified Release probes lacking test hooks may count as documented skips, not passes. These rules do not lift the safety restrictions or establish that the suites ran.
 
 ## Directory layout
 
@@ -266,6 +270,8 @@ testtools/
 ├── run_all_summary_test.py Top-level cleanup status, summary and exit-code regression tests
 ├── legacy_suites.py       Legacy suite aggregator; retries and risk of process termination by name
 ├── dualcheck.py           Orchestrates verification of both Debug and Release builds
+├── regression_evidence.py Validates captured summaries and the two-build schedule
+├── cs_scan.py             Shared source traversal and lexical masking for static checks
 ├── configkeycheck.py      Configuration key sets and reading/writing persistent properties
 ├── appearancecheck.py     Structural UI appearance constraints and layout baseline
 ├── uifreeze_check.py      XAML content fingerprint baseline
@@ -285,7 +291,7 @@ testtools/
 ├── log_evidence_check.py  In-memory positive and negative examples for the evidence parser
 ├── run_log_hygiene.py     Standalone log checks in an exclusive copy; a valid plan without --approve returns NOT_EXECUTED (exit 0)
 ├── log_hygiene_probe.cs   Built separately by that driver; checks filtering and routing, including real 7-Zip calls
-├── run_regress.py         One-step regression suite (59 items)
+├── run_regress.py         One-step regression suite (61 items)
 ├── run_system_test.py     One-step system suite (20 items)
 ├── run_bench.py           One-step performance benchmark (variation is not a failure)
 ├── test_temp.py            Manages test temp locations and redirects TEMP; a common layout is
@@ -671,7 +677,7 @@ The original scripts **can still trigger UAC**. These historical workarounds do 
 
 ### Mode commit and menu synchronization are separate results
 
-After a successful mode change, the application requests unregistration for portable mode or registration for normal mode. A failed synchronization produces a standard Warning subject to the logging threshold; it does not undo the migration. `true` means the mode was committed, not that registration succeeded. A failed migration or a remaining portable marker must not be reported as a successful switch. BC5 checks the source only. Neither bypassing synchronization nor missing logs can prove success.
+After a successful mode change, the application requests unregistration for portable mode or registration for normal mode. A failed synchronization produces a standard Warning subject to the logging threshold; it does not undo the migration. `true` means the mode was committed, not that registration succeeded. Do not report success if migration fails or if the `.config` directory remains after switching back to normal mode. BC5 checks the source only. Neither bypassing synchronization nor missing logs can prove success.
 
 ### Determining portable mode (a common probe mistake)
 
@@ -893,7 +899,9 @@ B6 is designed to call `ConfigService.Save` through reflection 200 times. Withou
 ## The project's hashing service (SHA256)
 
 `Auto7z_WPF\Auto7z_WPF\Services\Hash\HashingService.cs` implements hashing for checksum manifests. `GenerateSHA256` is a switch, not a call to `SevenZipService.GenerateSHA256`.
-The view model creates a `HashingService` and calls `WriteChecksumManifest`, which uses `CalculateDetailed`. The default algorithm is `sha256`. Other uses, such as data migration, compute SHA256 separately. Manifest callers should not inline another hashing loop.
+The view model creates a `HashingService` and calls `WriteChecksumManifest`. This method and the probe’s `CalculateDetailed` entry point both use `CalculateBatch`; only the manifest path supplies a destination and rejects conflicts with inputs or duplicate file names. The default algorithm is `sha256`. Other uses, such as data migration, compute SHA256 separately. Manifest callers should not inline another hashing loop.
+
+**Application contract, not a `hashprobe` result:** Distinguish unconfirmed job closure (skip checksums) and checksum-only cancellation (DL-30) from a non-cancellation exception while generating or writing a manifest. Neither of the first two alone fails compression. For the exception, check that the completed archive and volumes remain, `LastTaskFailed` is set, `ReportChecksumWarning` emits a console warning in CLI mode and the local CLI exits `1`. Incomplete collection or hashing also counts as failure even if some rows were written. A same-named list is not proof of success.
 
 Key source-level conventions (keep the related code in sync):
 
@@ -1070,6 +1078,8 @@ The historical probe setup places `Auto7zShell.dll` and `Auto7z.exe` in the same
 
 > **The original regression suite, `shellproto` and `cmdline_test` are all `BLOCKED_SAFE`.** These tables describe the design, not current test results or permission to run anything.
 
+The CP936 and UTF-8 BOM comparison below records an earlier run. It is not the expected encoding for current redirected output; see the TT-09 clarification below.
+
 In addition to main regression cases T01–T22, the table lists selected regression checks and related probes. It is not the complete schedule of `run_regress.py`: `dragprobe` and `taborder` appear in `run_cs_probes.py`, and the system suite also checks `taborder`.
 
 | Check | Tool | Scope |
@@ -1183,7 +1193,8 @@ For positive targets the received count must still match exactly. This removes t
     | **Checks for required inputs** | `tipcheck.py` `shellreg_check.py` `guardcheck.py` | **exit 2** for no dictionary, missing `ShellExtension.cpp` or missing `safe_ops.py`, respectively. This is not a general check on scan counts. |
     | **Checks the directory, not the count** | `cs_check.py` `regioncheck.py` | **exit 2** for a missing directory (`cs_check.py` also requires a path argument). An existing empty directory can still produce **exit 0**. |
     | **Checks specified source text** | `behaviorcheck.py` | **exit 2** for a missing directory; **exit 1** when required files are absent in an existing empty directory. This is a failed assertion, not a pass or a specific empty-scan diagnostic. |
-    | **Potential false passes** | `namecheck.py` `find_dead2.py` `nullscan_check.py` `cleanlinesscheck.py` `cleanliness2_check.py` `orphan_check.py` `coupling_check.py` | An empty main scan does not in itself force failure. The outcome also depends on path resolution, other inputs and the checks performed. |
+    | **Potential false passes** | `namecheck.py` `find_dead2.py` `nullscan_check.py` `cleanlinesscheck.py` `cleanliness2_check.py` | An empty main scan does not in itself force failure. The outcome also depends on path resolution, other inputs and the checks performed. |
+    | **Required scan evidence** | `orphan_check.py` `coupling_check.py` | The former rejects missing product XAML or no scanned private/internal members. The latter rejects a scan with no product types. Neither proves the input tree is complete. |
     | **Candidate report** | `deadcode.py` | Uses its own search roots. An unexpected positional path can cause an argument error (exit 2); that is not empty-scan protection. Normal completion returns 0, even with candidates. |
 
     **Implication:** A wrong path or an empty source tree can lead to a false pass. For example, an invalid `AUTO7Z_PROJECT_ROOT` is rejected
@@ -1191,15 +1202,13 @@ For positive targets the received count must still match exactly. This removes t
     or `TOTAL PROBLEMS: 0` does not prove coverage. Check the resolved path, the actual files and the number of items checked.
     Where a checker collects a source list, `projectpaths.guard_scan(sources)` could validate it before the results are evaluated.
     Checkers that use fixed files, multiple roots or reports need their own input and coverage checks.
-    This documents the current behavior; **no test scripts were changed**.
+    `cs_scan.py` reports traversal errors and rejects links or nonregular source files encountered in the scan. It is not a semantic parser. `archcheck.py` and `coupling_check.py` now narrow exceptions to specific code locations; `renamecheck.py` still uses textual reference counts. Five private `ArchiveReceipt.cs` candidates remain under `ORPHAN-1`; they require review and are not proven dead code.
   - By default, `regress.py` locates the target at `PROJECT / "bin" / "<config>" / "Auto7z.exe"`.
   - `find_dead2.py`, `cs_check.py`, `namecheck.py`, `regioncheck.py`, `behaviorcheck.py`, `shellreg_check.py`, `renamecheck.py` and `tipcheck.py` accept paths. `cs_check.py` requires one; `shellreg_check.py` expects the project root. All of these except `cs_check.py` have project-relative defaults.
     `tipcheck.py` accepts the product source root or a language dictionary directory, including `--dir <language dictionary directory>`.
     `--max-width` changes the threshold; `--json` requests machine-readable output.
-- **Console output encoding depends on the console code page**; it is not always GBK.
-  For example, the parent cmd may use 936 (GBK); `chcp 65001` selects UTF-8.
-  `decode_console` in `run_system_test.py` tries UTF-8 before GBK, preferring a result without replacement characters.
-  Hard-coding one encoding can garble the output in the other environment.
+- **Check each output stream separately.** For files and pipes, capture raw `stdout` and `stderr` before any shell conversion. Check strict UTF-8 without a BOM, including help, unknown or conflicting options, task output and diagnostics. An empty stream should contain zero bytes. Check exit codes independently.
+  A stream still connected to an interactive console follows its output code page (for example, 936 or 65001). `decode_console` in `run_system_test.py` tries UTF-8 before GBK, preferring a result without replacement characters. That heuristic cannot verify redirected bytes.
 - **Two main executables serve different launch contexts.** `Auto7z.exe` is the console entry point (without arguments it prints usage and exits with 2).
   `Auto7zGUI.exe` is the GUI entry point (double-click / Start menu / context menu / drag and drop). With no arguments it normally opens the main window if it owns the instance.
   `run_regress.py` delegates the main cases to `regress.py`, which prefers the GUI for argument-free launches such as rebuilding the configuration. Its fallback to the supplied executable if the GUI is missing does not guarantee equivalent behavior. `shellproto` now requires both CLI and GUI; T5 does not fall back.
@@ -1211,6 +1220,7 @@ For positive targets the received count must still match exactly. This removes t
 
   **A switch alone does not make the two main executables interchangeable.** GUI launches with paths normally follow drop handling; the console entry point considers the Explorer parent when identifying a drop.
   A Shell shared-memory argument plus a mode switch still follows the context menu path. Explicit help takes precedence over task dispatch; unknown or conflicting switches must be rejected before help is handled.
+  For plain `Auto7zGUI.exe` paths without a switch, check the receiving main window’s selection when the batch starts, including a change while queued. Check the actual output: `Zip` packs a selected `.002`, not `.001`. Contrast explicit `-a`, `-z` and `-uz` with the CLI and small-window defaults (both `Auto`).
   Only calls with console semantics share `RunConsolePipeline`. The GUI then tries to attach to the parent console (`AttachConsole`). The `-X` comparison in `heuristic_probe.py` establishes only the behavior of the cases compared.
   If no console can be attached, text may not appear, but the process still returns an exit code.
 - **Local command-line tasks do not use the GUI for task prompts.** The multi-file merge question goes to the console.
@@ -1241,10 +1251,13 @@ For positive targets the received count must still match exactly. This removes t
 3. **UAC elevation** — The elevation prompt during registration and the registration result.
 4. **Portable mode** — Assess data migration and menu synchronization separately. On entry, check `.config\Auto7z` and the unregistration result. On exit, check the normal data root, whether `.config` was removed and the re-registration result. Cancelled elevation, a directory in use or a failed operation can leave data or registrations behind. Automatic restoration is not guaranteed; if the `.config` directory remains, the next launch may still enter portable mode.
 5. **Interactive prompts** — Whether the default to merging when command-line input is unavailable is appropriate.
-6. **Single instance** — If an existing main window accepts a context menu request, the files should be queued there. An ACK confirms enqueueing, not task completion. An unknown handoff result requires verification; do not blindly resubmit.
+6. **Single instance** — Distinguish the main window and small progress window from an interactive CLI owner that only saves incoming work without using the script’s input or changing its exit code. Check the scope and READY handshake, rejection of old or mismatched clients, and a verified local write before a positive ACK. This is not task completion. An unknown handoff result requires verification; do not blindly resubmit.
 7. **No new main window in context menu mode** — A locally handled compression task should show the small progress window, not open a main window. A request accepted by an existing main window is a different path.
 8. **No command-line task error dialog** — A local command-line task should report failure in the console rather than display an error dialog. The number of output lines is not the criterion.
-9. **Automatic queuing (successive context menu requests)** — If the same main window accepts a second batch while the first is running, the second should proceed automatically after the first finishes. Do not assume every local progress window accepts queued requests.
+9. **Automatic queuing (successive context menu requests)** — For the main and small windows, check that a new valid second batch accepted while the first is running starts once, automatically and only after the first ends. Closing a busy main window should stop new admissions, request cancellation of the current batch and drain accepted batches before exit. Repeated close requests should not cancel those later batches.
+10. **Pending requests** — Only the main window reviews previously saved pending requests. Check Continue, Discard without deleting inputs, and Keep for later by default, including Esc and close. No automatic replay of claimed or uncertain work. Unresolved work can block migration; receiving at a new data root requires a restart.
+11. **Portable mode and incoming requests** — After a failed switch or exception, check that the original inbox reopens only when the mode on disk agrees with the running mode and the listener scope still matches. If it cannot reopen, expect a queue warning and restart prompt. After success, the old listener must not accept requests, even if another switch is attempted before restart.
+12. **Small-window exit code** — Check the executing process, not the mapping event, `InvokeCommand` or sender ACK. Expect `0` for all-success and `1` for a failed or cancelled task, a batch exception, an interrupted wait, outstanding batches or unconfirmed claim or completion. Check both success/failure orders and skipped inputs mixed with usable ones (including a whole skipped batch): `1`. Only no usable input across all batches with no other failure gives `2`.
 
 ## Decisions on design limitations
 
@@ -1279,6 +1292,8 @@ AI / Agent：**Retention rule:** Keep this section and the original IDs, order a
 - **TT-15 Trigger the failure at the intended stage (v2.5.4–2.5.5, v2.5.8).** Cooperative cancellation, main process exit and exit of the entire process tree are different events. The retention criteria are opposite while a volume is being written and during verification after the archive is on disk. Identify the stage using live evidence such as output writes, temporary volumes and ownership markers, not a fixed delay. Check outputs and inputs as well as logs, state and locks. Distinguish runtime observations from source guards.
 - **TT-16 Missing leftovers do not identify who cleaned them up (v2.5.5).** In a Watchdog scenario the test must not restart the product itself. Observe automatic recovery and include a negative control that should fail without Watchdog. Distinguish a normal silent exit, nonrecursive recovery and the fallback to the next launch when the entire process tree exits. Do not count startup recovery results as Watchdog coverage.
 
+**TT-09 clarification (2027-01-01, redirected output corrected).** Isolated file and pipe captures verified UTF-8 without a BOM for redirected streams. The console code page applies only to streams still on the console. Historical decoder results stand; they do not verify the current contract. Windowless assembly checks of mode selection do not establish desktop acceptance (TT-10) or unblock the original suites.
+
 ## Historical decisions
 
 These records describe superseded testing methods and why they changed. They are not current test criteria, authorization to run tests or acceptance conclusions. For current criteria see “Decisions on design limitations” above.
@@ -1310,7 +1325,7 @@ These records describe superseded testing methods and why they changed. They are
 
 > **当前宿主：原始测试、清理与系统集成入口均为 `BLOCKED_SAFE`，禁止直接运行。**
 > 历史脚本可能按映像名终止其他进程、清空真实数据或触发注册/注销与 UAC。复制项目、设置环境变量或承诺退出时恢复，都不能单独消除这些风险。
-> 下文的接口和覆盖表只供查阅。先看「当前安全执行边界」和「验证范围与历史记录」。本说明适用于 **Auto7z 2.6.0 正式版**。既往检查只覆盖部分场景。
+> 下文的接口和覆盖表只供查阅。先看「当前安全执行边界」和「验证范围与历史记录」。本说明适用于 **Auto7z 2.6.1**。既往检查只覆盖部分场景，不代表本版已通过完整回归测试。
 
 [当前安全执行边界](#zh-safety) · [验证范围与历史记录](#zh-verification) · [目录结构](#zh-layout) · [设计局限决策](#zh-limits) · [历史决策](#zh-history)
 
@@ -1548,10 +1563,14 @@ subprocess.run([sys.executable, "splitvol_test.py", "--app", app],
 子进程看到该变量为 `1` 就跳过抢锁（`claim_checkout()` 返回占位句柄 `0`，`release_checkout` 对它不做事）。
 **这个标记只用于嵌套**，不要拿它绕过并行保护。
 
-- **回归**（`run_regress.py`）：主回归 T01–T22 + 静态检查 + 命名/region/行为/防护检查 + 词典一致性 + 注册契约 + 改名残留 + 删除守卫运行时验证 + 结果颜色契约运行时验证 + **本项目计算服务运行时验证** + 幽灵注册检查 + **死代码审查** + **崩溃残留清理** + **强制终止崩溃恢复**（共 59 项）
+- **回归**（`run_regress.py`）：主回归 T01–T22 + 静态检查 + 命名/region/行为/防护检查 + 词典一致性 + 注册契约 + 改名残留 + 删除守卫运行时验证 + 结果颜色契约运行时验证 + **本项目计算服务运行时验证** + 幽灵注册检查 + **死代码审查** + **崩溃残留清理** + **强制终止崩溃恢复**（共 61 项）
 - **系统**（`run_system_test.py`）：命令行模式、加密包密码交互、多文件 Y/N、分卷压缩/解压、外壳扩展、界面检查（共 20 项）
 
-59 / 20 分别是两套入口的 `EXPECTED`，不是执行数或通过数。清理约束见「临时目录与删除边界」，不依赖脚本自动收尾。
+61 / 20 分别是两套入口的 `EXPECTED`，不是执行数或通过数。回归是 29 个单项结果加 32 个分别登记的专项结果，并非在历史计数 59 上新增两项测试。C# 调度仍为 34 项。清理约束见「临时目录与删除边界」，不依赖脚本自动收尾。
+
+`regression_evidence.py` 核验捕获的结果，不认证执行身份。对其覆盖的检查，非零退出码伴随 `PASS`、命名统计全空、生命周期报告截断、汇总缺失或冲突均不算通过。`toctou_check.py` 的搬迁检查覆盖两段写闸及目标收件箱已存在或不安全时的拒绝条件；这是静态检查，不是运行时保证。
+
+`dualcheck.py` 要求两种构建齐备，且按顺序有七笔套件记录：Debug 和 Release 各回归、系统、C# 三笔，再加一笔覆盖每种构建九项的历史套件记录。缺构建、空计划、记录不全或重复都不能通过。只有指定 Release 探针缺测试钩子时可按规定记跳过，不算通过。上述规则不解除安全限制，也不证明套件已经运行。
 
 <a id="zh-layout"></a>
 
@@ -1572,6 +1591,8 @@ testtools/
 ├── run_all_summary_test.py 总入口清理状态、摘要与退出码回归
 ├── legacy_suites.py       历史套件聚合，含重试与按名终止风险
 ├── dualcheck.py           Debug / Release 双构建验证编排
+├── regression_evidence.py 核验捕获的汇总与双构建计划
+├── cs_scan.py             静态检查共用的源码遍历和词法遮罩
 ├── configkeycheck.py      配置键集合与持久化属性读写检查
 ├── appearancecheck.py     外观结构约束与布局基线
 ├── uifreeze_check.py      XAML 内容指纹基线
@@ -1591,7 +1612,7 @@ testtools/
 ├── log_evidence_check.py  日志证据解析器的纯内存正反例
 ├── run_log_hygiene.py     独占副本中的独立日志检查；计划有效但未提供 --approve 时为 NOT_EXECUTED（退出码 0）
 ├── log_hygiene_probe.cs   由该驱动单独编译；检查日志过滤与分流，包含真实 7-Zip 调用
-├── run_regress.py         一键回归测试（59 项）
+├── run_regress.py         一键回归测试（61 项）
 ├── run_system_test.py     一键系统测试（20 项）
 ├── run_bench.py           一键性能基准（不因性能波动判失败）
 ├── test_temp.py            管理测试临时文件位置，重定向 TEMP；常见布局为
@@ -1979,7 +2000,7 @@ python namecheck.py "<副本源码目录>"          # 查指定副本（变异�
 
 ### 模式提交和菜单同步分开判定
 
-成功切换后，便携模式请求注销，普通模式请求注册。同步失败报标准 Warning，受日志门槛约束，不回滚迁移。返回 `true` 表示模式已提交，不表示登记成功。迁移失败或取消便携后标识目录仍在，不得报切换成功。BC5 只查源码，不能用跳过同步或没有日志证明成功。
+成功切换后，便携模式请求注销，普通模式请求注册。同步失败报标准 Warning，受日志门槛约束，不回滚迁移。返回 `true` 表示模式已提交，不表示登记成功。迁移失败，或切回普通模式后 `.config` 目录仍在，都不得报切换成功。BC5 只查源码，不能用跳过同步或没有日志证明成功。
 
 ### 便携状态怎么判定（探针容易在这里做错）
 
@@ -2201,7 +2222,9 @@ B6 那项设计为反射调用 `ConfigService.Save` 共 200 次，改道不生�
 ## 本项目的计算服务（SHA256）
 
 `Auto7z_WPF\Auto7z_WPF\Services\Hash\HashingService.cs` 提供校验清单的哈希计算服务。`GenerateSHA256` 是开关，不是调用 `SevenZipService.GenerateSHA256`。
-视图模型创建 `HashingService` 并调用 `WriteChecksumManifest`，后者使用 `CalculateDetailed`；默认算法是 `sha256`。数据迁移等另有独立的 SHA256 用途。清单调用方不要再内联第二份哈希循环。
+视图模型创建 `HashingService` 并调用 `WriteChecksumManifest`。它与探针调用的 `CalculateDetailed` 共用 `CalculateBatch`；只有写清单的路径传入目标位置并拒绝目标与输入冲突或文件名重复的情况。默认算法是 `sha256`。数据迁移等另有独立的 SHA256 用途。清单调用方不要再内联第二份哈希循环。
+
+**应用层契约，不是 `hashprobe` 的实测结果：** 请区分收尾未确认（跳过校验）、只取消校验（DL-30）与生成或写入清单时的非取消异常。前两者本身不判压缩失败。对异常分支，核对已完成的归档及各卷仍在、`LastTaskFailed` 已置位、命令行模式下 `ReportChecksumWarning` 输出警告且本地命令行返回 `1`。收集或计算不完整，即使写出了部分行也计入失败。存在同名清单不能证明本次成功。
 
 源码层面的几条关键约定（改动时别只改一处）：
 
@@ -2378,6 +2401,8 @@ python replay_session_edits.py <session.v4.jsonl> Auto7zViewModel.cs `
 
 > **原回归、`shellproto` 与 `cmdline_test` 均为 `BLOCKED_SAFE`。** 下列覆盖表是设计清单，不是当前实测记录或运行授权。
 
+下表中 CP936 和带 BOM 的 UTF-8 对照是历史实测，不是当前重定向输出的预期编码，见下文 TT-09 补充。
+
 除主回归 T01–T22 外，下表选列回归检查及相关探针，不是 `run_regress.py` 完整调度表：`dragprobe` 和 `taborder` 见 `run_cs_probes.py`，系统套件也查 `taborder`。
 
 | 项 | 工具 | 查什么 |
@@ -2491,7 +2516,8 @@ python replay_session_edits.py <session.v4.jsonl> Auto7zViewModel.cs `
     | **核对必要输入** | `tipcheck.py` `shellreg_check.py` `guardcheck.py` | 分别在没有词典、缺少 `ShellExtension.cpp`、缺少 `safe_ops.py` 时 **exit 2**，不是通用扫描计数校验 |
     | **查目录，不查数量** | `cs_check.py` `regioncheck.py` | 目录不存在时 **exit 2**（`cs_check.py` 还必须传路径）；目录存在但为空仍可能 **exit 0** |
     | **查指定源码字面量** | `behaviorcheck.py` | 目录不存在时 **exit 2**；现有空目录缺少目标文件时 **exit 1**，属于断言失败，不是通过，也非专门的空扫描诊断 |
-    | **有假绿风险** | `namecheck.py` `find_dead2.py` `nullscan_check.py` `cleanlinesscheck.py` `cleanliness2_check.py` `orphan_check.py` `coupling_check.py` | 主扫描为空本身不强制失败；结果还取决于路径解析、其他输入和具体检查 |
+    | **有假绿风险** | `namecheck.py` `find_dead2.py` `nullscan_check.py` `cleanlinesscheck.py` `cleanliness2_check.py` | 主扫描为空本身不强制失败；结果还取决于路径解析、其他输入和具体检查 |
+    | **须有扫描证据** | `orphan_check.py` `coupling_check.py` | 前者拒绝没有产品 XAML 或未扫到任何私有/内部成员的结果，后者拒绝没有产品类型的结果。两者都不证明输入树完整。 |
     | **候选清单** | `deadcode.py` | 自行确定搜索根。传入意外的位置路径参数可能是参数错误（exit 2），不等于空扫描防护；正常结束即使有候选也返回 0 |
 
     **这意味着**：路径配错或源码树为空可能导致假绿。比如 `AUTO7Z_PROJECT_ROOT` 无效时，
@@ -2499,15 +2525,13 @@ python replay_session_edits.py <session.v4.jsonl> Auto7zViewModel.cs `
     或 `TOTAL PROBLEMS: 0` 也不能证明覆盖。须核对解析后的路径、实际文件及检查项数。
     对收集源码列表的检查器，可在判定结果前用 `projectpaths.guard_scan(sources)` 校验。
     固定文件、多根或报告型检查器还需按各自输入和覆盖方式核对。
-    这条按「现状如实记录」处理，**未改动任何测试脚本**。
+    `cs_scan.py` 报告遍历错误，拒绝扫描遇到的链接或非常规源文件，不是语义解析器。`archcheck.py` 和 `coupling_check.py` 已把例外收窄到具体代码位置；`renamecheck.py` 仍按文本计引用。`ORPHAN-1` 下 `ArchiveReceipt.cs` 仍有五个私有候选待核，不能据此认定是死代码。
   - `regress.py` 默认按 `PROJECT / "bin" / "<config>" / "Auto7z.exe"` 定位被测程序；
   - `find_dead2.py`、`cs_check.py`、`namecheck.py`、`regioncheck.py`、`behaviorcheck.py`、`shellreg_check.py`、`renamecheck.py`、`tipcheck.py` 都可以传路径参数。`cs_check.py` 必须传路径，`shellreg_check.py` 要项目根；除 `cs_check.py` 外，这些脚本都有基于工程的默认值。
     `tipcheck.py` 可传产品源码根或语言词典目录，也可用 `--dir <语言词典目录>`；
     阈值可用 `--max-width` 调整，`--json` 给机器可读输出。
-- **控制台输出的编码跟着控制台代码页走**，不固定是 GBK：
-  例如父 cmd 可能用 936(GBK)，用了 `chcp 65001` 就是 UTF-8。
-  `run_system_test.py` 里的 `decode_console` 先试 UTF-8 再试 GBK，优先取没有替换字符的结果，
-  写死一种会在另一种环境下全是乱码。
+- **逐流核对输出。** 重定向到文件或管道时，在外层命令解释器转码前分别保留 `stdout` 和 `stderr` 的原始字节。严格核对不带 BOM 的 UTF-8，涵盖帮助、未知或冲突选项、任务输出和诊断。空流应为零字节。退出码另行核对。
+  仍连接交互式控制台的流跟随其输出代码页（如 936 或 65001）。`run_system_test.py` 里的 `decode_console` 先试 UTF-8 再试 GBK，优先取没有替换字符的结果。这种试解码不能验证重定向字节是否合规。
 - **两个主程序入口各有分工**：`Auto7z.exe` 是控制台入口（不带参数时打印用法并以退出码 2 结束），
   `Auto7zGUI.exe` 是图形入口（双击 / 开始菜单 / 右键 / 拖拽），无参数且取得单实例权时通常打开主窗口。
   `run_regress.py` 把主回归交给 `regress.py`，后者无参数启动（如重建配置）时优先选图形入口；缺少 GUI 时回退到传入的 exe 不保证行为等价。`shellproto` 现须 CLI 和 GUI 齐备，T5 不回退。
@@ -2519,6 +2543,7 @@ python replay_session_edits.py <session.v4.jsonl> Auto7zViewModel.cs `
 
   **不能只因带开关就互换两个入口**：GUI 带路径通常按拖放处理，控制台入口判拖放还要看父进程是不是 Explorer。
   右键共享内存参数加模式开关仍走右键路径。显式帮助优先于任务分派；未知或冲突开关在处理帮助前就须拒绝。
+  普通 `Auto7zGUI.exe` 传入路径但不带开关时，核对接收主窗在该批启动时选中的模式，含排队期间切换的情况。核查实际产物：`Zip` 应打包所选的 `.002` 而不是 `.001`。另以显式 `-a`、`-z`、`-uz` 和命令行、小窗的默认模式（均为 `Auto`）作对照。
   只有命中控制台语义时才共用 `RunConsolePipeline`，GUI 此时先尝试 `AttachConsole` 借父控制台。`heuristic_probe.py` 的 `-X` 对照只说明所测用例。
   借不到控制台时文字可能不可见，但仍有进程退出码。
 - **本地命令行任务不靠图形界面问答**：多文件压缩的「是否合并」改成在控制台里问，
@@ -2549,10 +2574,13 @@ python replay_session_edits.py <session.v4.jsonl> Auto7zViewModel.cs `
 3. **UAC 提权** —— 注册流程中的提权提示及注册结果
 4. **便携模式** —— 分开验收数据搬迁与菜单同步：切入时核对 `.config\Auto7z` 和注销结果，切回时核对普通数据根、`.config` 是否移除以及重新注册结果。提权取消、目录占用或操作失败可能留下数据或注册项，不保证自动恢复；若 `.config` 目录仍在，下次启动仍可能进入便携模式。
 5. **交互问答** —— 命令行模式读不到输入时默认合并，确认这符合预期
-6. **单实例** —— 已有主窗口接收右键请求时，文件应交给该窗口排队处理。ACK 仅确认入队，不代表任务完成；交接结果不明时先核实，不要盲目重投。
+6. **单实例** —— 区分主窗、小进度窗与只代收外来请求的交互式命令行首实例，后者不借用脚本输入，也不因此改变自身退出码。核对作用域和 READY 握手、拒绝旧客户端或作用域不符的交接，以及成功 ACK 前的本机落盘复核。ACK 不代表任务完成；交接结果不明时先核实，不要盲目重投。
 7. **右键菜单模式不弹新主窗口** —— 本地处理的右键压缩任务应显示小进度窗口，不应打开主窗口；已有主窗口接收请求是另一条路径。
 8. **命令行模式不弹任务错误窗** —— 本地命令行任务失败时应在控制台报告，不应弹出错误窗体，不以输出行数为判据。
-9. **自动排队（连续右键）** —— 任务运行中同一主窗口又接收第二批时，第二批应在第一个任务结束后自动接着跑；不能假设每个本地小进度窗口都能接收排队请求。
+9. **自动排队（连续右键）** —— 对主窗和小进度窗都要核对：第一批运行时新接收的有效第二批，应在第一批结束后自动启动且只启动一次。关闭忙碌的主窗口时，应停止接收新请求、请求取消当前批次，处理完已接收的后续批次再退出。重复关窗不应取消这些后续批次。
+10. **待处理队列** —— 只有主窗口核对先前保存的待办。核对继续、丢弃不删输入，以及默认保留（含 Esc 和关闭）。已领取或结果不明的任务不自动重放。未决任务可能阻止搬迁；更换数据根后须重启才能接收新请求。
+11. **便携切换与收件** —— 切换失败或抛出异常后，核对只有磁盘模式与运行模式一致、监听作用域仍匹配时才尝试重开原收件箱。若无法恢复，应有队列警告和重启提示。切换成功后旧监听端应保持停收，即使重启前再次尝试切换也一样。
+12. **小窗退出码** —— 核对执行进程，不以映射事件、`InvokeCommand` 或发送端 ACK 代替。全部成功应返回 `0`；任务失败或取消、批次异常、等待中断、仍有未处理批次、领取或结案无法确认时应返回 `1`。分别核对先成功后失败、先失败后成功，以及有效输入与跳过项并存（含跳过整批），均应返回 `1`。仅当所有批次均无有效输入且没有其他失败时返回 `2`。
 
 <a id="zh-limits"></a>
 
@@ -2588,6 +2616,8 @@ AI / Agent：**保留规则：** 保留本节及已登记条目的原编号、�
 - **TT-14 基准与长任务不是同一结论（v2.1.0、v2.3.0、v2.5.2、v2.5.4、v2.5.8）。** 基准测真实服务而非复刻逻辑，保留对照，不把缓存和外部进程波动当成性能结论。长任务用可比较的固定负载，证明实际越过目标时长，再查卷序与回读内容；小样本自检不能替代边界覆盖。
 - **TT-15 故障必须落在目标阶段（v2.5.4–2.5.5、v2.5.8）。** 协作取消、主进程退出与整树退出不是同一事件；正在写卷与归档落地后的校验是相反的保留判据。用输出写入、临时卷、所有权标记等现场信号定位阶段，不靠固定延时。既查产物和输入，也查日志、状态及锁，区分运行时观察与源码守卫。
 - **TT-16 残留消失不能证明是谁清的（v2.5.5）。** 看门狗场景不由测试主动重启产品；要观察自行恢复，并有缺少看门狗时应失败的反向对照。另分正常静默退出、恢复不递归、整树退出退化为下次启动。不把启动恢复的成绩算作看门狗覆盖。
+
+**TT-09 补充（2027-01-01，重定向输出已修正）。** 隔离的文件和管道捕获已验证重定向流使用不带 BOM 的 UTF-8。控制台代码页只适用于仍连接控制台的流。原解码成绩保留，不能替代现行契约验证。模式选择的无窗口程序集检查不能替代桌面验收（TT-10），也不解除原套件的运行限制。
 
 <a id="zh-history"></a>
 
